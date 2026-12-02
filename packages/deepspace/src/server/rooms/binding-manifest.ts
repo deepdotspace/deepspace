@@ -177,6 +177,8 @@ export const ALLOWED_BINDING_TYPES = new Set([
  *   - Static-asset + service bindings the platform sets up automatically.
  *   - SDK-managed env (auth, identity, owner JWT).
  *   - The auto-attached cost-tracking AE dataset (`USAGE_EVENTS`).
+ *   - `DEEPSPACE_DEV`, which only `deepspace dev` and `deepspace test` set, so
+ *     a deployed Worker can never be told it is a local run.
  *
  * DO binding names (RECORD_ROOMS, YJS_ROOMS, etc.) are NOT in this set
  * because they live in a separate manifest (`__DO_MANIFEST__`).
@@ -196,6 +198,7 @@ export const RESERVED_BINDING_NAMES = new Set([
   'APP_IDENTITY_TOKEN',
   'APP_OWNER_JWT',
   'USAGE_EVENTS',
+  'DEEPSPACE_DEV',
 ])
 
 /**

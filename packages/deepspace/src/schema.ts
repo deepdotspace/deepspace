@@ -10,6 +10,7 @@ export type {
   ColumnInterpretation,
   PermissionLevel,
   RolePermissions,
+  WritableFieldsByRelationship,
 } from './shared/types'
 export { BASE_USERS_SCHEMA, USERS_COLUMNS } from './server/schemas/registry'
 export { AI_CHATS_SCHEMA, AI_MESSAGES_SCHEMA } from './server/schemas/ai-chat'

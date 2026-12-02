@@ -3,7 +3,8 @@
  *
  * The file is a materialization, never a source: platform-derived values
  * (JWTs, worker URLs) plus a cached copy of the app's secret store, rewritten
- * on every dev, test, and deploy run. Nothing reads it back,
+ * on every dev, test, and deploy run. No value is read back (an offline
+ * `dev start` only checks which store it was written for),
  * and hand edits do not survive the next write — a value the app needs lives
  * in the store (`npx deepspace secrets set`), which is also the only thing a
  * deploy ships.
@@ -91,9 +92,13 @@ export async function writeDevVars(
   }
 
   // Wrangler requires quotes around multi-line PEM values. ALLOW_DEBUG_ROUTES
-  // is dev-only here: deploys ship the store, so this value never reaches
+  // is local-only here: deploys ship the store, so this value never reaches
   // production — a store entry for the same key lands later in the file and
   // wins locally too (dotenv last-write).
+  //
+  // DEEPSPACE_DEV is the one way app code tells a local run from a deployed
+  // Worker (a dev-only mock endpoint, a looser allowlist in tests). It is a
+  // reserved name, so no deployed app can set it.
   const sdkVars = [
     `AUTH_JWT_PUBLIC_KEY="${publicKey}"`,
     `AUTH_JWT_ISSUER=${urls.auth}/api/auth`,
@@ -104,6 +109,7 @@ export async function writeDevVars(
     `APP_OWNER_JWT=${appOwnerJwt}`,
     `APP_IDENTITY_TOKEN=${appIdentityToken}`,
     `ALLOW_DEBUG_ROUTES=true`,
+    `DEEPSPACE_DEV=true`,
   ].join('\n')
 
   const devVarsPath = devVarsPathFor(appDir)

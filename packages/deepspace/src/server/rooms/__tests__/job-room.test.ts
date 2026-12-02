@@ -22,7 +22,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import Database from 'better-sqlite3'
-import { JobRoom, type Job, type JobContext } from '../job-room'
+import { JobRoom, NonRetryableJobError, cancelJob, getJob, type Job, type JobContext } from '../job-room'
 import { MSG } from '../../../shared/protocol/constants'
 import type { ServerMessage } from '../../../shared/protocol/messages'
 import type { UserAttachment } from '../base-room'
@@ -234,7 +234,7 @@ describe('JobRoom — authorization', () => {
       },
     )
     room.init()
-    room.enqueue('secret', { token: 'do-not-leak' })
+    room.enqueue('secret', { token: 'do-not-leak' }, { enqueuedBy: 'allowed' })
     await settled()
 
     expect(room.directRecipients).toEqual([allowed])
@@ -242,7 +242,7 @@ describe('JobRoom — authorization', () => {
     room.directRecipients = []
 
     allowedUsers.clear()
-    room.enqueue('new-secret', { token: 'still-private' })
+    room.enqueue('new-secret', { token: 'still-private' }, { enqueuedBy: 'allowed' })
     await settled()
     expect(room.directRecipients).toEqual([])
 
@@ -285,6 +285,175 @@ describe('JobRoom — authorization', () => {
 
     expect(room.directSends).toContainEqual({ type: MSG.AUTH, payload: { canWrite: true } })
     expect(db.prepare('SELECT COUNT(*) AS count FROM jobs').get()).toEqual({ count: 1 })
+  })
+})
+
+describe('JobRoom — per-user job visibility', () => {
+  function socketFor(userId: string): WebSocket {
+    return {
+      deserializeAttachment: () => ({ userId, userName: userId, userEmail: '', role: 'member' }),
+      serializeAttachment() {},
+    } as unknown as WebSocket
+  }
+  const member = (userId: string): UserAttachment => ({
+    userId,
+    userName: userId,
+    userEmail: '',
+    role: 'member',
+  })
+  const snapshotJobs = (room: TestJobRoom): Job[] => {
+    const snapshot = room.directSends.find(
+      (message) => message.type === MSG.JOB_UPDATE && jobPayload(message).kind === 'snapshot',
+    )
+    return snapshot ? (jobPayload(snapshot) as { jobs: Job[] }).jobs : []
+  }
+
+  it("delivers a job's events and snapshot only to the user who enqueued it", async () => {
+    const db = new Database(':memory:')
+    const alice = socketFor('alice')
+    const bob = socketFor('bob')
+    const { state, settled } = makeState(db, [alice, bob])
+    const room = new TestJobRoom(state, {}, {})
+    room.init()
+
+    await room.dispatch(
+      {
+        type: MSG.JOB_ENQUEUE,
+        payload: { requestId: 'r1', type: 'transcribe', payload: { meetingId: 'm1' } },
+      },
+      member('alice'),
+    )
+    room.enqueue('summarize', { meetingId: 'm1' }, { enqueuedBy: 'alice' })
+    room.enqueue('reindex', {})
+    await settled()
+
+    // Alice's live socket hears both of her jobs; bob hears nothing, and the
+    // server-enqueued job reaches neither member.
+    expect(room.directRecipients.filter((ws) => ws === bob)).toEqual([])
+    expect(room.directRecipients.filter((ws) => ws === alice).length).toBe(2)
+
+    room.directSends = []
+    await room.connect(member('bob'))
+    expect(snapshotJobs(room)).toEqual([])
+
+    room.directSends = []
+    await room.connect(member('alice'))
+    expect(
+      snapshotJobs(room)
+        .map((job) => job.type)
+        .sort(),
+    ).toEqual(['summarize', 'transcribe'])
+  })
+
+  it("refuses to cancel or retry another user's job", async () => {
+    const db = new Database(':memory:')
+    const room = makeRoom(db)
+    const job = room.enqueue('summarize', {}, { enqueuedBy: 'alice' })
+
+    await room.dispatch({ type: MSG.JOB_CANCEL, payload: { jobId: job.id } }, member('bob'))
+    expect(db.prepare('SELECT status FROM jobs').get()).toEqual({ status: 'queued' })
+    expect(room.directSends.at(-1)).toMatchObject({
+      type: MSG.ERROR,
+      payload: { error: expect.stringContaining('enqueued by another user') },
+    })
+
+    await room.dispatch({ type: MSG.JOB_CANCEL, payload: { jobId: job.id } }, member('alice'))
+    expect(db.prepare('SELECT status FROM jobs').get()).toEqual({ status: 'canceled' })
+
+    await room.dispatch({ type: MSG.JOB_RETRY, payload: { jobId: job.id } }, member('bob'))
+    expect(db.prepare('SELECT status FROM jobs').get()).toEqual({ status: 'canceled' })
+  })
+
+  it('admits authorizeAllJobs readers to every job, including server-enqueued ones', async () => {
+    const db = new Database(':memory:')
+    const admin = socketFor('admin')
+    const bob = socketFor('bob')
+    const { state, settled } = makeState(db, [admin, bob])
+    const room = new TestJobRoom(
+      state,
+      {},
+      { authorizeAllJobs: (user) => user.userId === 'admin' },
+    )
+    room.init()
+
+    const job = room.enqueue('summarize', {}, { enqueuedBy: 'alice' })
+    room.enqueue('reindex', {})
+    await settled()
+    expect(room.directRecipients).toEqual([admin, admin])
+
+    room.directSends = []
+    await room.connect(member('admin'))
+    expect(snapshotJobs(room)).toHaveLength(2)
+
+    await room.dispatch({ type: MSG.JOB_CANCEL, payload: { jobId: job.id } }, member('admin'))
+    expect(db.prepare('SELECT status FROM jobs WHERE id = ?').get(job.id)).toEqual({
+      status: 'canceled',
+    })
+  })
+
+  it('refuses client enqueues of types outside clientJobTypes, but not server ones', async () => {
+    const db = new Database(':memory:')
+    const room = new TestJobRoom(makeState(db).state, {}, { clientJobTypes: ['transcribe'] })
+    room.init()
+
+    await room.dispatch(
+      { type: MSG.JOB_ENQUEUE, payload: { requestId: 'r', type: 'grant-credits' } },
+      member('mallory'),
+    )
+    expect(db.prepare('SELECT COUNT(*) AS count FROM jobs').get()).toEqual({ count: 0 })
+    expect(room.directSends.at(-1)).toMatchObject({
+      type: MSG.ACK,
+      payload: {
+        requestId: 'r',
+        success: false,
+        error: expect.stringContaining('not enqueued by clients'),
+      },
+    })
+
+    await room.dispatch(
+      { type: MSG.JOB_ENQUEUE, payload: { requestId: 'r', type: 'transcribe' } },
+      member('mallory'),
+    )
+    room.enqueue('grant-credits', {}, { enqueuedBy: 'mallory' })
+    expect(db.prepare('SELECT COUNT(*) AS count FROM jobs').get()).toEqual({ count: 2 })
+  })
+})
+
+describe('JobRoom — worker-side getJob and cancelJob', () => {
+  /** A namespace whose single stub is this room's own fetch. */
+  function namespaceFor(room: TestJobRoom): DurableObjectNamespace {
+    return {
+      idFromName: (name: string) => name,
+      get: () => ({ fetch: (input: RequestInfo) => room.fetch(new Request(input)) }),
+    } as unknown as DurableObjectNamespace
+  }
+
+  it('reads a job, cancels a queued one, and answers null for an unknown id', async () => {
+    const db = new Database(':memory:')
+    const room = makeRoom(db)
+    const ns = namespaceFor(room)
+    const job = room.enqueue('summarize', { meetingId: 'm1' }, { enqueuedBy: 'alice' })
+
+    expect(await getJob(ns, 'app:x', job.id)).toMatchObject({
+      id: job.id,
+      status: 'queued',
+      enqueuedBy: 'alice',
+    })
+    expect(await cancelJob(ns, 'app:x', job.id)).toMatchObject({ status: 'canceled' })
+    await room.runAlarm()
+    expect(await getJob(ns, 'app:x', job.id)).toMatchObject({ status: 'canceled' })
+    expect(await getJob(ns, 'app:x', 'missing')).toBeNull()
+    expect(await cancelJob(ns, 'app:x', 'missing')).toBeNull()
+  })
+
+  it('answers only the exact internal paths, not a public route that ends the same way', async () => {
+    const db = new Database(':memory:')
+    const room = makeRoom(db)
+    const job = room.enqueue('summarize', {}, { enqueuedBy: 'alice' })
+    // What the app's public GET /ws/jobs/:roomId route would forward for roomId "job".
+    const response = await room.fetch(new Request(`https://app.test/ws/jobs/job?id=${job.id}`))
+    expect(response.status).toBe(404)
+    expect(await response.text()).not.toContain(job.id)
   })
 })
 describe('JobRoom — success path', () => {
@@ -433,6 +602,76 @@ describe('JobRoom — failure + retry', () => {
     expect(final.error).toBe('never works')
     expect(calls).toBe(2)
   })
+
+  it('honors a max_attempts the handler lowered during its own run', async () => {
+    // ToLife, 2026-11-23: a parse job hit a 402, capped max_attempts to the
+    // attempts used and rethrew. The retry decision read max_attempts from
+    // the row as it was BEFORE the run, so the job ran once more; that run
+    // failed differently and its error replaced the real reason.
+    const db = new Database(':memory:')
+    let calls = 0
+    const room = makeRoom(db, async (job) => {
+      calls++
+      if (calls > 1) throw new Error('The parse sandbox expired before finishing.')
+      db.prepare(`UPDATE jobs SET max_attempts = attempts WHERE id = ?`).run(job.id)
+      throw new Error('Your credits ran out.')
+    })
+
+    await room.dispatch({
+      type: MSG.JOB_ENQUEUE,
+      payload: { requestId: 'r', type: 'parse', maxAttempts: 3 },
+    })
+    await room.runAlarm()
+    await room.runAlarm()
+
+    const final = db.prepare(`SELECT status, attempts, error FROM jobs`).get() as Record<
+      string,
+      unknown
+    >
+    expect(calls).toBe(1)
+    expect(final.status).toBe('failed')
+    expect(final.attempts).toBe(1)
+    expect(final.error).toBe('Your credits ran out.')
+    const kinds = room.broadcasts
+      .filter((m) => m.type === MSG.JOB_UPDATE)
+      .map((m) => jobPayload(m).kind)
+    expect(kinds).not.toContain('retried')
+    expect(kinds).toContain('failed')
+  })
+
+  it('fails at once with the message of a NonRetryableJobError, and a manual retry still runs', async () => {
+    const db = new Database(':memory:')
+    let calls = 0
+    const room = makeRoom(db, async () => {
+      calls++
+      if (calls === 1) throw new NonRetryableJobError('Your credits ran out.')
+      return 'parsed'
+    })
+
+    await room.dispatch({
+      type: MSG.JOB_ENQUEUE,
+      payload: { requestId: 'r', type: 'parse', maxAttempts: 3 },
+    })
+    await room.runAlarm()
+    await room.runAlarm()
+
+    const failed = db.prepare(`SELECT id, status, attempts, error FROM jobs`).get() as Record<
+      string,
+      unknown
+    >
+    expect(calls).toBe(1)
+    expect(failed.status).toBe('failed')
+    expect(failed.attempts).toBe(1)
+    expect(failed.error).toBe('Your credits ran out.')
+
+    // Terminal for automatic retries only: a person can still retry it.
+    await room.dispatch({ type: MSG.JOB_RETRY, payload: { jobId: failed.id } })
+    await room.runAlarm()
+    const retried = db.prepare(`SELECT status, result FROM jobs`).get() as Record<string, unknown>
+    expect(calls).toBe(2)
+    expect(retried.status).toBe('succeeded')
+    expect(JSON.parse(retried.result as string)).toBe('parsed')
+  })
 })
 
 describe('JobRoom — cancellation', () => {
@@ -540,7 +779,8 @@ describe('JobRoom — background execution', () => {
       signal = ctx.signal
       return ++calls === 1 ? release.promise : 'retried result'
     }
-    const job = room.enqueue('sandbox', {})
+    // The default dispatch user cancels and retries its own job.
+    const job = room.enqueue('sandbox', {}, { enqueuedBy: 'tester' })
     await room.runAlarm()
     await room.dispatch({ type: MSG.JOB_CANCEL, payload: { jobId: job.id } })
     expect(signal?.aborted).toBe(true)

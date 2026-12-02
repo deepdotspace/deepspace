@@ -2,6 +2,8 @@ import * as p from '@clack/prompts'
 
 export interface CliInput {
   appName: string
+  /** Directory to scaffold into, when `--name` names the app separately. */
+  target?: string
   local?: string
   sdkUrl?: string
   /** Selected by a prototype distribution, never inferred from ambient credentials. */
@@ -12,6 +14,8 @@ export interface CliInput {
 
 interface ParsedArgs {
   appName?: string
+  /** `--name`: the app name, independent of the target directory. */
+  name?: string
   local?: string
   sdkUrl?: string
   template?: string
@@ -30,6 +34,7 @@ interface TemplateOption {
 
 export function parseArgs(argv: string[]): ParsedArgs {
   let appName: string | undefined
+  let name: string | undefined
   let local: string | undefined
   let sdkUrl: string | undefined
   let template: string | undefined
@@ -71,6 +76,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
     } else if (argument === '--local' || argument.startsWith('--local=')) {
       local = flagValue(argument)
       if (!local) invalid ??= '--local requires a value'
+    } else if (argument === '--name' || argument.startsWith('--name=')) {
+      name = flagValue(argument)
+      if (!name) invalid ??= '--name requires a value'
     } else if (
       argument === '--template' ||
       argument === '-t' ||
@@ -111,7 +119,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
   }
 
   if (local && sdkUrl) invalid ??= 'Choose --local or --sdk-url, not both'
-  return { appName, local, sdkUrl, template, help, version, interactive, withSkill, invalid }
+  return { appName, name, local, sdkUrl, template, help, version, interactive, withSkill, invalid }
 }
 
 export async function readCliInput(
@@ -137,7 +145,7 @@ export async function readCliInput(
     console.error(`create-deepspace: ${args.invalid} (see --help)`)
     process.exit(1)
   }
-  if (!args.appName && !args.interactive) {
+  if (!args.appName && !args.name && !args.interactive) {
     printMissingAppNameUsage(prototypeSdkUrl)
     process.exit(1)
   }
@@ -150,7 +158,10 @@ export async function readCliInput(
   p.intro('Create a new DeepSpace app')
   const templates = loadTemplates()
 
-  let appName = args.appName
+  // With --name, the positional argument is only the directory (default: a
+  // new subdirectory named after the app).
+  const target = args.name ? (args.appName ?? args.name) : undefined
+  let appName = args.name ?? args.appName
   if (!appName) {
     const result = await p.text({
       message: 'What is your app name?',
@@ -162,7 +173,7 @@ export async function readCliInput(
       process.exit(0)
     }
     appName = result as string
-  } else if (appName !== '.') {
+  } else if (args.name || appName !== '.') {
     const error = validateAppName(appName)
     if (error) {
       p.cancel(error)
@@ -195,6 +206,7 @@ export async function readCliInput(
 
   return {
     appName,
+    target,
     local: args.local,
     sdkUrl: args.sdkUrl ?? (args.local ? undefined : prototypeSdkUrl),
     template,
@@ -248,10 +260,13 @@ REQUIREMENTS
   pnpm, yarn, and bun keep their own dependency installers.
 
 ARGUMENTS
-  <app-name>          Lowercase name (a–z, 0–9, single dashes; 2–63 chars).
-                      Use "." to scaffold into the current directory.
+  <app-name>          Lowercase name (a–z, 0–9, single dashes; 2–63 chars),
+                      also used as the directory. Use "." to scaffold into the
+                      current directory and name the app after it.
 
 OPTIONS
+  --name <app-name>   Name the app separately from the directory; the argument
+                      is then only the directory ("." for the current one).
   --with-skill       Opt in to installing the DeepSpace agent skill in this project.
   -h, --help          Show this help and exit.
   -v, --version       Print the create-deepspace version and exit.
@@ -305,6 +320,9 @@ ${
   # From inside an existing (near-empty) repo, scaffold in place:
   cd my-app && npm create deepspace@latest my-app
   cd my-app && npm create deepspace@latest .
+
+  # Scaffold into a worktree whose directory is not the app name:
+  cd deepspace-rebuild && npm create deepspace@latest . -- --name my-app
 
   # SDK contributors testing unreleased changes:
   npx create-deepspace my-app --local ~/code/deepspace-sdk`

@@ -30,6 +30,11 @@ export interface CronTaskState {
   paused: boolean
   lastRunAt: string | null
   nextRunAt: string | null
+  /**
+   * Present when the task's configuration in src/cron.ts is invalid: it is
+   * not scheduled and cannot be triggered until fixed. The other tasks run.
+   */
+  configError?: string
 }
 
 export interface CronHistoryEntry {

@@ -19,7 +19,7 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { BaseRoom, type UserAttachment } from './base-room'
-import { nextCronFire, validateTask, type CronTask } from './cron-schedule'
+import { nextCronFire, validateTasks, type CronTask, type RefusedCronTask } from './cron-schedule'
 import { loggableError } from '../../shared/log-events'
 import { MSG } from '../../shared/protocol/constants'
 import { serverBuild } from '../../shared/protocol/messages'
@@ -80,17 +80,28 @@ const CRON_WRITE_TYPES: ReadonlySet<string> = new Set([
 
 export abstract class CronRoom<E = Record<string, unknown>> extends BaseRoom<E> {
   private tasks: CronTask[]
+  /** Configured tasks that failed validation: never stored or run, always reported. */
+  private readonly refused: RefusedCronTask[]
   private initialized = false
 
   constructor(state: DurableObjectState, env: unknown, config: CronRoomConfig) {
     super(state, env)
-    // Validate at construction time — bad configs should never reach DB.
-    this.tasks = config.tasks.map(validateTask)
+    // Validate at construction time — bad configs never reach the DB. Each
+    // task is judged on its own, so one bad entry cannot stop the others.
+    const { valid, refused } = validateTasks(config.tasks)
+    this.tasks = valid
+    this.refused = refused
   }
 
   private ensureInitialized(): void {
     if (this.initialized) return
     this.initialized = true
+
+    for (const { name, error } of this.refused) {
+      console.error(
+        `[cron] task ${JSON.stringify(name)} is not scheduled: ${error}. Fix it in src/cron.ts; the other tasks run normally.`,
+      )
+    }
 
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS cron_tasks (
@@ -154,7 +165,8 @@ export abstract class CronRoom<E = Record<string, unknown>> extends BaseRoom<E> 
       }
     }
 
-    // Remove tasks no longer in config
+    // Remove tasks no longer in config, and refused ones, so a task whose
+    // edit made it invalid stops instead of running on its old schedule.
     const configNames = new Set(this.tasks.map((t) => t.name))
     const dbTasks = this.sql.exec(`SELECT name FROM cron_tasks`).toArray()
     for (const row of dbTasks) {
@@ -511,7 +523,7 @@ export abstract class CronRoom<E = Record<string, unknown>> extends BaseRoom<E> 
   // ==========================================================================
 
   private getTaskStates(): Record<string, unknown>[] {
-    return this.sql
+    const stored = this.sql
       .exec(`SELECT * FROM cron_tasks`)
       .toArray()
       .map((row) => {
@@ -526,6 +538,17 @@ export abstract class CronRoom<E = Record<string, unknown>> extends BaseRoom<E> 
           nextRunAt: r.next_run_at,
         }
       })
+    const refused = this.refused.map(({ name, error }) => ({
+      name,
+      intervalMinutes: null,
+      schedule: null,
+      timezone: null,
+      paused: false,
+      lastRunAt: null,
+      nextRunAt: null,
+      configError: error,
+    }))
+    return [...stored, ...refused]
   }
 
   private getRecentHistory(limit: number): CronExecution[] {

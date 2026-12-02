@@ -1,13 +1,61 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { configurePackageJson, writeGitignoreIfMissing } from '../project-template'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { configurePackageJson, resolveTarget, writeGitignoreIfMissing } from '../project-template'
 
 const tempDirs: string[] = []
 
 afterEach(() => {
   while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true })
+})
+
+describe('resolveTarget', () => {
+  /** A parent directory holding a near-empty Git worktree named after its branch. */
+  function worktree() {
+    const parent = mkdtempSync(join(tmpdir(), 'create-deepspace-target-'))
+    tempDirs.push(parent)
+    const dir = join(parent, 'Feature_Rebuild')
+    mkdirSync(dir)
+    writeFileSync(join(dir, '.git'), 'gitdir: /elsewhere\n')
+    writeFileSync(join(dir, 'README.md'), '# notes\n')
+    return { parent, dir }
+  }
+
+  it('scaffolds in place under --name when the directory name is not a valid app name', () => {
+    const { parent, dir } = worktree()
+    expect(resolveTarget('.', 'onlybuddy', dir)).toEqual({ appName: 'onlybuddy', appDir: dir, isInPlace: true })
+    expect(resolveTarget('Feature_Rebuild', 'onlybuddy', parent)).toEqual({
+      appName: 'onlybuddy',
+      appDir: dir,
+      isInPlace: true,
+    })
+    expect(resolveTarget('fresh', 'onlybuddy', parent)).toEqual({
+      appName: 'onlybuddy',
+      appDir: join(parent, 'fresh'),
+      isInPlace: false,
+    })
+  })
+
+  it('keeps the old meaning without --name, and points at --name when "." cannot name the app', () => {
+    const { parent, dir } = worktree()
+    expect(resolveTarget('my-app', undefined, parent)).toEqual({
+      appName: 'my-app',
+      appDir: join(parent, 'my-app'),
+      isInPlace: false,
+    })
+    const exit = vi.spyOn(process, 'exit').mockImplementation((code) => {
+      throw new Error(`exit:${code}`)
+    })
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    try {
+      expect(() => resolveTarget('.', undefined, dir)).toThrow('exit:1')
+      expect(out.mock.calls.flat().join('')).toContain('--name')
+    } finally {
+      exit.mockRestore()
+      out.mockRestore()
+    }
+  })
 })
 
 describe('configurePackageJson', () => {

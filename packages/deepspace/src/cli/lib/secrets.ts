@@ -342,6 +342,16 @@ export function renderSecretsCache(
   return lines.join('\n')
 }
 
+/**
+ * The app and secrets config a `.dev.vars` holds secrets for, read from the
+ * header line `renderSecretsCache` writes; null when the file has no secrets
+ * block.
+ */
+export function secretsCacheSource(devVars: string): { appId: string; configName: string } | null {
+  const match = /^# App secrets · config (\S+) · app (\S+)$/mu.exec(devVars)
+  return match ? { configName: match[1], appId: match[2] } : null
+}
+
 // ── Upload/download formats (Doppler-compatible) ─────────────────────────────
 
 export function parseSecretsUpload(content: string): Record<string, string> {

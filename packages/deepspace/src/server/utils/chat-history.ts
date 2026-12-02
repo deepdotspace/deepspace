@@ -28,6 +28,7 @@
  */
 
 import { RECORD_NOT_FOUND } from '../../shared/protocol/constants'
+import { AI_CHATS_SCHEMA, AI_MESSAGES_SCHEMA } from '../schemas/ai-chat'
 
 export type ChatRow = {
   recordId: string
@@ -38,6 +39,11 @@ export type ChatRow = {
   compactedThroughId?: string
   createdAt: string
   updatedAt: string
+  /**
+   * Every column the app added to its `ai-chats` schema (for example
+   * `projectId`, `runState`), keyed by column name. Empty for the base schema.
+   */
+  extra: Record<string, unknown>
 }
 
 export type ChatMessageRow = {
@@ -48,6 +54,8 @@ export type ChatMessageRow = {
   content: string
   parts?: unknown[]
   createdAt: string
+  /** Every column the app added to its `ai-messages` schema (for example `usage`). */
+  extra: Record<string, unknown>
 }
 
 type RecordEnvelope<T> = {
@@ -74,7 +82,44 @@ type MessageColumns = {
   parts?: unknown[]
 }
 
-type ToolResponse<T> = { success: boolean; data?: T; error?: string }
+type ToolResponse<T> = { success: boolean; data?: T; error?: string; code?: string }
+
+/** A failed tool call, carrying the room's refusal `code` (`not_found`, `conflict`). */
+class ChatHistoryToolError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | undefined,
+  ) {
+    super(message)
+    this.name = 'ChatHistoryToolError'
+  }
+}
+
+const CHAT_BASE_COLUMNS = new Set(AI_CHATS_SCHEMA.columns.map((column) => column.name))
+const MESSAGE_BASE_COLUMNS = new Set(AI_MESSAGES_SCHEMA.columns.map((column) => column.name))
+
+/** The app's own columns on a row: everything the base schema does not define. */
+function extraColumns(data: Record<string, unknown>, base: ReadonlySet<string>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(data).filter(([key]) => !base.has(key)))
+}
+
+/**
+ * Validate `extra` for a write. A base column (the owner, the chat id, the
+ * role) has its own parameter and its own rules, so naming one here is a
+ * caller mistake, refused rather than allowed to override them.
+ */
+function extraForWrite(
+  extra: Record<string, unknown> | undefined,
+  base: ReadonlySet<string>,
+  helper: string,
+): Record<string, unknown> {
+  if (!extra) return {}
+  const clashes = Object.keys(extra).filter((key) => base.has(key))
+  if (clashes.length > 0) {
+    throw new Error(`chat-history ${helper}: extra may not set base column(s) ${clashes.join(', ')}`)
+  }
+  return extra
+}
 
 async function executeToolAsApp<T>(
   stub: DurableObjectStub,
@@ -93,7 +138,7 @@ async function executeToolAsApp<T>(
   }))
   const body = await res.json() as ToolResponse<T>
   if (!body.success) {
-    throw new Error(`chat-history ${tool} failed: ${body.error ?? 'unknown error'}`)
+    throw new ChatHistoryToolError(`chat-history ${tool} failed: ${body.error ?? 'unknown error'}`, body.code)
   }
   return body.data as T
 }
@@ -108,6 +153,7 @@ function toChatRow(env: RecordEnvelope<ChatColumns>): ChatRow {
     compactedThroughId: env.data.compactedThroughId,
     createdAt: env.createdAt,
     updatedAt: env.updatedAt,
+    extra: extraColumns(env.data, CHAT_BASE_COLUMNS),
   }
 }
 
@@ -120,6 +166,7 @@ function toMessageRow(env: RecordEnvelope<MessageColumns>): ChatMessageRow {
     content: env.data.content ?? '',
     parts: env.data.parts,
     createdAt: env.createdAt,
+    extra: extraColumns(env.data, MESSAGE_BASE_COLUMNS),
   }
 }
 
@@ -159,9 +206,12 @@ export async function getChat(
 export async function createChat(
   stub: DurableObjectStub,
   userId: string,
-  opts: { title?: string; model?: string } = {},
+  opts: { title?: string; model?: string; extra?: Record<string, unknown> } = {},
 ): Promise<ChatRow> {
-  const data: Record<string, unknown> = { userId }
+  const data: Record<string, unknown> = {
+    ...extraForWrite(opts.extra, CHAT_BASE_COLUMNS, 'createChat'),
+    userId,
+  }
   if (opts.title !== undefined) data.title = opts.title
   if (opts.model !== undefined) data.model = opts.model
   const result = await executeToolAsApp<{ record: RecordEnvelope<ChatColumns> }>(stub, userId, 'records.create', {
@@ -175,28 +225,34 @@ export async function createChat(
  * Patch a chat the caller owns. Returns true if the row was written, false if
  * the chat no longer exists (or never belonged to the caller).
  *
- * The `getChat` precheck is not redundant with the route's own: `records.update`
- * is an upsert on the DO — same code path as create — so an unguarded patch of
- * a chat the user deleted mid-stream *recreates* it as a title-less ghost whose
- * messages are already cascaded away. Writing only over a row that still exists
- * is the one place that can be prevented for every caller, so the guard lives
- * here rather than at each call site. A tiny TOCTOU window remains between the
- * read and the write (closing it needs a compare-and-set on the DO); a delete
- * landing inside that window is the same rare race as before, not the routine
- * "user deleted the chat while the stream ran" case this closes.
+ * The `getChat` precheck is the ownership check (the tools run RBAC-off).
+ * `records.update` never creates, so a chat deleted mid-stream is not
+ * resurrected; a delete that lands between the check and the write is
+ * reported as `false` too, not thrown.
+ *
+ * `extra` writes the app's own `ai-chats` columns (`projectId`, `runState`,
+ * `lastMessageAt`, ...) alongside the base fields.
  */
 export async function updateChat(
   stub: DurableObjectStub,
   chatId: string,
   userId: string,
-  patch: Partial<Pick<ChatRow, 'title' | 'model' | 'compactedSummary' | 'compactedThroughId'>>,
+  patch: Partial<Pick<ChatRow, 'title' | 'model' | 'compactedSummary' | 'compactedThroughId'>> & {
+    extra?: Record<string, unknown>
+  },
 ): Promise<boolean> {
   if (!(await getChat(stub, chatId, userId))) return false
-  await executeToolAsApp(stub, userId, 'records.update', {
-    collection: 'ai-chats',
-    recordId: chatId,
-    data: patch,
-  })
+  const { extra, ...base } = patch
+  try {
+    await executeToolAsApp(stub, userId, 'records.update', {
+      collection: 'ai-chats',
+      recordId: chatId,
+      data: { ...extraForWrite(extra, CHAT_BASE_COLUMNS, 'updateChat'), ...base },
+    })
+  } catch (err) {
+    if (err instanceof ChatHistoryToolError && err.code === 'not_found') return false
+    throw err
+  }
   return true
 }
 
@@ -277,10 +333,13 @@ export async function appendMessage(
     role: 'user' | 'assistant' | 'system'
     content: string
     parts?: unknown[]
+    /** The app's own `ai-messages` columns (`usage`, `attachments`, ...). */
+    extra?: Record<string, unknown>
   },
 ): Promise<boolean> {
   if (!(await getChat(stub, msg.chatId, msg.userId))) return false
   const data: Record<string, unknown> = {
+    ...extraForWrite(msg.extra, MESSAGE_BASE_COLUMNS, 'appendMessage'),
     chatId: msg.chatId,
     userId: msg.userId,
     role: msg.role,

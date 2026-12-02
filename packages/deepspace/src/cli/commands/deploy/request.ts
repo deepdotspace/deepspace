@@ -63,10 +63,9 @@ const CLOUDFLARE_DEPLOY_ERROR_HINT =
   'should keep serving; wait for Cloudflare to recover and retry.'
 
 const DEPLOY_SERVICE_LIMIT_HINT =
-  'The DeepSpace deploy service hit a resource limit processing this deploy ' +
-  '(the deploy worker was terminated before it could answer). This is a ' +
-  'DeepSpace-side failure, not a Cloudflare incident — your app was not ' +
-  'changed. Retry; if it keeps happening, report the app id and asset count.'
+  'The DeepSpace deploy service stopped before it could answer this deploy, ' +
+  'most likely at a resource limit. This is not a Cloudflare incident. Run ' +
+  'the deploy again; if it keeps happening, report the app id and asset count.'
 
 /**
  * The deploy-worker capabilities this CLI hard-requires from /api/health
@@ -99,6 +98,13 @@ const UPLOAD_CONCURRENCY = 16
  */
 export const ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS = 150_000
 export const ASSET_UPLOAD_ATTEMPTS = 2
+
+/**
+ * Waits before each retry of a commit whose upload may be live but whose
+ * release is not on record yet. The platform finishes it on a request with the
+ * same key and contents, and what it was waiting for usually clears in seconds.
+ */
+export const RECONCILE_RETRY_DELAYS_MS = [5_000, 10_000, 20_000]
 
 export type DeployTokenRefresh = () => Promise<string | null>
 
@@ -164,6 +170,10 @@ export interface DeployCommitResponse {
   /** This upload's release-stamp nonce; lets the wait prove WHICH release the
    *  edge serves. Absent from an older platform or a resumed activation. */
   releaseStamp?: string
+  /** Why another release of this app, still running or left unfinished, blocks
+   *  this one. The `error` sentence already says it and what ends it. Absent
+   *  from an older platform. */
+  blocked?: string
 }
 
 export async function deployBuiltBundle(options: {
@@ -268,12 +278,15 @@ export async function deployBuiltBundle(options: {
     return form
   }
 
-  // The commit does real provisioning work server-side, so its bound is
-  // generous — but it exists, and a timed-out attempt retries once rather
-  // than three times: a re-POST records another release, so hammering a
-  // slow service multiplies ledger rows for one intent.
+  // The commit does real provisioning work server-side: copying a many-file
+  // deploy to Cloudflare alone can take minutes. A platform that streams a
+  // heartbeat gets up to HEARTBEAT_LIMITS per attempt (a minute of silence, 20
+  // minutes in all); a plain answer gets 240 s. A
+  // timed-out attempt retries once rather than three times: a re-POST records
+  // another release, so hammering a slow service multiplies ledger rows for
+  // one intent.
   let commitStarted = Date.now()
-  const postCommit = async (): Promise<Response> => {
+  const postCommit = async (attempts = 2): Promise<Response> => {
     commitStarted = Date.now()
     return auth.request((bearer) =>
       postWithRetry(
@@ -283,7 +296,7 @@ export async function deployBuiltBundle(options: {
           headers: { Authorization: `Bearer ${bearer}` },
           body: makeForm(),
         }),
-        { retryServerErrors: false, attempts: 2, timeoutMs: 240_000 },
+        { retryServerErrors: false, attempts, timeoutMs: 240_000, heartbeat: true },
       ),
     )
   }
@@ -320,6 +333,25 @@ export async function deployBuiltBundle(options: {
     spinner.start(`Deploying ${appName}...`)
     response = await postCommit()
     body = (await response.json().catch(() => ({}))) as DeployCommitResponse
+  }
+
+  for (const delay of RECONCILE_RETRY_DELAYS_MS) {
+    if (response.status !== 503 || body.code !== 'release_reconciliation_pending') break
+    const attempt = RECONCILE_RETRY_DELAYS_MS.indexOf(delay) + 1
+    spinner.message(
+      `The platform has not finished recording this release; asking again ` +
+        `(retry ${attempt} of ${RECONCILE_RETRY_DELAYS_MS.length})...`,
+    )
+    await new Promise((resolve) => setTimeout(resolve, delay))
+    const retried = await postCommit(1).catch(() => null)
+    if (!retried) continue
+    const retriedBody = (await retried.json().catch(() => ({}))) as DeployCommitResponse
+    // Only an answer about this same release replaces the original one: any
+    // other refusal would hide that the upload may be live.
+    if (retried.ok || retriedBody.code === 'release_reconciliation_pending') {
+      response = retried
+      body = retriedBody
+    }
   }
 
   if (response.status === 409 && body.code === 'stale_base') {
@@ -371,9 +403,13 @@ export async function deployBuiltBundle(options: {
   // a hard failure that tells an agent to stop retrying.
   if (response.status === 409 && body.code === 'release_in_progress') {
     await bail(
-      `${body.error ?? 'Another deploy of this app is already in progress'}. It is committing now — ` +
-        'this run built and uploaded fine but did not release. Wait a moment and run the same deploy ' +
-        'again; if it keeps refusing for more than a couple of minutes, check `deepspace releases`.',
+      body.blocked
+        ? // Another release is uploading now or was left unfinished; the
+          // platform's sentence says which and what ends it.
+          `${body.error} This run built and uploaded fine but did not release.`
+        : `${body.error ?? 'Another deploy of this app is already in progress'}. It is committing now — ` +
+            'this run built and uploaded fine but did not release. Wait a moment and run the same deploy ' +
+            'again; if it keeps refusing for more than a couple of minutes, check `deepspace releases`.',
       'Deploy failed',
       'release_in_progress',
       true,
@@ -715,11 +751,14 @@ export function formatDeployWorkerError(
   // secrets_read_failed (DeepSpace store fault) and
   // release_reconciliation_pending ("rerun the same deploy unchanged" is the
   // server's whole instruction) are not Cloudflare incidents — the same
-  // misattribution the 1101/1102 guard below exists to prevent.
+  // misattribution the 1101/1102 guard below exists to prevent. Nor does
+  // live_script_unreadable need the incident advice: it says nothing was
+  // uploaded and to retry.
   if (
     code === 'cli_outdated' ||
     code === 'secrets_read_failed' ||
     code === 'release_reconciliation_pending' ||
+    code === 'live_script_unreadable' ||
     // Cloudflare deterministically rejected this upload; the sentence already
     // names the input to fix, and incident boilerplate would prescribe an
     // infinite wait-and-retry loop (AX S1, docs/audits/2026-09-01).

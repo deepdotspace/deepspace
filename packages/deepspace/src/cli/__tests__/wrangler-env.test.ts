@@ -232,6 +232,74 @@ describe('prepareWranglerEnvConfig', () => {
       prepared.cleanup()
     })
   })
+
+  const knowledgeApp = [
+    'name = "onlybuddy"',
+    'main = "worker.ts"',
+    '[vars]',
+    'APP_NAME = "onlybuddy"',
+    '[[ai_search]]',
+    'binding = "KNOWLEDGE"',
+    'instance_name = "auto"',
+    '[env.staging]',
+    'name = "onlybuddy-staging"',
+    '[[env.staging.ai_search]]',
+    'binding = "KNOWLEDGE"',
+    'instance_name = "auto"',
+  ].join('\n')
+
+  it('keeps the managed knowledge binding out of a local run, with or without an env', () => {
+    withTempDir((dir) => {
+      writeFileSync(join(dir, 'wrangler.toml'), knowledgeApp)
+      for (const envName of [undefined, 'staging']) {
+        const prepared = prepareWranglerEnvConfig(dir, envName, { localRuntime: true })
+        expect(prepared.configPath).toBeDefined()
+        const generated = readFileSync(prepared.configPath!, 'utf-8')
+        expect(generated).not.toContain('ai_search')
+        expect(generated).not.toContain('KNOWLEDGE')
+        expect(generated).toContain('main = "worker.ts"')
+        prepared.cleanup()
+        expect(existsSync(prepared.configPath!)).toBe(false)
+      }
+      // The source of truth still declares it for deploy.
+      expect(readFileSync(join(dir, 'wrangler.toml'), 'utf-8')).toContain('instance_name = "auto"')
+    })
+  })
+
+  it('leaves the build config untouched, so deploy still provisions knowledge', () => {
+    withTempDir((dir) => {
+      writeFileSync(join(dir, 'wrangler.toml'), knowledgeApp)
+      expect(prepareWranglerEnvConfig(dir, undefined).configPath).toBeUndefined()
+      const staging = prepareWranglerEnvConfig(dir, 'staging')
+      expect(readFileSync(staging.configPath!, 'utf-8')).toContain('instance_name = "auto"')
+      staging.cleanup()
+    })
+  })
+
+  it('writes no generated config for a local run that has nothing to drop', () => {
+    withTempDir((dir) => {
+      writeFileSync(join(dir, 'wrangler.toml'), 'name = "hopkins"\n')
+      expect(
+        prepareWranglerEnvConfig(dir, undefined, { localRuntime: true }).configPath,
+      ).toBeUndefined()
+    })
+  })
+
+  it('carries a later wrangler.toml edit into the generated config on refresh', () => {
+    withTempDir((dir) => {
+      writeFileSync(join(dir, 'wrangler.toml'), knowledgeApp)
+      const prepared = prepareWranglerEnvConfig(dir, undefined, { localRuntime: true })
+      writeFileSync(
+        join(dir, 'wrangler.toml'),
+        knowledgeApp.replace('APP_NAME = "onlybuddy"', 'APP_NAME = "onlybuddy"\nFEATURE = "on"'),
+      )
+      prepared.refresh()
+      const generated = readFileSync(prepared.configPath!, 'utf-8')
+      expect(generated).toContain('FEATURE = "on"')
+      expect(generated).not.toContain('ai_search')
+      prepared.cleanup()
+    })
+  })
 })
 
 describe('readWranglerConfig', () => {

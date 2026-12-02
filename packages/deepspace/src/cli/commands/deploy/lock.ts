@@ -13,8 +13,11 @@
  * ten-minute stall for a provably dead holder). "Stale" is judged the same
  * way install-status.ts judges its sentinel: the holder pid reads DEAD
  * (kill-0 never reports a live process dead; only zombies read falsely
- * alive), or the lock FILE is older than any real deploy (mtime — the
- * zombie-proof signal). Reclaim stays race-safe because the `wx` create is
+ * alive), or the lock FILE has gone untouched for DEPLOY_LOCK_MAX_AGE_MS
+ * (mtime — the zombie-proof signal). The holder touches it every minute while
+ * its event loop runs, since a large deploy's commit alone can take many
+ * minutes; a synchronous build step longer than the max age is not covered.
+ * Reclaim stays race-safe because the `wx` create is
  * retried once: two reclaimers can both remove the stale file, but only one
  * wins the recreate, and the loser refuses on the winner's fresh record.
  * A SIGINT/SIGTERM during a locked deploy now releases the lock, says so on
@@ -22,13 +25,15 @@
  * still prints.
  */
 import { randomUUID } from 'node:crypto'
-import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { appStateDir } from '../../lib/app-state'
 import { Refusal } from '../../lib/command'
 import { processAlive } from '../../lib/install-status'
 
-/** No deploy runs this long; an older lock file is a dead deploy's residue. */
+/** How often a live deploy touches its lock. */
+const DEPLOY_LOCK_RENEW_MS = 60_000
+/** A lock file untouched this long is a dead deploy's residue. */
 export const DEPLOY_LOCK_MAX_AGE_MS = 10 * 60_000
 
 interface DeployLockRecord {
@@ -93,7 +98,19 @@ export function acquireDeployLock(appDir: string): () => void {
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
 
+  const renew = setInterval(() => {
+    if (readLock(path)?.token !== record.token) return
+    try {
+      const now = new Date()
+      utimesSync(path, now, now)
+    } catch {
+      // Removed since the read; the next acquire settles it.
+    }
+  }, DEPLOY_LOCK_RENEW_MS)
+  renew.unref()
+
   function release(): void {
+    clearInterval(renew)
     process.removeListener('SIGINT', onSignal)
     process.removeListener('SIGTERM', onSignal)
     // A lock can be removed manually and replaced before an old deploy winds

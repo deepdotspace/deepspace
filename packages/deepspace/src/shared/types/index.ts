@@ -54,8 +54,29 @@ export interface RolePermissions {
   create: boolean
   update: PermissionLevel
   delete: PermissionLevel
-  /** If set, only these caller-supplied columns can be created or updated by this role. */
-  writableFields?: string[]
+  /**
+   * If set, only these caller-supplied columns can be created or updated by
+   * this role. A list applies to every write the role makes; an object keys
+   * the list by the writer's relationship to the record (see
+   * {@link WritableFieldsByRelationship}).
+   */
+  writableFields?: string[] | WritableFieldsByRelationship
+}
+
+/**
+ * `writableFields` per relationship, for rows that several people edit with
+ * different rights — a shared project's owner edits its settings, its
+ * collaborators only its content. A relationship that is not listed may
+ * write no fields; the role's `update` level still decides whether the write
+ * is allowed at all.
+ */
+export interface WritableFieldsByRelationship {
+  /** The record's owner (`ownerField`, else its creator). Every create counts as `own`. */
+  own?: string[]
+  /** A collaborator (`collaboratorsField`) who is not the owner. */
+  collaborator?: string[]
+  /** Anyone else the role's `update` level admits (a team member, a shared row, `update: true`). */
+  other?: string[]
 }
 
 export interface CollectionSchema {

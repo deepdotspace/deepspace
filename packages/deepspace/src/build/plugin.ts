@@ -12,7 +12,10 @@
  *      the same function on the artifact it ships);
  *   3. the client `dedupe` hint — two copies of React (or better-auth) break
  *      the SDK's hooks, and which packages must be single-instance is the SDK's
- *      knowledge, not the app's.
+ *      knowledge, not the app's;
+ *   4. wasm imported through a package export (`pkg/wasm?module`) — see
+ *      `resolveWasmModuleExport` below;
+ *   5. a dev-server restart that fails — see `reportFailedRestarts` below.
  *
  * Housing these here means a future fix to any of them ships in an SDK version
  * bump, with no edit to — and no migration of — a single app.
@@ -74,7 +77,114 @@ interface VitePluginLike {
   name: string
   enforce?: 'pre' | 'post'
   config(): { define: Record<string, string>; resolve: { dedupe: string[] } }
+  resolveId: {
+    order: 'pre'
+    filter: { id: RegExp }
+    handler(
+      this: ResolveContextLike,
+      source: string,
+      importer: string | undefined,
+      options: Record<string, unknown>,
+    ): Promise<ResolvedIdLike | null>
+  }
+  configureServer(server: RestartableServerLike): void
   closeBundle(): void
+}
+
+/** The part of Vite's dev server `reportFailedRestarts` touches. */
+interface RestartableServerLike {
+  config: { logger: { error(message: string): void } }
+  restart(forceOptimize?: boolean): Promise<void>
+}
+
+/** Exit code for "the dev server could not restart" — EX_TEMPFAIL. */
+export const DEV_RESTART_FAILED_EXIT_CODE = 75
+
+/**
+ * Make a failed dev-server restart visible, and recoverable under
+ * `deepspace dev`.
+ *
+ * Vite restarts in place when the Cloudflare plugin sees a wrangler config or
+ * `.dev.vars` change. If the Worker cannot load at that moment (an import of
+ * a missing file, a syntax error), Vite logs "server restart failed" and keeps
+ * the old server — but its Worker runtime was already handed to the failed
+ * instance, so every request answers 404 even after the file is fixed, until
+ * someone restarts the process by hand. That wedged the dev server several
+ * agents shared. A successful restart replaces `server.config` (Vite assigns
+ * the new server onto the old object); an unchanged one means it failed.
+ * Under `deepspace dev` (which sets DEEPSPACE_DEV_SUPERVISED) the process
+ * then exits, and `deepspace dev` starts a fresh one on the next file change.
+ */
+export function reportFailedRestarts(server: RestartableServerLike): void {
+  const restart = server.restart
+  server.restart = async function (this: RestartableServerLike, ...args: [boolean?]) {
+    const target = this ?? server
+    const before = target.config
+    await restart.apply(target, args)
+    if (target.config !== before) return
+    if (process.env.DEEPSPACE_DEV_SUPERVISED === '1') {
+      target.config.logger.error(
+        '[deepspace] The dev server could not restart (see the error above). Stopping it so ' +
+          '`deepspace dev` can start it fresh once you fix the error.',
+      )
+      process.exit(DEV_RESTART_FAILED_EXIT_CODE)
+    }
+    target.config.logger.error(
+      '[deepspace] The dev server could not restart (see the error above) and is no longer ' +
+        'serving the Worker. Fix the error, then restart the dev server.',
+    )
+  }
+}
+
+interface ResolvedIdLike {
+  id: string
+  external?: boolean | 'absolute' | 'relative'
+}
+
+interface ResolveContextLike {
+  environment?: { config?: { consumer?: string } }
+  resolve(
+    source: string,
+    importer: string | undefined,
+    options: Record<string, unknown>,
+  ): Promise<ResolvedIdLike | null>
+}
+
+/** The Cloudflare plugin's CompiledWasm rule, which it tests on the raw specifier. */
+const CLOUDFLARE_WASM_SPECIFIER = /\.wasm(\?module)?$/
+
+/**
+ * Resolve `import wasm from 'pkg/wasm?module'` — a package export that maps
+ * to a `.wasm` file — so the Cloudflare plugin compiles it as a WebAssembly
+ * module.
+ *
+ * The plugin matches its CompiledWasm rule against the specifier before
+ * resolution, so only a specifier that itself ends in `.wasm` or
+ * `.wasm?module` is recognized. A package-export specifier like
+ * `@jitl/quickjs-wasmfile-release-sync/wasm?module` built, but `deepspace dev`
+ * exited at boot with "Failed to parse source for import analysis … .wasm?module
+ * file format" because the module runner fetched the binary as JavaScript.
+ * This resolves the specifier without its query and, when it lands on a
+ * `.wasm` file, re-resolves the absolute `….wasm?module` path so the
+ * Cloudflare plugin's own rule handles it, in dev and in builds alike.
+ * Client code is left alone: `?module` is a Worker-only import form.
+ */
+export async function resolveWasmModuleExport(
+  this: ResolveContextLike,
+  source: string,
+  importer: string | undefined,
+  options: Record<string, unknown>,
+): Promise<ResolvedIdLike | null> {
+  if (!source.endsWith('?module') || CLOUDFLARE_WASM_SPECIFIER.test(source)) return null
+  if (this.environment?.config?.consumer === 'client') return null
+  const resolved = await this.resolve(source.slice(0, -'?module'.length), importer, {
+    ...options,
+    skipSelf: true,
+  })
+  if (!resolved || resolved.external) return null
+  const file = resolved.id.split('?')[0]
+  if (!file.endsWith('.wasm')) return null
+  return this.resolve(`${file}?module`, importer, { ...options, skipSelf: true })
 }
 
 export type DeepspaceBuildOptions = ResolveAppIdOptions
@@ -90,6 +200,10 @@ export function deepspaceBuild(options: DeepspaceBuildOptions): VitePluginLike {
         resolve: { dedupe: [...CLIENT_DEDUPE] },
       }
     },
+    // `order: 'pre'` runs this before Vite's resolver; this plugin's other
+    // hooks stay `post`.
+    resolveId: { order: 'pre', filter: { id: /\?module$/ }, handler: resolveWasmModuleExport },
+    configureServer: reportFailedRestarts,
     closeBundle() {
       // Cloudflare emits a preview-only `.dev.vars` beside each built worker.
       // Sweep every worker dir before reporting an unsafe one: an early throw

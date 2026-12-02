@@ -184,6 +184,18 @@ export function errorCode(err: unknown): string | undefined {
 }
 
 /**
+ * Whether a failure means the service could not be reached at all — the
+ * network is down, DNS failed, the connection was refused — as opposed to a
+ * refusal from a service that answered. Coded `network_error` failures come
+ * from the CLI's own clients; a raw `fetch` reports the same thing as
+ * `TypeError: fetch failed`. Any other TypeError is a bug, not an outage.
+ */
+export function isNetworkFailure(err: unknown): boolean {
+  if (errorCode(err) === 'network_error') return true
+  return err instanceof TypeError && err.message === 'fetch failed'
+}
+
+/**
  * API error slugs that genuinely confuse people → what to tell them. Slugs
  * whose meaning is obvious from the name (invalid_email, ...) stay unmapped
  * and render as-is; don't grow this into a mirror of the server's errors.

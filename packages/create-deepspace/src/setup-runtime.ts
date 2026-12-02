@@ -8,7 +8,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import * as p from '@clack/prompts'
 import spawn from 'cross-spawn'
 import { npmCommand, type InstallCommand } from './install-cmd'
@@ -270,10 +270,16 @@ export function installedSdkVersion(appDir: string): string | null {
  * the same for a signed-in and a signed-out shell. The one thing worth saying
  * out loud is WHOSE app it becomes — registration follows the login that
  * shell holds at the moment of first use, not the one that ran `npm create`.
+ *
+ * The `cd` names the directory the app was written to, relative to `cwd`:
+ * with `--name` that is the positional directory, not the app name.
  */
-export function nextStepsLines(project: Pick<PreparedProject, 'appName' | 'isInPlace'>): string[] {
+export function nextStepsLines(
+  project: Pick<PreparedProject, 'appDir' | 'isInPlace'>,
+  cwd = process.cwd(),
+): string[] {
   return [
-    ...(project.isInPlace ? [] : [`cd ${project.appName}`]),
+    ...(project.isInPlace ? [] : [`cd ${shellWord(relative(cwd, project.appDir) || '.')}`]),
     '# First use registers this app to the selected account. Check it:',
     'npx deepspace auth whoami',
     '# Register the app before committing its app id:',
@@ -292,6 +298,11 @@ export function nextStepsLines(project: Pick<PreparedProject, 'appName' | 'isInP
     '  npx deepspace add --list',
     '  npx deepspace add messaging',
   ]
+}
+
+/** `path` as one shell word: bare when it is plain, double-quoted otherwise. */
+function shellWord(path: string): string {
+  return /^[\w./\\-]+$/u.test(path) ? path : JSON.stringify(path)
 }
 
 function printNextSteps(project: PreparedProject): void {

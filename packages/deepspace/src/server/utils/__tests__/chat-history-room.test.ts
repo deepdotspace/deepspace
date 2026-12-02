@@ -18,7 +18,12 @@ import {
 } from '../chat-history'
 import { handleToolsRequest, type ToolsApiContext } from '../../handlers/tools-api'
 import { AI_CHATS_SCHEMA, AI_MESSAGES_SCHEMA } from '../../schemas/ai-chat'
-import { BASE_USERS_SCHEMA, SchemaRegistry, noopPermissionContext } from '../../schemas/registry'
+import {
+  BASE_USERS_SCHEMA,
+  SchemaRegistry,
+  noopPermissionContext,
+  type CollectionSchema,
+} from '../../schemas/registry'
 import { ensureCollectionTable } from '../../rooms/collection-table-migration'
 
 const OWNER = 'user-owner'
@@ -46,11 +51,15 @@ function makeSql(db: Database.Database): SqlStorage {
 }
 
 /** A DO stub whose fetch really runs the room's tools API against sqlite. */
-function makeRoom(db: Database.Database) {
+function makeRoom(
+  db: Database.Database,
+  chats: CollectionSchema = AI_CHATS_SCHEMA,
+  messages: CollectionSchema = AI_MESSAGES_SCHEMA,
+) {
   const sql = makeSql(db)
   const ctx: ToolsApiContext = {
     sql,
-    schemaRegistry: new SchemaRegistry([BASE_USERS_SCHEMA, AI_CHATS_SCHEMA, AI_MESSAGES_SCHEMA]),
+    schemaRegistry: new SchemaRegistry([BASE_USERS_SCHEMA, chats, messages]),
     state: { getWebSockets: () => [] } as unknown as DurableObjectState,
     getPermissionContext: () => noopPermissionContext,
     scopeId: 'app:t2m',
@@ -59,8 +68,8 @@ function makeRoom(db: Database.Database) {
     sendBinary: () => {},
   } as unknown as ToolsApiContext
   ensureCollectionTable(sql, BASE_USERS_SCHEMA)
-  ensureCollectionTable(sql, AI_CHATS_SCHEMA)
-  ensureCollectionTable(sql, AI_MESSAGES_SCHEMA)
+  ensureCollectionTable(sql, chats)
+  ensureCollectionTable(sql, messages)
 
   const stub = {
     fetch: (req: Request) => handleToolsRequest(ctx, req, 'tools/execute'),
@@ -70,6 +79,63 @@ function makeRoom(db: Database.Database) {
 
 const rows = (db: Database.Database, table: string) =>
   (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n
+
+describe('extended chat and message columns', () => {
+  // The schema extension the AI-chat guide recommends, as OnlyBuddy uses it.
+  const chats: CollectionSchema = {
+    ...AI_CHATS_SCHEMA,
+    columns: [
+      ...AI_CHATS_SCHEMA.columns,
+      { name: 'projectId', storage: 'text', interpretation: 'plain' },
+      { name: 'runState', storage: 'text', interpretation: 'plain' },
+    ],
+  }
+  const messages: CollectionSchema = {
+    ...AI_MESSAGES_SCHEMA,
+    columns: [...AI_MESSAGES_SCHEMA.columns, { name: 'usage', storage: 'text', interpretation: { kind: 'json' } }],
+  }
+
+  it('writes and returns the app columns through the helpers', async () => {
+    const { stub } = makeRoom(new Database(':memory:'), chats, messages)
+    const chat = await createChat(stub, OWNER, { title: 'Plan', extra: { projectId: 'p1' } })
+    expect(chat.extra).toEqual({ projectId: 'p1' })
+
+    expect(await updateChat(stub, chat.recordId, OWNER, { extra: { runState: 'running' } })).toBe(true)
+    expect((await getChat(stub, chat.recordId, OWNER))?.extra).toEqual({
+      projectId: 'p1',
+      runState: 'running',
+    })
+
+    await appendMessage(stub, {
+      id: 'm1',
+      chatId: chat.recordId,
+      userId: OWNER,
+      role: 'assistant',
+      content: 'done',
+      extra: { usage: { inputTokens: 12, outputTokens: 3 } },
+    })
+    const [message] = await loadMessages(stub, chat.recordId, OWNER)
+    expect(message.extra).toEqual({ usage: { inputTokens: 12, outputTokens: 3 } })
+  })
+
+  it('refuses extra that would override a base column such as the owner', async () => {
+    const { stub } = makeRoom(new Database(':memory:'), chats, messages)
+    await expect(createChat(stub, OWNER, { extra: { userId: 'someone-else' } })).rejects.toThrow(
+      /may not set base column\(s\) userId/,
+    )
+    const chat = await createChat(stub, OWNER)
+    await expect(
+      appendMessage(stub, {
+        id: 'm1',
+        chatId: chat.recordId,
+        userId: OWNER,
+        role: 'user',
+        content: 'hi',
+        extra: { chatId: 'other-chat' },
+      }),
+    ).rejects.toThrow(/chatId/)
+  })
+})
 
 describe('chat delete against a real RecordRoom', () => {
   let db: Database.Database

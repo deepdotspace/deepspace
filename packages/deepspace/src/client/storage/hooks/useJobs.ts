@@ -7,6 +7,10 @@
  * `jobs` stays current without polling. `enqueue` returns a promise that
  * resolves with the new jobId once the server acks.
  *
+ * `jobs` holds the signed-in user's own jobs — the ones they enqueued — plus
+ * every other job only when the room's `authorizeAllJobs` admits them (the
+ * scaffold admits admins). `cancel` and `retry` follow the same rule.
+ *
  * Client-side names (`JobView`, `JobStatusView`) differ from the
  * server-side equivalents (`Job`, `JobStatus` in `deepspace/worker`) so
  * apps importing from both ends don't get type collisions.
@@ -149,6 +153,14 @@ export function useJobs<P = unknown, R = unknown>(
         dispatch<ServerMessage>(event.data, {
           [MSG.AUTH]: (p) => {
             if (!p.canWrite) rejectAllPending(new Error('JobRoom write access denied'))
+          },
+          [MSG.ACK]: (p) => {
+            if (p.success) return
+            const pending = pendingEnqueueRef.current.get(p.requestId)
+            if (!pending) return
+            clearTimeout(pending.timer)
+            pendingEnqueueRef.current.delete(p.requestId)
+            pending.reject(new Error(p.error))
           },
           [MSG.JOB_UPDATE]: (p) => {
             if (p.kind === 'snapshot' && Array.isArray(p.jobs)) {

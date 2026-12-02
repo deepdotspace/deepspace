@@ -12,7 +12,7 @@ import {
   collectionTableName,
 } from '../schemas/registry'
 import { executeQuery, type SubscriptionContext } from './subscriptions'
-import { getAllUsers, getUser } from './users'
+import { applyRoleChange, getAllUsers, getUser } from './users'
 import { handleToolsRequest } from './tools-api'
 
 export interface DebugApiContext extends SubscriptionContext {
@@ -147,12 +147,7 @@ async function handleDebugSetRole(ctx: DebugApiContext, request: Request): Promi
     }, { status: 404, headers: CORS_HEADERS })
   }
 
-  // Update role in c_users table
-  const now = new Date().toISOString()
-  ctx.sql.exec(
-    `UPDATE c_users SET col_role = ?, _updated_at = ? WHERE _row_id = ?`,
-    body.role, now, user.id
-  )
+  applyRoleChange(ctx, user.id, body.role)
 
   return Response.json({
     userId: user.id,

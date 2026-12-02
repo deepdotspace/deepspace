@@ -64,11 +64,13 @@ export function DocumentationHeader({
 function BrandLogo({ data }: { data: DocumentationRuntimeData }): ReactElement {
   const { logo, logoDark } = data.config.theme
   if (logo) {
+    // The site's own name, not a fixed English label: "Documentation" here
+    // replaced the product name on every site, translated ones included.
     return (
       <>
         <img className="documentation-brand-logo documentation-brand-logo-light" src={logo} alt="" />
         <img className="documentation-brand-logo documentation-brand-logo-dark" src={logoDark ?? logo} alt="" />
-        <span className="documentation-brand-product">Documentation</span>
+        <span className="documentation-brand-product">{data.config.name}</span>
       </>
     )
   }

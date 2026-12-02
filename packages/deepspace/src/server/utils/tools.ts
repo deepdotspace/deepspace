@@ -19,10 +19,17 @@ export interface ToolSchema {
 /**
  * Discriminated union so callers don't have to guard on `error` being
  * defined when `success` is false — TS enforces the invariant.
+ *
+ * `code` names the refusals a caller is expected to branch on, so nobody
+ * has to match the prose: `not_found` (no record with that id), and
+ * `conflict` (a create-only write found the id taken, or an `ifUpdatedAt`
+ * precondition no longer holds).
  */
 export type ToolResult =
   | { success: true; data?: unknown }
-  | { success: false; error: string }
+  | { success: false; error: string; code?: ToolErrorCode }
+
+export type ToolErrorCode = 'not_found' | 'conflict'
 
 /**
  * Page size the assistant defaults to for `records.query` when it omits
@@ -102,11 +109,13 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
   },
   {
     name: 'records.create',
-    description: 'Create a new record in a collection',
+    description:
+      'Create a new record in a collection. With a `recordId` and no `ifAbsent`, the given fields are merged into an existing record with that id (upsert).',
     params: {
       collection: { type: 'string', description: 'Collection name', required: true },
       data: { type: 'object', description: 'Record data matching the collection schema', required: true },
       recordId: { type: 'string', description: 'Custom record ID (auto-generated if omitted)', required: false },
+      ifAbsent: { type: 'boolean', description: 'Only create: refuse with code "conflict" when a record with this recordId already exists', required: false },
     }
   },
   {
@@ -116,6 +125,7 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       collection: { type: 'string', description: 'Collection name', required: true },
       recordId: { type: 'string', description: 'Record ID to update', required: true },
       data: { type: 'object', description: 'Fields to update (merged with existing data)', required: true },
+      ifUpdatedAt: { type: 'string', description: 'Only update if the record\'s updatedAt still equals this value (from a previous read); otherwise refuse with code "conflict"', required: false },
     }
   },
   {

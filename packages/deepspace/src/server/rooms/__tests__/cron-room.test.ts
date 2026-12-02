@@ -154,21 +154,61 @@ class TestCronRoom extends CronRoom {
 }
 
 describe('CronRoom configuration boundary', () => {
-  it('rejects an invalid schedule before creating scheduler tables', () => {
+  it('refuses an invalid task without stopping the valid ones, and never stores it', () => {
     const db = new Database(':memory:')
     const { state } = makeState(db)
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
 
-    expect(
-      () =>
-        new TestCronRoom(
-          state,
-          {},
-          {
-            tasks: [{ name: 'bad-cron', schedule: '* * * *', timezone: 'UTC' }],
-          },
-        ),
-    ).toThrow(/5 fields/)
-    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).toEqual([])
+    try {
+      const room = new TestCronRoom(
+        state,
+        {},
+        {
+          tasks: [
+            { name: 'automations.tick', intervalMinutes: 1 },
+            { name: 'bad-cron', schedule: '* * * *', timezone: 'UTC' },
+          ],
+        },
+      )
+      room.init()
+
+      expect(db.prepare('SELECT name FROM cron_tasks').all()).toEqual([
+        { name: 'automations.tick' },
+      ])
+      expect(
+        db.prepare('SELECT next_run_at FROM cron_tasks WHERE name = ?').get('automations.tick'),
+      ).toEqual({ next_run_at: expect.any(String) })
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('"bad-cron" is not scheduled'))
+
+      room.connect({ userId: 'a', userName: 'a', userEmail: '', role: ROLES.ADMIN })
+      const tasks = room.sent.find((message) => message.type === MSG.CRON_TASKS) as
+        | { payload: { tasks: Array<{ name: string; configError?: string }> } }
+        | undefined
+      expect(tasks?.payload.tasks).toEqual([
+        expect.objectContaining({ name: 'automations.tick' }),
+        expect.objectContaining({ name: 'bad-cron', configError: expect.stringMatching(/5 fields/) }),
+      ])
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('stops a stored task whose edit made it invalid instead of running its old schedule', () => {
+    const db = new Database(':memory:')
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      new TestCronRoom(makeState(db).state, {}, {
+        tasks: [{ name: 'digest', intervalMinutes: 60 }],
+      }).init()
+      expect(db.prepare('SELECT name FROM cron_tasks').all()).toEqual([{ name: 'digest' }])
+
+      new TestCronRoom(makeState(db).state, {}, {
+        tasks: [{ name: 'digest', schedule: '0 9 * *', timezone: 'Asia/Shanghai' }],
+      }).init()
+      expect(db.prepare('SELECT name FROM cron_tasks').all()).toEqual([])
+    } finally {
+      errors.mockRestore()
+    }
   })
 })
 

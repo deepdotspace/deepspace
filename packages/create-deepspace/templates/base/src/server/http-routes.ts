@@ -27,10 +27,21 @@ import {
   nativeAuthSignOut,
   nativeAuthStart,
   nativeAuthToken,
+  socialSignInComplete,
+  socialSignInStart,
 } from 'deepspace/worker'
 import type { ExpoAuthBridgeOptions, JwtVerifierConfig, VerifyResult } from 'deepspace/worker'
 import { integrations } from '../integrations.js'
 import type { AppContext, Env } from '../../worker.js'
+
+/**
+ * Where a signed-in person lands when sign-in did not start from a page in
+ * the app (`signIn.social` and `<AuthOverlay />` return to the page they
+ * started on). `/` is a static page (no auth/realtime providers), so landing
+ * there would strand the user; `/home` is the dynamic app boundary. Change it
+ * if the app's signed-in home lives elsewhere.
+ */
+const SIGNED_IN_HOME = '/home'
 
 function jwtConfig(env: Env): JwtVerifierConfig {
   return { publicKey: env.AUTH_JWT_PUBLIC_KEY, issuer: env.AUTH_JWT_ISSUER }
@@ -82,50 +93,15 @@ export function registerAuthAndIntegrationRoutes(app: Hono<AppContext>): void {
   app.get('/api/auth/native-me', (c) => nativeAuthMe(c.req.raw, c.env))
   app.post('/api/auth/native-signout', (c) => nativeAuthSignOut(c.req.raw, c.env))
 
-  // Social OAuth redirect + code exchange.
-  app.get('/api/auth/social-redirect', (c) => {
-    const provider = c.req.query('provider')
-    if (!provider) return c.json({ error: 'Missing provider' }, 400)
-
-    const appOrigin = new URL(c.req.url).origin
-    const authOrigin = new URL(c.env.AUTH_WORKER_URL).origin
-
-    return c.redirect(
-      `${authOrigin}/login/social?provider=${encodeURIComponent(provider)}&returnTo=${encodeURIComponent(appOrigin)}`,
-    )
-  })
+  // Social sign-in: start on the auth worker, then trade the one-time code
+  // for the session cookie and return to the page sign-in started on.
+  app.get('/api/auth/social-redirect', (c) => socialSignInStart(c.req.raw, c.env))
 
   app.get('/api/auth/oauth-complete', async (c) => {
     if (c.req.query('redirect_uri')) {
       return nativeAuthCallback(c.req.raw, c.env, nativeAuthOptions(c.env))
     }
-    const code = c.req.query('code')
-    const appOrigin = new URL(c.req.url).origin
-    // Land the signed-in user in the app, not on the static landing. `/` is a
-    // static page (no auth/realtime providers), so redirecting there after auth
-    // would strand the user; `/home` is the dynamic app boundary.
-    const appHome = `${appOrigin}/home`
-
-    if (!code) return c.redirect(appHome)
-
-    const res = await authWorkerFetch(c.env, '/api/auth/exchange-code', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
-    })
-
-    if (!res.ok) return c.redirect(appHome)
-    const data = (await res.json()) as { sessionToken?: string }
-    if (!data.sessionToken) return c.redirect(appHome)
-    const sessionToken = data.sessionToken
-
-    return new Response(null, {
-      status: 302,
-      headers: {
-        Location: appHome,
-        'Set-Cookie': `${SESSION_COOKIE}=${encodeURIComponent(sessionToken)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`,
-      },
-    })
+    return socialSignInComplete(c.req.raw, c.env, { home: SIGNED_IN_HOME })
   })
 
   app.all('/api/auth/sign-out', async (c) => {

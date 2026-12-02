@@ -17,6 +17,7 @@ import {
   installedSdkVersion,
   nextStepsLines,
 } from '../setup-runtime'
+import { resolveTarget } from '../project-template'
 
 /**
  * The scaffold names the SDK version it installed, read off disk rather than
@@ -48,10 +49,11 @@ describe('installedSdkVersion', () => {
  * runs, which is no longer necessarily the shell that scaffolded it.
  */
 describe('nextStepsLines', () => {
-  const project = { appName: 'demo', isInPlace: false }
+  const cwd = join(tmpdir(), 'work')
+  const project = { appDir: join(cwd, 'demo'), isInPlace: false }
 
   it('registers explicitly and offers local development before deploy', () => {
-    const lines = nextStepsLines(project)
+    const lines = nextStepsLines(project, cwd)
     expect(lines).toContain('npx deepspace app init --json')
     // Inspect the selected identity without redirecting independent agents to OAuth.
     expect(lines).not.toContain('npx deepspace auth login')
@@ -63,13 +65,27 @@ describe('nextStepsLines', () => {
   })
 
   it('says which account first use will register the app to', () => {
-    const note = nextStepsLines(project).join('\n')
+    const note = nextStepsLines(project, cwd).join('\n')
     expect(note).toContain('registers this app')
     expect(note).toContain('npx deepspace auth whoami')
   })
 
   it('drops the cd line when scaffolding in place', () => {
-    expect(nextStepsLines({ appName: 'demo', isInPlace: true })[0]).not.toContain('cd ')
+    expect(nextStepsLines({ appDir: cwd, isInPlace: true }, cwd)[0]).not.toContain('cd ')
+  })
+
+  it('cds into the directory the app was written to when --name names it differently', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'create-deepspace-next-'))
+    try {
+      // `npm create deepspace@latest feature-rebuild -- --name onlybuddy`
+      const target = resolveTarget('feature-rebuild', 'onlybuddy', parent)
+      expect(nextStepsLines(target, parent)[0]).toBe('cd feature-rebuild')
+      expect(nextStepsLines({ appDir: join(parent, 'my dir'), isInPlace: false }, parent)[0]).toBe(
+        'cd "my dir"',
+      )
+    } finally {
+      rmSync(parent, { recursive: true, force: true })
+    }
   })
 })
 

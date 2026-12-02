@@ -10,6 +10,8 @@ export * from './server/schemas'
 export * from './shared/protocol'
 export * from './shared/ai-models'
 export * from './shared/app-routing'
+// Platform transport for deploy-worker routes that outlast a client's wait; not an app API.
+export { HEARTBEAT_HEADER, heartbeatResponse } from './shared/heartbeat-response'
 export * from './shared/platform-proxy'
 export * from './shared/sandbox'
 export { authenticatedRoomRequest } from './shared/room-identity-headers'
@@ -60,6 +62,9 @@ export {
   nativeAuthSignOut,
 } from './server/expo-auth'
 export type { ExpoAuthBridgeOptions, ExpoAuthWorkerEnv } from './server/expo-auth'
+export { socialSignInStart, socialSignInComplete } from './server/social-sign-in'
+export type { SocialSignInCompleteOptions } from './server/social-sign-in'
+export { SIGN_IN_RETURN_COOKIE, signInReturnPath } from './shared/sign-in-return'
 // Shared platform-error contract used by scaffolded server integrations.
 // Keep server actions on the same human `error` / machine `code` shape as
 // the browser integration client instead of maintaining a second decoder.

@@ -3,6 +3,11 @@
  * Jobs run inside alarms unless listed in `backgroundJobTypes`.
  * Use `ctx.continue` to save a checkpoint for the next run.
  * After a restart, interrupted running jobs are retried or failed.
+ *
+ * Each job belongs to the user who enqueued it (`job.enqueuedBy`): a client
+ * observes, cancels and retries only its own jobs unless `authorizeAllJobs`
+ * admits it to everyone's. `enqueuedBy` is the identity a handler should
+ * authorize against — `payload` is whatever the caller sent.
  */
 
 /// <reference types="@cloudflare/workers-types" />
@@ -37,6 +42,15 @@ export interface Job<P = unknown> {
   enqueuedAt: string
   startedAt?: string | null
   completedAt?: string | null
+  /**
+   * Who enqueued the job, and the only trusted identity on it. Set from the
+   * socket's verified user for a client enqueue, or by worker code through
+   * `enqueueJob(..., { enqueuedBy })` / `this.enqueue(..., { enqueuedBy })`;
+   * `null` when server code enqueued it without one. `payload` is
+   * caller-supplied: any client allowed to enqueue can send any payload, so
+   * a handler that acts for a user must read the user from here, never from
+   * `payload.userId`.
+   */
   enqueuedBy?: string | null
   /** Set when a previous run called `ctx.continue(state)`. */
   resumeFrom?: unknown
@@ -52,11 +66,27 @@ export interface JobContext {
    */
   continue(state: unknown, options?: { afterMs?: number }): void
   /**
-   * Fires when a JOB_CANCEL arrives while this job is running in this
-   * isolate. Cross-isolate cancels still mark the row `canceled` but
-   * can't fire this signal.
+   * Fires when the job is canceled while it runs, by a client's JOB_CANCEL
+   * or by `cancelJob()` from worker code.
    */
   signal: AbortSignal
+}
+
+/**
+ * Throw from `onJob` when retrying cannot help (out of credits, input the
+ * job can never accept). The job goes straight to `failed` with this
+ * message, whatever attempts remain. A manual retry (`job.retry`) still
+ * runs it again.
+ *
+ * ```ts
+ * if (response.status === 402) throw new NonRetryableJobError('Your credits ran out.')
+ * ```
+ */
+export class NonRetryableJobError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'NonRetryableJobError'
+  }
 }
 
 export interface JobRoomConfig {
@@ -77,6 +107,23 @@ export interface JobRoomConfig {
   authorizeWrite?: (user: UserAttachment) => boolean | Promise<boolean>
   /** Re-check whether a connected user may observe the queue. Defaults to authorizeWrite. */
   authorizeRead?: (user: UserAttachment) => boolean | Promise<boolean>
+  /**
+   * Whether a connected user may observe, cancel and retry jobs that other
+   * users enqueued, and jobs server code enqueued without `enqueuedBy`.
+   * Defaults to nobody: every user sees and manages only their own jobs, so a
+   * job's payload, progress, result and error never reach other members.
+   * Admit admins (`resolveAppRole(env, user.userId) === 'admin'`) for an
+   * operator view, or everyone with read access (`() => true`) for a queue
+   * that is shared by design.
+   */
+  authorizeAllJobs?: (user: UserAttachment) => boolean | Promise<boolean>
+  /**
+   * Job types a client may enqueue over the socket. Other types are refused
+   * on the socket and stay available to worker code (`enqueueJob`,
+   * `this.enqueue`), so work that needs a server-side authorization check
+   * first cannot be started directly by a client. Defaults to every type.
+   */
+  clientJobTypes?: readonly string[]
 }
 
 interface JobAttachment extends UserAttachment {
@@ -110,6 +157,8 @@ export abstract class JobRoom<
   private readonly backgroundJobTypes: ReadonlySet<string>
   private readonly authorizeWrite: (user: UserAttachment) => boolean | Promise<boolean>
   private readonly authorizeRead: (user: UserAttachment) => boolean | Promise<boolean>
+  private readonly authorizeAllJobs: (user: UserAttachment) => boolean | Promise<boolean>
+  private readonly clientJobTypes: ReadonlySet<string> | null
   private broadcastQueue: Promise<void> = Promise.resolve()
 
   /** In-flight jobs in this isolate; lets same-isolate JOB_CANCEL fire the signal. */
@@ -128,6 +177,8 @@ export abstract class JobRoom<
     this.authorizeWrite =
       config.authorizeWrite ?? ((user) => user.role === ROLES.MEMBER || user.role === ROLES.ADMIN)
     this.authorizeRead = config.authorizeRead ?? this.authorizeWrite
+    this.authorizeAllJobs = config.authorizeAllJobs ?? (() => false)
+    this.clientJobTypes = config.clientJobTypes ? new Set(config.clientJobTypes) : null
   }
 
   private ensureInitialized(): void {
@@ -177,7 +228,13 @@ export abstract class JobRoom<
     this.ensureInitialized()
     const { canRead, canWrite } = await this.resolveAccess(user)
     this.sendTo(ws, { type: MSG.AUTH, payload: { canWrite } })
-    this.sendTo(ws, serverBuild.jobSnapshot(canRead ? this.getRecentJobs(this.snapshotLimit) : []))
+    const jobs = !canRead
+      ? []
+      : this.getRecentJobs(
+          this.snapshotLimit,
+          (await this.authorizeAllJobs(user)) ? null : user.userId,
+        )
+    this.sendTo(ws, serverBuild.jobSnapshot(jobs))
     return { ...user, canWrite }
   }
 
@@ -213,8 +270,20 @@ export abstract class JobRoom<
       case MSG.JOB_ENQUEUE: {
         const requestId = String(payload.requestId ?? '')
         const jobType = String(payload.type ?? '')
+        // A refused enqueue is answered with the request's own id, so the
+        // caller's promise rejects with the reason instead of timing out.
         if (!jobType) {
-          this.sendTo(ws, serverBuild.error('JOB_ENQUEUE missing type'))
+          this.sendTo(ws, serverBuild.ackFailure(requestId, 'JOB_ENQUEUE missing type'))
+          return
+        }
+        if (this.clientJobTypes && !this.clientJobTypes.has(jobType)) {
+          this.sendTo(
+            ws,
+            serverBuild.ackFailure(
+              requestId,
+              `JOB_ENQUEUE refused: job type ${JSON.stringify(jobType)} is not enqueued by clients`,
+            ),
+          )
           return
         }
         const job = this.insertJob({
@@ -242,6 +311,10 @@ export abstract class JobRoom<
           this.sendTo(ws, serverBuild.error('JOB_CANCEL missing jobId'))
           return
         }
+        if (!(await this.mayManageJob(user, jobId))) {
+          this.sendTo(ws, serverBuild.error(notYourJobError('JOB_CANCEL', jobId)))
+          return
+        }
         this.cancelJob(jobId)
         break
       }
@@ -250,6 +323,10 @@ export abstract class JobRoom<
         const jobId = String(payload.jobId ?? '')
         if (!jobId) {
           this.sendTo(ws, serverBuild.error('JOB_RETRY missing jobId'))
+          return
+        }
+        if (!(await this.mayManageJob(user, jobId))) {
+          this.sendTo(ws, serverBuild.error(notYourJobError('JOB_RETRY', jobId)))
           return
         }
         this.retryJob(jobId)
@@ -286,6 +363,20 @@ export abstract class JobRoom<
   protected async onRequest(request: Request): Promise<Response> {
     this.ensureInitialized()
     const url = new URL(request.url)
+    // Exact paths: the app's public /ws/jobs/:roomId route forwards requests
+    // here as they arrived, so a suffix match would let a crafted public path
+    // reach these. Worker helpers always call these exact internal URLs.
+    if (request.method === 'GET' && url.pathname === '/job') {
+      const job = this.getJobById(url.searchParams.get('id') ?? '')
+      return Response.json({ job }, { status: job ? 200 : 404 })
+    }
+    if (request.method === 'POST' && url.pathname === '/cancel') {
+      const body = (await request.json().catch(() => null)) as { jobId?: unknown } | null
+      const jobId = typeof body?.jobId === 'string' ? body.jobId : ''
+      if (!this.getJobById(jobId)) return Response.json({ job: null }, { status: 404 })
+      this.cancelJob(jobId)
+      return Response.json({ job: this.getJobById(jobId) })
+    }
     if (request.method !== 'POST' || !url.pathname.endsWith('/enqueue')) {
       return new Response('Not Found', { status: 404 })
     }
@@ -509,6 +600,7 @@ export abstract class JobRoom<
     let outcome: 'succeeded' | 'failed' | 'continued' = 'succeeded'
     let result: unknown
     let errorMessage: string | undefined
+    let retryable = true
 
     try {
       const ctx = this.makeContext(row.id, attempt, controller.signal)
@@ -517,6 +609,7 @@ export abstract class JobRoom<
     } catch (e) {
       outcome = 'failed'
       errorMessage = e instanceof Error ? e.message : String(e)
+      retryable = !(e instanceof NonRetryableJobError)
       // ONE string: Workers Logs renders an Error object passed to console.*
       // as its frames only (see CronRoom.executeTask); loggableError carries
       // message + frames + bounded causes, capped at the reader's budget.
@@ -574,8 +667,9 @@ export abstract class JobRoom<
       return
     }
 
-    // Failure path. Retry if we have attempts left.
-    if (attempt < row.max_attempts) {
+    // Failure path. Retry if we have attempts left, counted against the row
+    // as it is now: the handler may have lowered max_attempts while it ran.
+    if (retryable && attempt < current.maxAttempts) {
       // Back off the retry by `retryBackoffMs` so a tight crash-loop
       // doesn't burn the alarm wall budget. Clear progress so the next
       // attempt starts fresh — a job that died at 80% should not show
@@ -644,15 +738,23 @@ export abstract class JobRoom<
     }
   }
 
-  private readRunState(jobId: string): { status: JobStatus; attempts: number } | null {
+  private readRunState(
+    jobId: string,
+  ): { status: JobStatus; attempts: number; maxAttempts: number } | null {
     const row = this.sql
-      .exec(`SELECT status, attempts FROM jobs WHERE id = ?`, jobId)
-      .toArray()[0] as { status: JobStatus; attempts: number } | undefined
-    return row ?? null
+      .exec(`SELECT status, attempts, max_attempts FROM jobs WHERE id = ?`, jobId)
+      .toArray()[0] as { status: JobStatus; attempts: number; max_attempts: number } | undefined
+    return row ? { status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts } : null
   }
 
-  /** Reauthorize every live event so role revocation does not leave a stale reader. */
+  /**
+   * Send one job event to every live socket that may observe that job — its
+   * enqueuer's, and those `authorizeAllJobs` admits — reauthorizing each
+   * reader so role revocation does not leave a stale one. A message that
+   * carries no job reaches only `authorizeAllJobs` readers.
+   */
   protected broadcast(message: ServerMessage, exclude?: WebSocket): void {
+    const enqueuedBy = jobOf(message)?.enqueuedBy ?? null
     this.broadcastQueue = this.broadcastQueue.then(async () => {
       await Promise.all(
         this.getWebSockets().map(async (ws) => {
@@ -660,6 +762,8 @@ export abstract class JobRoom<
           try {
             const user = this.getAttachment(ws)
             if (!user) return
+            const own = enqueuedBy !== null && enqueuedBy === user.userId
+            if (!own && !(await this.authorizeAllJobs(user))) return
             if (await this.authorizeRead(user)) this.sendTo(ws, message)
           } catch {
             // Authorization failures deny this event without poisoning the queue.
@@ -668,6 +772,17 @@ export abstract class JobRoom<
       )
     })
     this.state.waitUntil(this.broadcastQueue)
+  }
+
+  /** Whether this user may cancel or retry the job: theirs, or admitted to all. */
+  private async mayManageJob(user: UserAttachment, jobId: string): Promise<boolean> {
+    const row = this.sql.exec(`SELECT enqueued_by FROM jobs WHERE id = ?`, jobId).toArray()[0] as
+      | { enqueued_by: string | null }
+      | undefined
+    // A missing job is answered by cancelJob/retryJob's own no-op.
+    if (!row) return true
+    if (row.enqueued_by !== null && row.enqueued_by === user.userId) return true
+    return await this.authorizeAllJobs(user)
   }
 
   private async resolveAccess(
@@ -781,7 +896,21 @@ export abstract class JobRoom<
   // Read helpers
   // ==========================================================================
 
-  private getRecentJobs(limit: number): Job[] {
+  /** Most recent jobs, live ones first; only `enqueuedBy`'s when it is given. */
+  private getRecentJobs(limit: number, enqueuedBy: string | null): Job[] {
+    if (enqueuedBy !== null) {
+      const rows = this.sql
+        .exec(
+          `SELECT * FROM jobs
+            WHERE enqueued_by = ?
+            ORDER BY (status IN ('queued','running')) DESC, enqueued_at DESC
+            LIMIT ?`,
+          enqueuedBy,
+          limit,
+        )
+        .toArray() as unknown as JobRow[]
+      return rows.map(rowToJobView)
+    }
     const rows = this.sql
       .exec(
         `SELECT * FROM jobs
@@ -859,6 +988,50 @@ export async function enqueueJob(
   return data.job.id
 }
 
+/**
+ * Read one job from worker code: its status, progress, result or error.
+ * `null` when the room has no such job (never enqueued, or pruned after
+ * `retentionMs`). Poll it to wait for a job enqueued from a server action.
+ */
+export async function getJob(
+  namespace: DurableObjectNamespace,
+  roomId: string,
+  jobId: string,
+): Promise<Job | null> {
+  const stub = namespace.get(namespace.idFromName(roomId))
+  const res = await stub.fetch(
+    `https://job-room.internal/job?id=${encodeURIComponent(jobId)}`,
+  )
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`getJob failed: ${res.status} ${await res.text().catch(() => '')}`)
+  return ((await res.json()) as { job: Job }).job
+}
+
+/**
+ * Cancel a job from worker code — a queued job never runs, and a running
+ * handler's `ctx.signal` fires. Returns the job as it stands afterwards, or
+ * `null` when the room has no such job. A finished job is left as it is.
+ * This is trusted worker code: check that the caller may cancel the job
+ * (`job.enqueuedBy`, via `getJob`) before calling it for them.
+ */
+export async function cancelJob(
+  namespace: DurableObjectNamespace,
+  roomId: string,
+  jobId: string,
+): Promise<Job | null> {
+  const stub = namespace.get(namespace.idFromName(roomId))
+  const res = await stub.fetch(
+    new Request('https://job-room.internal/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId }),
+    }),
+  )
+  if (res.status === 404) return null
+  if (!res.ok) throw new Error(`cancelJob failed: ${res.status} ${await res.text().catch(() => '')}`)
+  return ((await res.json()) as { job: Job }).job
+}
+
 // ============================================================================
 // Internals
 // ============================================================================
@@ -909,4 +1082,15 @@ function safeStringify(value: unknown): string {
     // Fallback so cyclic payloads don't break the insert.
     return JSON.stringify({ __unserializable__: String(value) })
   }
+}
+
+/** The job a job-event message is about, when it carries one. */
+function jobOf(message: ServerMessage): Job | undefined {
+  const payload = (message as { payload?: { job?: unknown } }).payload
+  const job = payload?.job
+  return job && typeof job === 'object' ? (job as Job) : undefined
+}
+
+function notYourJobError(operation: string, jobId: string): string {
+  return `${operation} refused: job ${jobId} was enqueued by another user`
 }

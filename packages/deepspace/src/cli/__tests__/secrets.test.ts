@@ -123,6 +123,10 @@ describe('upload parsing', () => {
     expect(() => parseSecretsUpload('APP_OWNER_JWT=x')).toThrow(/managed by the DeepSpace SDK/)
   })
 
+  it('rejects DEEPSPACE_DEV, the local-only dev flag', () => {
+    expect(() => parseSecretsUpload('DEEPSPACE_DEV=true')).toThrow(/managed by the DeepSpace SDK/)
+  })
+
   it('fails closed on malformed dotenv lines without echoing their value', () => {
     expect(() => parseSecretsUpload('# note\nOK=1\nnot a line')).toThrow(
       /line 3: expected KEY=value/,

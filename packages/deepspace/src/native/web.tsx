@@ -9,6 +9,7 @@ import { useMemo, type ReactElement } from 'react'
 import { DeepSpaceAuthProvider } from '../client/auth/DeepSpaceAuthProvider'
 import { useAuth as useBrowserAuth } from '../client/auth/hooks'
 import { authClient, signOut as endBrowserSession } from '../client/auth/client'
+import { currentReturnPath, socialRedirectPath } from '../client/auth/social-sign-in'
 import { clearAuthToken, getAuthToken } from '../client/auth/token'
 import { DeepSpaceExpoError } from '../expo-errors'
 import { KeyboardShortcutsRoot } from '../client/input/keyboard'
@@ -65,7 +66,7 @@ class DeepSpaceWebClient implements Pick<DeepSpaceExpoClient, keyof DeepSpaceExp
   }
 
   async signIn(provider: ExpoAuthProvider = 'google'): Promise<DeepSpaceExpoUser> {
-    window.location.assign(`/api/auth/social-redirect?provider=${encodeURIComponent(provider)}`)
+    window.location.assign(socialRedirectPath(provider, currentReturnPath()))
     // The page navigates away; this never settles.
     return new Promise<DeepSpaceExpoUser>(() => {})
   }

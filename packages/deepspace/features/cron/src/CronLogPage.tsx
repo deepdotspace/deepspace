@@ -68,14 +68,21 @@ export default function CronLogPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-border/50">
-            {tasks.map((task) => (
-              <tr key={task.name} data-testid="cron-task-row" data-task={task.name}>
+            {tasks.map((task, index) => (
+              // A refused duplicate shares its name with the task that runs.
+              <tr key={`${task.name}-${index}`} data-testid="cron-task-row" data-task={task.name}>
                 <td className={`${TD} font-medium text-foreground`}>{task.name}</td>
-                <td className={`${TD} text-foreground`}>
-                  {task.schedule
-                    ? `${task.schedule} (${task.timezone ?? 'UTC'})`
-                    : `every ${task.intervalMinutes ?? '?'} min`}
-                </td>
+                {task.configError ? (
+                  <td data-testid="cron-task-config-error" className={`${TD} text-destructive`}>
+                    Not scheduled: {task.configError}
+                  </td>
+                ) : (
+                  <td className={`${TD} text-foreground`}>
+                    {task.schedule
+                      ? `${task.schedule} (${task.timezone ?? 'UTC'})`
+                      : `every ${task.intervalMinutes ?? '?'} min`}
+                  </td>
+                )}
                 <td className={`${TD} font-mono text-muted-foreground`}>{task.lastRunAt ?? '—'}</td>
                 <td className={`${TD} font-mono text-muted-foreground`}>{task.nextRunAt ?? '—'}</td>
               </tr>

@@ -232,6 +232,107 @@ describe('useR2Files upload limits', () => {
     expect(urls[0]).toContain('/api/files/upload')
   })
 
+  it('reports real progress for a single-request upload when asked to', async () => {
+    const sent: Array<[number, number]> = []
+    const requests: Array<{ url: string; headers: Record<string, string> }> = []
+    class FakeXhr {
+      status = 0
+      responseText = ''
+      upload: { onprogress: ((event: ProgressEvent) => void) | null } = { onprogress: null }
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      private url = ''
+      private readonly headers: Record<string, string> = {}
+      open(_method: string, url: string) {
+        this.url = url
+      }
+      setRequestHeader(name: string, value: string) {
+        this.headers[name] = value
+      }
+      getResponseHeader() {
+        return 'application/json'
+      }
+      send() {
+        requests.push({ url: this.url, headers: this.headers })
+        for (const loaded of [250, 500, 1000]) {
+          this.upload.onprogress?.({ lengthComputable: true, loaded, total: 1000 } as ProgressEvent)
+        }
+        this.status = 200
+        this.responseText = JSON.stringify({ success: true, key: 'k' })
+        this.onload?.()
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', FakeXhr)
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+
+    let result: R2UploadResult | undefined
+    await act(async () => {
+      result = await files!.upload(new Blob([new Uint8Array(2000)]), 'report.pdf', {
+        onProgress: (bytes, total) => sent.push([bytes, total]),
+      })
+    })
+    expect(result).toMatchObject({ success: true })
+    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(requests[0].url).toContain('/api/files/upload')
+    expect(requests[0].headers).toMatchObject({ Authorization: 'Bearer test-token' })
+    // Intermediate progress in file bytes, then completion once the reply arrived.
+    expect(sent).toEqual([
+      [500, 2000],
+      [1000, 2000],
+      [1999, 2000],
+      [2000, 2000],
+    ])
+  })
+
+  it('never reports negative progress for an empty file', async () => {
+    const sent: Array<[number, number]> = []
+    class FakeXhr {
+      status = 0
+      responseText = ''
+      upload: { onprogress: ((event: ProgressEvent) => void) | null } = { onprogress: null }
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      onabort: (() => void) | null = null
+      open() {}
+      setRequestHeader() {}
+      getResponseHeader() {
+        return 'application/json'
+      }
+      send() {
+        // The multipart envelope still has a size when the file has none.
+        this.upload.onprogress?.({ lengthComputable: true, loaded: 180, total: 180 } as ProgressEvent)
+        this.status = 200
+        this.responseText = JSON.stringify({ success: true, key: 'k' })
+        this.onload?.()
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', FakeXhr)
+    vi.stubGlobal('fetch', vi.fn())
+
+    await act(async () => {
+      await files!.upload(new Blob([]), 'empty.txt', {
+        onProgress: (bytes, total) => sent.push([bytes, total]),
+      })
+    })
+    expect(sent.every(([bytes]) => bytes >= 0)).toBe(true)
+    expect(sent.at(-1)).toEqual([0, 0])
+  })
+
+  it('keeps using fetch when no progress is requested', async () => {
+    const xhr = vi.fn()
+    vi.stubGlobal('XMLHttpRequest', xhr)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ success: true, key: 'k' })),
+    )
+    await act(async () => {
+      await files!.upload(new Blob([new Uint8Array(10)]), 'small.txt')
+    })
+    expect(xhr).not.toHaveBeenCalled()
+  })
+
   it('reports an edge HTML 413 as a size limit, not a JSON parse error', async () => {
     vi.stubGlobal(
       'fetch',

@@ -8,9 +8,11 @@ import { AuthOverlay } from '../AuthOverlay'
 vi.mock('../hooks', () => ({
   useAuth: () => ({ isLoaded: true, isSignedIn: false, userId: null, sessionId: null }),
 }))
-vi.mock('../client', () => ({
-  signIn: { email: vi.fn(async () => ({ error: null })) },
+const signIn = vi.hoisted(() => ({
+  email: vi.fn(async () => ({ error: null })),
+  social: vi.fn(async () => ({ data: { url: '', redirect: true }, error: null })),
 }))
+vi.mock('../client', () => ({ signIn }))
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
 let container: HTMLDivElement
@@ -60,5 +62,24 @@ describe('AuthOverlay branding', () => {
     // even on a host-branded card.
     expect(overlay.textContent).toContain('Terms of Service')
     expect(overlay.textContent).toContain('Privacy Policy')
+  })
+})
+
+describe('AuthOverlay after Back', () => {
+  it('re-enables the buttons when the page comes back from the back/forward cache', async () => {
+    const overlay = await render(<AuthOverlay />)
+    const github = [...overlay.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('GitHub'),
+    )!
+    await act(async () => github.click())
+    expect(signIn.social).toHaveBeenCalledWith({ provider: 'github' })
+    expect(github.disabled).toBe(true)
+
+    const restored = new Event('pageshow') as PageTransitionEvent
+    Object.defineProperty(restored, 'persisted', { value: true })
+    await act(async () => {
+      window.dispatchEvent(restored)
+    })
+    expect(github.disabled).toBe(false)
   })
 })

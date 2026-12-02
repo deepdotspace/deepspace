@@ -60,6 +60,26 @@ describe('decodeAiStreamChunk', () => {
     return decodeAiStreamChunk(chunk)
   }
 
+  it("does not finalize a streaming tool on a preliminary result, unless asked reports it as progress", () => {
+    const preliminary = {
+      type: 'tool-output-available',
+      toolCallId: 'c1',
+      output: { step: 'searching' },
+      preliminary: true,
+    }
+    expect(decode(preliminary)).toBeNull()
+    expect(decodeAiStreamChunk(preliminary, { toolProgress: true })).toEqual({
+      type: 'update-tool-progress',
+      toolCallId: 'c1',
+      output: { step: 'searching' },
+    })
+    // The final result (no `preliminary`) still finalizes, with or without the option.
+    const final = { type: 'tool-output-available', toolCallId: 'c1', output: { answer: 42 } }
+    const finalized = { type: 'finalize-tool-call', toolCallId: 'c1', result: { answer: 42 } }
+    expect(decode(final)).toEqual(finalized)
+    expect(decodeAiStreamChunk(final, { toolProgress: true })).toEqual(finalized)
+  })
+
   describe('text-delta', () => {
     it('emits append-text with the delta string', () => {
       expect(decode({ type: 'text-delta', delta: 'Hello', id: 't1' })).toEqual({

@@ -68,8 +68,38 @@ export type AiStreamAction =
   /** Server-side abort with no error chunk to follow. */
   | { type: 'abort' }
 
-/** Decode one v5 UIMessage stream chunk into an action, or `null` to ignore. */
-export function decodeAiStreamChunk(chunk: AiStreamChunk): AiStreamAction | null {
+/**
+ * A streaming tool's intermediate result (an AI SDK preliminary
+ * `tool-output-available`): the call is still running and `output` is its
+ * latest progress. Only returned when the caller asks for it with
+ * `{ toolProgress: true }`, so reducers written against `AiStreamAction`
+ * (often with an exhaustive `never` check) never receive it unasked.
+ */
+export type AiToolProgressAction = { type: 'update-tool-progress'; toolCallId: string; output: unknown }
+
+export interface DecodeAiStreamOptions {
+  /** Return `update-tool-progress` for a streaming tool's preliminary results. */
+  toolProgress?: boolean
+}
+
+/**
+ * Decode one v5 UIMessage stream chunk into an action, or `null` to ignore.
+ *
+ * A streaming tool (an `execute` that yields) sends each yield as a
+ * preliminary result before its final one. Those never finalize the call:
+ * by default they decode to `null`, so the call stays running until its
+ * final result; with `{ toolProgress: true }` they decode to
+ * `update-tool-progress`.
+ */
+export function decodeAiStreamChunk(chunk: AiStreamChunk): AiStreamAction | null
+export function decodeAiStreamChunk(
+  chunk: AiStreamChunk,
+  options: DecodeAiStreamOptions,
+): AiStreamAction | AiToolProgressAction | null
+export function decodeAiStreamChunk(
+  chunk: AiStreamChunk,
+  options: DecodeAiStreamOptions = {},
+): AiStreamAction | AiToolProgressAction | null {
   if (typeof chunk.type !== 'string') return null
 
   switch (chunk.type) {
@@ -99,6 +129,11 @@ export function decodeAiStreamChunk(chunk: AiStreamChunk): AiStreamAction | null
       // spinner; ignoring the chunk would hang the UI forever for any
       // tool whose `execute` returns undefined.
       const result = 'output' in chunk ? chunk.output : null
+      if (chunk.preliminary === true) {
+        return options.toolProgress
+          ? { type: 'update-tool-progress', toolCallId: chunk.toolCallId, output: result }
+          : null
+      }
       return { type: 'finalize-tool-call', toolCallId: chunk.toolCallId, result }
     }
 

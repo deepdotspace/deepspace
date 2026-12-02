@@ -118,6 +118,39 @@ describe('parseArgs', () => {
       invalid: "Unexpected positional argument 'second-app' (app name is already 'first-app')",
     })
   })
+
+  it('parses --name in both forms and refuses it without a value', () => {
+    expect(parseArgs(argv('.', '--name', 'onlybuddy'))).toMatchObject({ appName: '.', name: 'onlybuddy' })
+    expect(parseArgs(argv('--name=onlybuddy'))).toMatchObject({ name: 'onlybuddy', invalid: undefined })
+    expect(parseArgs(argv('.', '--name'))).toMatchObject({ invalid: '--name requires a value' })
+  })
+})
+
+describe('--name', () => {
+  const templates = () => [{ name: 'starter', description: 'Starter' }]
+  const read = (...args: string[]) => readCliInput(argv(...args), () => '0.42.3', templates, 'starter')
+
+  it('names the app separately from the directory it scaffolds into', async () => {
+    expect(await read('.', '--name', 'onlybuddy')).toMatchObject({ appName: 'onlybuddy', target: '.' })
+    expect(await read('deepspace-rebuild', '--name=onlybuddy')).toMatchObject({
+      appName: 'onlybuddy',
+      target: 'deepspace-rebuild',
+    })
+    expect(await read('--name', 'onlybuddy')).toMatchObject({ appName: 'onlybuddy', target: 'onlybuddy' })
+    expect(await read('my-app')).toMatchObject({ appName: 'my-app', target: undefined })
+  })
+
+  it('validates the name, not the directory', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((code) => {
+      throw new Error(`exit:${code}`)
+    })
+    try {
+      expect(await read('Feature_Branch', '--name', 'good-name')).toMatchObject({ appName: 'good-name' })
+      await expect(read('good-dir', '--name', 'Bad_Name')).rejects.toThrow('exit:1')
+    } finally {
+      exit.mockRestore()
+    }
+  })
 })
 
 describe('validateAppName', () => {

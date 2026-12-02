@@ -38,7 +38,15 @@ export type ActionResult<TData = unknown> =
 /** Shape of the data field for `tools.query`. */
 export interface QueryActionData<T = Record<string, unknown>> {
   records: Array<RecordResult & { data: T }>
+  /** Records in this page (`records.length`). */
   count: number
+  /** The `offset` this page started at. */
+  offset: number
+  /**
+   * Present when more records match: pass it as `offset`, with the same
+   * `where` and order, for the next page. Absent on the last page.
+   */
+  nextOffset?: number
 }
 
 /** Shape of the data field for `tools.get`. */
@@ -51,23 +59,60 @@ export interface MutateActionData {
   recordId: string
 }
 
+/** Shape of the data field for `tools.create`/`update`: the record as written. */
+export interface WriteActionData<T = Record<string, unknown>> extends MutateActionData {
+  /** The stored record, including its new `updatedAt` for a later `ifUpdatedAt`. */
+  record: RecordResult & { data: T }
+}
+
+/** Options for `tools.create`. */
+export interface CreateActionOptions {
+  /** Use this id instead of a generated one. */
+  recordId?: string
+  /**
+   * Only create: when a record with `recordId` already exists the write is
+   * refused with `code: 'conflict'` instead of replacing it. Without it, a
+   * create with an existing `recordId` is an upsert.
+   */
+  ifAbsent?: boolean
+}
+
+/** Options for `tools.update`. */
+export interface UpdateActionOptions {
+  /**
+   * Compare-and-set: write only if the record's `updatedAt` still equals this
+   * value (from a previous `get`/`query`, or a previous write's `record`).
+   * Otherwise the update is refused with `code: 'conflict'`, so a
+   * read-modify-write can re-read and retry instead of overwriting a write
+   * that landed in between.
+   */
+  ifUpdatedAt?: string
+}
+
 export interface ActionTools {
   /**
    * Insert a new record. When `recordId` is omitted the DO generates one
-   * (typical). Pass `recordId` to upsert against a known key — useful
-   * for `users` where the row id must equal the auth user's id so
-   * `tools.get('users', userId)` resolves.
+   * (typical). Pass `recordId` (as the third argument, or `{ recordId }`) to
+   * upsert against a known key — useful for `users` where the row id must
+   * equal the auth user's id so `tools.get('users', userId)` resolves. Add
+   * `ifAbsent: true` to refuse instead of replacing an existing record.
+   *
+   * `userBound` columns and `createdBy` are stamped with the user these tools
+   * act as. To create a record owned by another member, create tools for
+   * that member: `createActionTools(env, { userId: memberId })`.
    */
   create<T extends Record<string, unknown> = Record<string, unknown>>(
     collection: string,
     data: T,
-    recordId?: string,
-  ): Promise<ActionResult<MutateActionData>>
+    options?: string | CreateActionOptions,
+  ): Promise<ActionResult<WriteActionData<T>>>
+  /** Merge `data` into an existing record; an absent record is `code: 'not_found'`. */
   update<T extends Record<string, unknown> = Record<string, unknown>>(
     collection: string,
     recordId: string,
     data: Partial<T>,
-  ): Promise<ActionResult<MutateActionData>>
+    options?: UpdateActionOptions,
+  ): Promise<ActionResult<WriteActionData<T>>>
   remove(collection: string, recordId: string): Promise<ActionResult<MutateActionData>>
   /**
    * Delete every record matching `where`, in one bounded batch — the cascade
@@ -89,6 +134,11 @@ export interface ActionTools {
     collection: string,
     recordId: string,
   ): Promise<ActionResult<GetActionData<T>>>
+  /**
+   * Read one page of records. Without `limit` every match is returned; with
+   * it, `data.nextOffset` is present while more match — pass it back as
+   * `offset` (same `where` and order) to read the next page.
+   */
   query<T extends Record<string, unknown> = Record<string, unknown>>(
     collection: string,
     options?: {
@@ -96,6 +146,8 @@ export interface ActionTools {
       orderBy?: string
       orderDir?: 'asc' | 'desc'
       limit?: number
+      /** Matching records to skip, in this order. Use the previous page's `nextOffset`. */
+      offset?: number
     },
   ): Promise<ActionResult<QueryActionData<T>>>
   /**
@@ -122,6 +174,8 @@ export interface ActionTools {
    * Defaults `userId` to the action's caller. Pass `isAdmin: true` only
    * if the caller's platform-tier role is admin (worker.ts should
    * derive this from the verified JWT — never trust client input).
+   * Refused for tools built with `enforcePermissions` unless the member
+   * they act as is an admin, as `setRole` is.
    */
   registerUser(opts: {
     userId?: string
@@ -130,6 +184,18 @@ export interface ActionTools {
     imageUrl?: string
     isAdmin?: boolean
   }): Promise<ActionResult<{ user: { id: string; name: string; email: string; imageUrl?: string; role: string } }>>
+  /**
+   * Set a member's app role (`'viewer' | 'member' | 'admin'`, or an
+   * app-defined role). `role` is system-managed, so `update('users', …)`
+   * refuses it; this is the same write an admin's `useUsers().setRole` makes.
+   * The member's live connections are closed so they reconnect with the new
+   * role. Your action decides who may call it — the tools do not.
+   * `code: 'not_found'` when the user has no `users` row yet.
+   */
+  setRole(
+    userId: string,
+    role: string,
+  ): Promise<ActionResult<{ user: { id: string; name: string; email: string; imageUrl?: string; role: string } }>>
 }
 
 /**

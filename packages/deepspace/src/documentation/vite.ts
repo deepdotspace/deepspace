@@ -1,10 +1,21 @@
-import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { relative, resolve, sep } from 'node:path'
+import { existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { extname, relative, resolve, sep } from 'node:path'
 import { buildDocumentation } from './build'
 import { DOCUMENTATION_CONFIG_FILE, type DocumentationBuildResult } from './types'
 
 const IGNORED_DOCUMENTATION_WATCH_PATH =
   /^(?:\.deepspace|\.git|\.wrangler|dist|node_modules|public\/_documentation(?:-root)?|src\/router\.ts)(?:\/|$)/
+
+/** Connect's middleware handle, as far as this plugin calls it. */
+type DocumentationMiddleware = (
+  req: { url?: string; method?: string },
+  res: {
+    statusCode: number
+    setHeader(name: string, value: string): void
+    end(body?: Buffer | string): void
+  },
+  next: () => void,
+) => void
 
 interface DocumentationViteServer {
   restart(): Promise<void>
@@ -12,6 +23,11 @@ interface DocumentationViteServer {
     add(paths: string[]): void
     on(event: 'all', handler: (event: string, path: string) => void): void
     on(event: 'ready', handler: () => void): void
+  }
+  /** Vite's Connect app. Optional so a structural test double may omit it. */
+  middlewares?: {
+    stack: Array<{ route: string; handle: unknown }>
+    use(handle: DocumentationMiddleware): void
   }
   config: {
     logger: DocumentationViteLogger & {
@@ -42,7 +58,7 @@ export function deepSpaceDocumentation(): {
     server: { watch: { ignored: string[] } }
   }
   configResolved(config: { root: string; logger?: DocumentationViteLogger }): void
-  configureServer(server: DocumentationViteServer): void
+  configureServer(server: DocumentationViteServer): (() => void) | void
 } {
   let appDir = process.cwd()
   let outputDir = resolve(appDir, '.deepspace', 'documentation')
@@ -99,8 +115,18 @@ export function deepSpaceDocumentation(): {
       try {
         rebuild()
       } catch (error) {
-        // Vite reports only the message; keep the per-file diagnostics.
-        throw new Error(documentationBuildErrorMessage(error), { cause: error })
+        // A build must fail on broken documentation — deploy ships it. The
+        // dev server must not: one bad page would stop the whole app's
+        // `deepspace dev` for everyone sharing it. Serve the app, report the
+        // error, and rebuild when a documentation file changes.
+        if (environment.command !== 'serve') {
+          // Vite reports only the message; keep the per-file diagnostics.
+          throw new Error(documentationBuildErrorMessage(error), { cause: error })
+        }
+        result = null
+        console.error(
+          `[deepspace] documentation build failed; the app runs without its documentation until this is fixed:\n${documentationBuildErrorMessage(error)}`,
+        )
       }
       return {
         server: {
@@ -119,11 +145,12 @@ export function deepSpaceDocumentation(): {
       reportStaleTranslations(config.logger)
     },
     configureServer(server) {
-      if (!result) return
-
       const configPath = resolve(appDir, DOCUMENTATION_CONFIG_FILE)
+      // No documentation in this app: nothing to watch or serve.
+      if (!result && !existsSync(configPath)) return
+      const sourceDir = () => result?.sourceDir ?? configuredSourceDir(appDir)
       const customRuntimePath = resolve(appDir, 'documentation.tsx')
-      const watchedPaths = [configPath, customRuntimePath, result.sourceDir]
+      const watchedPaths = [configPath, customRuntimePath, sourceDir()]
       const initialPaths = currentDocumentationPaths(appDir)
       server.watcher.add(watchedPaths)
       const initialReplayTimeout = setTimeout(() => initialPaths.clear(), 10_000)
@@ -136,8 +163,7 @@ export function deepSpaceDocumentation(): {
       server.watcher.on('all', (event, path) => {
         const changed = canonicalPath(path)
         if ((event === 'add' || event === 'addDir') && initialPaths.delete(changed)) return
-        if (!shouldRebuildDocumentation(appDir, configPath, result?.sourceDir ?? '', changed))
-          return
+        if (!shouldRebuildDocumentation(appDir, configPath, sourceDir(), changed)) return
         if (timer) clearTimeout(timer)
         timer = setTimeout(() => {
           try {
@@ -166,7 +192,108 @@ export function deepSpaceDocumentation(): {
           }
         }, 120)
       })
+
+      // Post hook: runs after Vite installs its own middlewares.
+      return () => installDocumentationAssetServer(server, appDir)
     },
+  }
+}
+
+/**
+ * Serve the documentation output from disk where Vite would have served it
+ * from its public file set.
+ *
+ * In `deepspace dev` the app Worker reads documentation through
+ * `env.ASSETS`, which is Vite's middleware stack, and Vite's public-file
+ * middleware answers only files it knew at startup or saw added by its
+ * watcher. This plugin keeps `public/_documentation*` out of that watcher —
+ * each rebuild rewrites it — so every chunk a rebuild added answered 404
+ * until the server restarted, and the reader silently stopped hydrating
+ * (search, assistant, theme toggle). Placed directly after Vite's
+ * `viteServePublicMiddleware`, this answers exactly those misses. Browser
+ * requests never reach it: the Worker runs first and keeps refusing the
+ * private `/_documentation` namespace, as in production.
+ */
+function installDocumentationAssetServer(server: DocumentationViteServer, appDir: string): void {
+  const middlewares = server.middlewares
+  if (!middlewares) return
+  const handle = serveDocumentationOutput(resolve(appDir, 'public'))
+  const publicIndex = middlewares.stack.findIndex(
+    (layer) =>
+      typeof layer.handle === 'function' && layer.handle.name === 'viteServePublicMiddleware',
+  )
+  if (publicIndex === -1) middlewares.use(handle)
+  else middlewares.stack.splice(publicIndex + 1, 0, { route: '', handle })
+}
+
+const DOCUMENTATION_OUTPUT_PATH = /^\/(_documentation(?:-root)?)\/./u
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+}
+
+export function serveDocumentationOutput(publicDir: string): DocumentationMiddleware {
+  return function deepSpaceDocumentationOutput(req, res, next) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next()
+    let pathname: string
+    try {
+      pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://localhost').pathname)
+    } catch {
+      return next()
+    }
+    const match = DOCUMENTATION_OUTPUT_PATH.exec(pathname)
+    if (!match) return next()
+    const root = resolve(publicDir, match[1])
+    const file = resolve(publicDir, `.${pathname}`)
+    if (file === root || !isWithinPath(root, file)) return next()
+    let size: number
+    try {
+      const stat = statSync(file)
+      if (!stat.isFile()) return next()
+      size = stat.size
+    } catch {
+      return next()
+    }
+    res.statusCode = 200
+    res.setHeader('Content-Type', CONTENT_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream')
+    res.setHeader('Content-Length', String(size))
+    res.setHeader('Cache-Control', 'no-cache')
+    res.end(req.method === 'HEAD' ? undefined : readFileSync(file))
+  }
+}
+
+/**
+ * The documentation source directory named by documentation.json, for
+ * watching when the last build failed and left no result to read it from.
+ */
+function configuredSourceDir(appDir: string): string {
+  const fallback = resolve(appDir, 'documentation')
+  try {
+    const config = JSON.parse(readFileSync(resolve(appDir, DOCUMENTATION_CONFIG_FILE), 'utf8')) as {
+      source?: unknown
+    }
+    if (typeof config.source !== 'string' || !config.source.trim()) return fallback
+    const dir = resolve(appDir, config.source.trim())
+    return isWithinPath(appDir, dir) ? dir : fallback
+  } catch {
+    return fallback
   }
 }
 
@@ -176,13 +303,16 @@ export function documentationBuildErrorMessage(error: unknown): string {
       ? (error as { diagnostics?: Array<{ file?: string; line?: number; message: string }> })
           .diagnostics
       : undefined
-  if (!diagnostics?.length) return error instanceof Error ? error.message : String(error)
-  return diagnostics
-    .map(
-      (diagnostic) =>
-        `${diagnostic.file ?? 'documentation.json'}${diagnostic.line ? `:${diagnostic.line}` : ''}: ${diagnostic.message}`,
-    )
-    .join('\n')
+  const summary = error instanceof Error ? error.message : String(error)
+  if (!diagnostics?.length) return summary
+  // A diagnostic often names only its subject (the page, link or folder) and
+  // the error says what is wrong with it, so print both: printed alone, a
+  // missing page read "documentation.json: integrations/connectors".
+  const located = diagnostics.map(
+    (diagnostic) =>
+      `${diagnostic.file ?? 'documentation.json'}${diagnostic.line ? `:${diagnostic.line}` : ''}: ${diagnostic.message}`,
+  )
+  return [summary, ...located.map((line) => `  ${line}`)].join('\n')
 }
 
 function sameDomains(left: readonly string[], right: readonly string[]): boolean {

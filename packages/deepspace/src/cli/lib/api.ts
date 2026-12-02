@@ -9,7 +9,7 @@
  */
 
 import { displayLines } from './cli-format'
-import { retryTransient } from './fetch-retry'
+import { fetchWithHeartbeat, retryTransient } from './fetch-retry'
 
 export class ApiError extends Error {
   constructor(
@@ -49,25 +49,46 @@ export function registerAuthRefresh(fn: () => Promise<string | null>): void {
   refreshAuthToken = fn
 }
 
+export interface ApiFetchInit extends RequestInit {
+  /** Ask for a heartbeat response, for work that can outlast any fixed wait
+   *  (see fetchWithHeartbeat); `timeoutMs` bounds a plain answer. */
+  heartbeat?: { timeoutMs: number }
+}
+
 export async function apiFetch<T>(
   baseUrl: string,
   token: string,
   path: string,
-  init?: RequestInit,
+  init?: ApiFetchInit,
   isRetry = false,
 ): Promise<T> {
   let res: Response
   let text: string
+  const { heartbeat, ...requestInit } = init ?? {}
   try {
-    res = await fetch(`${baseUrl}${path}`, {
-      ...init,
+    const request: RequestInit = {
+      ...requestInit,
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
         ...(init?.headers ?? {}),
       },
-    })
+    }
+    const url = `${baseUrl}${path}`
+    res = heartbeat
+      ? await fetchWithHeartbeat(url, request, heartbeat.timeoutMs)
+      : await fetch(url, request)
   } catch (err) {
+    // fetchWithHeartbeat's time limit ran out: the request was sent and the
+    // service may have acted on it, so it was reached.
+    if (heartbeat && err instanceof Error && err.name === 'TimeoutError') {
+      throw new ApiError(
+        `The deploy service at ${baseUrl} did not answer in time: ${err.message}.`,
+        0,
+        'timeout',
+        path,
+      )
+    }
     // A network-level failure (connection refused, DNS, TLS, offline) throws a
     // TypeError('fetch failed'), not an HTTP status — give it a stable code so a
     // --json caller can classify the transport outage instead of scraping prose.
@@ -195,7 +216,8 @@ export function apiFetchReadWithRetry<T>(baseUrl: string, token: string, path: s
   return apiFetchWithTransientRetry<T>(baseUrl, token, path)
 }
 
-function isTransientFailure(error: unknown): error is ApiError {
+/** A failure worth retrying: unreachable, timed out, rate limited or a server error. */
+export function isTransientFailure(error: unknown): error is ApiError {
   return (
     error instanceof ApiError &&
     (error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500)

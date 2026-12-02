@@ -492,7 +492,8 @@ function runSuite(
 ): number {
   let wranglerConfig: PreparedWranglerEnvConfig
   try {
-    wranglerConfig = prepareWranglerEnvConfig(appDir, wranglerEnv)
+    // The suites drive a local dev server, so they get the local-runtime config.
+    wranglerConfig = prepareWranglerEnvConfig(appDir, wranglerEnv, { localRuntime: true })
   } catch (err: unknown) {
     console.error(err instanceof Error ? err.message : String(err))
     return 1

@@ -8,7 +8,7 @@
  * the backdrop by defining `--ds-auth-backdrop` (defaults to black/55).
  */
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useAuth } from './hooks'
 import { signIn } from './client'
 
@@ -39,11 +39,22 @@ export function AuthOverlay({
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
+  // A social button navigates away with `loading` set. Pressing Back can
+  // restore this page from the back/forward cache exactly as it was, with
+  // every button still disabled; re-enable them when that happens.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setLoading(false)
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [])
+
   if (!isLoaded || isSignedIn) return null
 
   const handleSocial = (provider: 'github' | 'google') => {
     setLoading(true)
-    window.location.href = `/api/auth/social-redirect?provider=${provider}`
+    void signIn.social({ provider })
   }
 
   const handleEmailSignIn = async (e: React.FormEvent) => {

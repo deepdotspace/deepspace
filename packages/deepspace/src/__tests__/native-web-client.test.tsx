@@ -340,3 +340,18 @@ it('signInWithGoogle delegates to the browser OAuth redirect', async () => {
   await client.signInWithGoogle()
   expect(signIn).toHaveBeenCalledWith('google')
 })
+
+it('signIn starts on the redirect route and returns to the current page', () => {
+  const realLocation = window.location
+  const assign = vi.fn()
+  Object.defineProperty(window, 'location', {
+    configurable: true,
+    value: { origin: 'https://example.app.space', pathname: '/boards/7', search: '', hash: '', assign },
+  })
+  try {
+    void createDeepSpaceExpoClient().signIn('github')
+    expect(assign).toHaveBeenCalledWith('/api/auth/social-redirect?provider=github&next=%2Fboards%2F7')
+  } finally {
+    Object.defineProperty(window, 'location', { configurable: true, value: realLocation })
+  }
+})

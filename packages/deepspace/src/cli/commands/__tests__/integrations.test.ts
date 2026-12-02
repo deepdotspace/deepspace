@@ -1,18 +1,94 @@
 /**
  * INT-1 (per-token pricing label) and FEAT-13 (paid-invoke confirmation gate).
  */
-import { afterEach, describe, it, expect, vi } from 'vitest'
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import { Readable } from 'node:stream'
 import type { CommandDef } from 'citty'
 import integrations, {
   billingUnit,
   costGate,
   exampleBody,
+  fetchCatalogResilient,
   isInteractive,
   priceLabel,
   requireEndpoint,
   runInvoke,
 } from '../integrations'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ApiError } from '../../lib/api'
+
+describe('integration catalog on a flaky network', () => {
+  const catalog = { integrations: { 'speech/speech-to-text': { billing: 'per_call' } } }
+  const unreachable = () => new ApiError('Could not fetch the integration catalog: fetch failed', 0, 'catalog_unavailable')
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('retries a transient failure and caches the catalog it gets', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ds-catalog-'))
+    let calls = 0
+    const result = fetchCatalogResilient({
+      baseUrl: 'https://api.deep.space',
+      fetchCatalog: async () => {
+        calls++
+        if (calls < 3) throw unreachable()
+        return catalog
+      },
+      cacheDir,
+    })
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(await result).toEqual(catalog)
+    expect(calls).toBe(3)
+
+    // The next outage falls back to that copy, and says how old it is.
+    const warnings: string[] = []
+    const offline = fetchCatalogResilient({
+      baseUrl: 'https://api.deep.space',
+      fetchCatalog: async () => {
+        throw unreachable()
+      },
+      cacheDir,
+      warn: (message) => warnings.push(message),
+    })
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(await offline).toEqual(catalog)
+    expect(warnings[0]).toMatch(/showing the catalog fetched \d{4}-/)
+  })
+
+  it('still fails with no cached copy, and never masks a non-transient refusal', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ds-catalog-'))
+    const outage = expect(
+      fetchCatalogResilient({
+        baseUrl: 'https://api.deep.space',
+        fetchCatalog: async () => {
+          throw unreachable()
+        },
+        cacheDir,
+      }),
+    ).rejects.toMatchObject({ code: 'catalog_unavailable' })
+    await vi.advanceTimersByTimeAsync(2500)
+    await outage
+
+    let calls = 0
+    await expect(
+      fetchCatalogResilient({
+        baseUrl: 'https://api.deep.space',
+        fetchCatalog: async () => {
+          calls++
+          throw new ApiError('The integration catalog returned an invalid shape.', 200, 'invalid_catalog')
+        },
+        cacheDir,
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_catalog' })
+    expect(calls).toBe(1)
+  })
+})
 
 describe('integrations command surface', () => {
   it('exposes list, info, and invoke as distinct canonical commands', () => {

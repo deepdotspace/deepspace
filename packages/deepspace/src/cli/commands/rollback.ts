@@ -160,7 +160,11 @@ export default defineDeepspaceCommand({
       doClassGuard?: string
     }
     try {
+      // A rollback re-uploads any asset Cloudflare lacks, which for a large
+      // app can take minutes, so it asks for a heartbeat answer. A plain
+      // answer gets five minutes.
       result = await apiFetch(DEPLOY_URL, token, `/api/deploy/${appId}/rollback`, {
+        heartbeat: { timeoutMs: 300_000 },
         method: 'POST',
         body: JSON.stringify({
           releaseId,
@@ -180,6 +184,20 @@ export default defineDeepspaceCommand({
       // classes are live, so it refused rather than risk deleting one's data.
       if (err instanceof ApiError && err.code === 'do_guard_unavailable') {
         throw unavailableDoGuardRefusal(err.message, err.details?.detail)
+      }
+      // The service stopped mid-work (a bodiless 502) or went silent past our
+      // time limit. Either can happen after the rollback already went live.
+      if (
+        err instanceof ApiError &&
+        (err.code === 'timeout' || (err.status === 502 && err.code === 'server_error'))
+      ) {
+        throw new ApiError(
+          'The deploy service did not finish answering this rollback, so it may already be live. ' +
+            'Run `deepspace releases` to check, and roll back again if it is not there.',
+          err.status,
+          err.code,
+          err.apiPath,
+        )
       }
       throw err
     }

@@ -18,6 +18,7 @@ export type {
   ColumnInterpretation,
   PermissionLevel,
   RolePermissions,
+  WritableFieldsByRelationship,
 } from '../../shared/types'
 
 // ============================================================================
@@ -79,18 +80,77 @@ export function rowToData(
   const data: Record<string, unknown> = {}
   for (const col of columns) {
     if (row[col.id] !== undefined && row[col.id] !== null) {
-      let val = row[col.id]
-      if (col.interpretation.kind === 'json' && typeof val === 'string') {
-        try {
-          val = JSON.parse(val as string)
-        } catch {
-          /* keep as string */
-        }
-      }
-      data[col.name] = val
+      data[col.name] = decodeColumnValue(row[col.id], col)
     }
   }
   return data
+}
+
+/**
+ * Turn one stored column value back into what reads return — the inverse of
+ * `coerceValue` for the encodings it applies to JavaScript values.
+ *
+ * A boolean is stored as the 1/0 (or `'true'`/`'false'` on a text column)
+ * `coerceValue` wrote, and reads return the `true`/`false` the schema
+ * declares, so `enabled === true` holds and `{row.pinned && <Icon />}`
+ * never renders a stray `0`. A stored value that is not
+ * one of those encodings (a free-form string `coerceValue` could not parse)
+ * is returned unchanged.
+ */
+function decodeColumnValue(value: unknown, col: ResolvedColumn): unknown {
+  if (col.interpretation.kind === 'json' && typeof value === 'string') {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return value
+    }
+  }
+  if (col.interpretation.kind === 'boolean') {
+    if (value === 1 || value === 'true') return true
+    if (value === 0 || value === 'false') return false
+  }
+  return value
+}
+
+/**
+ * Whether a stored record value satisfies one `where` equality, compared in
+ * stored form — the same comparison the SQL query makes after
+ * `coerceValue` encodes the filter value. So `where: { done: true }` and the
+ * legacy `where: { done: 1 }` select the same rows on the initial query and
+ * on live updates. A `null` filter keeps plain equality, as SQL's `= NULL`
+ * matches nothing.
+ */
+export function matchesWhereValue(
+  stored: unknown,
+  wanted: unknown,
+  col: ResolvedColumn | undefined,
+): boolean {
+  if (!col || wanted === null || wanted === undefined) return stored === wanted
+  return (
+    coerceValue(stored, col.storage, col.interpretation) ===
+    coerceValue(wanted, col.storage, col.interpretation)
+  )
+}
+
+/**
+ * Whether writing `next` over `current` leaves the column unchanged — the
+ * values are compared as they would be stored. Reads decode a boolean to
+ * `true`/`false`, but code written while they returned 1/0 still sends
+ * those; both spellings store the same byte, so neither is a change for
+ * `writableFields`, `immutable` or a `timestampTrigger`. Without a column
+ * (a key the schema does not define) it is plain equality.
+ */
+export function sameStoredValue(
+  next: unknown,
+  current: unknown,
+  col: ResolvedColumn | undefined,
+): boolean {
+  if (next === current) return true
+  if (!col) return false
+  return (
+    coerceValue(next, col.storage, col.interpretation) ===
+    coerceValue(current, col.storage, col.interpretation)
+  )
 }
 
 export function dataToColumnValues(
@@ -351,20 +411,48 @@ export function checkFieldPermissions(
   schema: CollectionSchema,
   role: string,
   newData: Record<string, unknown>,
-  existingData?: Record<string, unknown>,
+  existing?: { data: Record<string, unknown>; createdBy: string },
+  userId = '',
 ): string | null {
   const perms = getRolePermissions(schema, role)
   if (!perms.writableFields) return null // no restrictions
 
-  const allowedFields = new Set(perms.writableFields)
+  const existingData = existing?.data
+  const columns = existingData ? (schema.columns ?? []).map(resolveColumn) : []
+  let allowedFields: Set<string>
+  let as = ''
+  if (Array.isArray(perms.writableFields)) {
+    allowedFields = new Set(perms.writableFields)
+  } else {
+    // A create has no record yet: its writer is about to own it.
+    const relationship = !existing
+      ? 'own'
+      : isOwner(schema, existing, userId)
+        ? 'own'
+        : isCollaborator(schema, existing, userId)
+          ? 'collaborator'
+          : 'other'
+    allowedFields = new Set(perms.writableFields[relationship] ?? [])
+    as = ` as ${RELATIONSHIP_LABEL[relationship]}`
+  }
   for (const key of Object.keys(newData)) {
-    if (existingData && newData[key] === existingData[key]) continue
+    if (
+      existingData &&
+      sameStoredValue(newData[key], existingData[key], columns.find((c) => c.name === key))
+    )
+      continue
     if (!allowedFields.has(key)) {
-      return `Role '${role}' cannot modify field '${key}'`
+      return `Role '${role}' cannot modify field '${key}'${as}`
     }
   }
   return null
 }
+
+const RELATIONSHIP_LABEL = {
+  own: 'the owner',
+  collaborator: 'a collaborator',
+  other: 'neither owner nor collaborator',
+} as const
 
 /**
  * `unclaimed-or-own` lets a client claim an empty owner field, but never lets

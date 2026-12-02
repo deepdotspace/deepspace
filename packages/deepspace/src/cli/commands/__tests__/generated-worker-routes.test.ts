@@ -609,6 +609,42 @@ describe('generated worker route owners', () => {
     )
   })
 
+  it('returns a person signed in with GitHub or Google to the page sign-in started on', async () => {
+    const app = new Hono<TestContext>()
+    registerAuthAndIntegrationRoutes(app)
+    const routeEnv = env({ AUTH_WORKER_URL: 'https://auth.example.test' })
+    const exchange = vi.fn(async () => Response.json({ sessionToken: 'session-token' }))
+    vi.stubGlobal('fetch', exchange)
+    try {
+      const start = await app.request(
+        `https://example.app.space/api/auth/social-redirect?provider=github&next=${encodeURIComponent('/projects/1?tab=files')}`,
+        undefined,
+        routeEnv,
+      )
+      expect(start.status).toBe(302)
+      const returnCookie = start.headers.getSetCookie()[0]!.split(';')[0]!
+
+      const complete = await app.request(
+        'https://example.app.space/api/auth/oauth-complete?code=one-time-code',
+        { headers: { cookie: returnCookie } },
+        routeEnv,
+      )
+      expect(complete.status).toBe(302)
+      expect(complete.headers.get('location')).toBe('https://example.app.space/projects/1?tab=files')
+      expect(complete.headers.getSetCookie().some((c) => c.startsWith('__Secure-better-auth.session_token=session-token'))).toBe(true)
+
+      // Without a starting page, the scaffold's signed-in home.
+      const noPage = await app.request(
+        'https://example.app.space/api/auth/oauth-complete?code=one-time-code',
+        undefined,
+        routeEnv,
+      )
+      expect(noPage.headers.get('location')).toBe('https://example.app.space/home')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('keeps debug and user-billed integration routes closed by default', async () => {
     const app = new Hono<TestContext>()
     registerAuthAndIntegrationRoutes(app)

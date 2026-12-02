@@ -214,6 +214,13 @@ describe('typed feature catalog info (FEAT-11)', () => {
     // Agent guidance was moved to the non-printed `agentNotes` field.
     expect(out).not.toContain('Build a product-specific overlay')
   })
+
+  it('lists the wrangler.toml changes a feature makes before it is installed', () => {
+    const out = renderFeatureInfo(readFeatureConfig('documentation', PKG_ROOT)!)
+    expect(out).toContain('wrangler.toml changes:')
+    expect(out).toContain('assets.run_worker_first = true')
+    expect(out).toContain('DOCUMENTATION_CLIENT_RATE_LIMITER rate-limit binding')
+  })
 })
 
 describe('feature-owned dependencies', () => {

@@ -447,14 +447,11 @@ export function useR2Files(options?: R2Scope): UseR2FilesReturn {
         formData.append('file', file)
         if (name) formData.append('name', name)
 
-        const response = await fetch(
-          `${basePath}/upload?${withUploadKey(scopeParams, options?.key)}`,
-          {
-            method: 'POST',
-            headers,
-            body: formData,
-          },
-        )
+        const url = `${basePath}/upload?${withUploadKey(scopeParams, options?.key)}`
+        const response =
+          options?.onProgress && typeof XMLHttpRequest !== 'undefined'
+            ? await postWithUploadProgress(url, headers, formData, file.size, options.onProgress)
+            : await fetch(url, { method: 'POST', headers, body: formData })
         options?.onProgress?.(file.size, file.size)
         return await readUploadResult(response)
       } catch (err) {
@@ -631,4 +628,44 @@ export function useR2Files(options?: R2Scope): UseR2FilesReturn {
     getUrl,
     isUploading,
   }
+}
+
+/**
+ * POST one upload request and report how much of it has been sent. `fetch`
+ * has no upload progress in browsers, so a file sent in a single request
+ * reported 0% and then 100% (OnlyBuddy rebuilt the whole upload protocol on
+ * XHR to show a real bar). The reply is wrapped back into a `Response` so it
+ * is read exactly as a `fetch` reply would be. Progress is reported in file
+ * bytes: the multipart overhead is counted out of the request total.
+ */
+function postWithUploadProgress(
+  url: string,
+  headers: Record<string, string>,
+  body: FormData,
+  fileSize: number,
+  onProgress: UploadProgress,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', url)
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value)
+    xhr.upload.onprogress = (event) => {
+      // An empty file has nothing to report until the reply arrives.
+      if (!event.lengthComputable || event.total === 0 || fileSize === 0) return
+      // Hold back the final byte: completion is reported once the reply arrives.
+      onProgress(Math.min(fileSize - 1, Math.round((event.loaded / event.total) * fileSize)), fileSize)
+    }
+    xhr.onload = () => {
+      const contentType = xhr.getResponseHeader('Content-Type')
+      resolve(
+        new Response(xhr.responseText, {
+          status: xhr.status,
+          headers: contentType ? { 'Content-Type': contentType } : {},
+        }),
+      )
+    }
+    xhr.onerror = () => reject(new TypeError('Upload failed: network error'))
+    xhr.onabort = () => reject(new TypeError('Upload aborted'))
+    xhr.send(body)
+  })
 }

@@ -152,7 +152,12 @@ describe('requireDeployCapabilities', () => {
 
 describe('formatDeployWorkerError', () => {
   it("passes platform refusals through verbatim — they are not Cloudflare's fault", () => {
-    for (const code of ['cli_outdated', 'secrets_read_failed', 'release_reconciliation_pending']) {
+    for (const code of [
+      'cli_outdated',
+      'secrets_read_failed',
+      'release_reconciliation_pending',
+      'live_script_unreadable',
+    ]) {
       expect(formatDeployWorkerError(503, 'The platform said exactly this.', code)).toBe(
         'The platform said exactly this.',
       )

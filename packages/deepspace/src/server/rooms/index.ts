@@ -7,7 +7,10 @@ export { CronRoom, armCronRoom, type CronRoomConfig, type CronExecution } from '
 export { type CronTask } from './cron-schedule'
 export {
   JobRoom,
+  NonRetryableJobError,
+  cancelJob,
   enqueueJob,
+  getJob,
   type Job,
   type JobContext,
   type JobRoomConfig,

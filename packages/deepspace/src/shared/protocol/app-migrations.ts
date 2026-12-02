@@ -53,6 +53,21 @@ export const COMPOSIO_USER_BILLING_MIGRATION_ID = '2026-11-composio-user-billing
  *  identifiers only. */
 export const ROUTE_PARAM_LOOKUPS_MIGRATION_ID = '2026-11-route-param-lookups'
 
+/** `ActionTools` comes from the SDK's `createActionTools` instead of a factory
+ *  copied into each app, so job, cron and webhook code can act as a member,
+ *  and the interface can grow (`setRole`, `ifAbsent`, `ifUpdatedAt`) without
+ *  breaking every app's own factory. */
+export const SDK_ACTION_TOOLS_MIGRATION_ID = '2026-11-sdk-action-tools'
+
+/** Jobs became private to their enqueuer; scaffolds admit admins to every
+ *  job with `authorizeAllJobs`. */
+export const JOB_VISIBILITY_MIGRATION_ID = '2026-11-job-visibility'
+
+/** The scaffold's social sign-in routes come from the SDK
+ *  (`socialSignInStart`, `socialSignInComplete`) and return a signed-in person
+ *  to the page sign-in started on. */
+export const SIGN_IN_RETURN_MIGRATION_ID = '2026-11-sign-in-return'
+
 export type AppMigrationIdsValidation =
   | { valid: true; ids: string[] }
   | { valid: false; reason: string }

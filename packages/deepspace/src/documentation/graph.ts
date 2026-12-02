@@ -464,7 +464,12 @@ function normalizeNavigation(
         throw new DocumentationError(
           `Navigation references a missing page: ${item}`,
           'documentation_navigation_invalid',
-          [{ code: 'navigation_missing_page', message: item }],
+          [
+            {
+              code: 'navigation_missing_page',
+              message: `navigation lists "${item}", but no page exists for it — add the page (for example ${config.source}/${item}.mdx) or remove the entry`,
+            },
+          ],
         )
       }
       return { kind: 'page', route, label: page.title }

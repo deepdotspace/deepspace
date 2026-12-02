@@ -852,6 +852,17 @@ describe('DeepSpace documentation compiler', () => {
     expect(html).toContain('data-tab-title="Go"')
   })
 
+  it('keeps the site name next to a configured logo', () => {
+    const appDir = fixture(
+      { name: 'OnlyBuddy 操作手册', theme: { logo: './logo.svg' } },
+      { 'index.md': '# 首页' },
+    )
+    writeFileSync(join(appDir, 'documentation', 'logo.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>')
+    const html = readFileSync(join(buildDocumentation({ appDir }).outputDir, 'index.html'), 'utf8')
+    expect(html).toContain('<span class="documentation-brand-product">OnlyBuddy 操作手册</span>')
+    expect(html).not.toContain('<span class="documentation-brand-product">Documentation</span>')
+  })
+
   it('copies local media under the reserved documentation asset root', () => {
     const appDir = fixture(
       {},

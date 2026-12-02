@@ -26,8 +26,8 @@ import {
   checkUnclaimedOwnerTransition,
   SYSTEM_ASSIGNED_COLUMNS,
   SYSTEM_MANAGED_COLUMNS,
-  coerceValue,
   resolveColumn,
+  sameStoredValue,
   columnId,
   collectionTableName,
   rowToData,
@@ -323,6 +323,25 @@ export function handleDelete(
 // ============================================================================
 
 /**
+ * How `putRecord` treats the record's existence:
+ *
+ * - `upsert` (default): create when absent, update when present.
+ * - `update`: an absent record is refused with `not_found` — updates never
+ *   create (`records.update`).
+ * - `create`: a present record is refused with `conflict` — `records.create`
+ *   with `ifAbsent`, so a chosen id can be claimed safely in one call.
+ *
+ * `ifUpdatedAt` is a compare-and-set precondition on an existing record: the
+ * write is refused with `conflict` unless the record's `updatedAt` still
+ * equals it, so a read-modify-write can detect a write that landed between
+ * its read and its write.
+ */
+export interface PutRecordOptions {
+  mode?: 'upsert' | 'update' | 'create'
+  ifUpdatedAt?: string
+}
+
+/**
  * Put (create/update) a record. Returns ToolResult instead of sending WS messages.
  * Performs schema validation, RBAC checks, and broadcasts changes.
  *
@@ -330,8 +349,8 @@ export function handleDelete(
  *   that have already been authorized at the app level.
  * @param systemUpdate - When true, also skip system-managed field stripping.
  *   Used for server-initiated updates to system fields (e.g. user profile sync).
- * @param updateOnly - When true, an absent recordId is refused instead of
- *   created. `records.update`'s mode: updates never create.
+ * @param options - Existence mode and `ifUpdatedAt` precondition; see
+ *   {@link PutRecordOptions}.
  */
 export function putRecord(
   ctx: RecordContext,
@@ -342,7 +361,7 @@ export function putRecord(
   userRole: string,
   skipUserRbac = false,
   systemUpdate = false,
-  updateOnly = false,
+  options: PutRecordOptions = {},
 ): ToolResult {
   const resolved = resolveCollection(ctx, collection)
   if (!resolved.ok) return { success: false, error: resolved.error }
@@ -365,10 +384,19 @@ export function putRecord(
   }
   const existing = getRecord(ctx.sql, collection, recordId, schema)
   const isUpdate = existing !== null
-  if (updateOnly && !isUpdate) {
+  const mode = options.mode ?? 'upsert'
+  if (mode === 'update' && !isUpdate) {
     return {
       success: false,
+      code: 'not_found',
       error: `records.update: no record "${recordId}" in ${collection} — updates never create; use records.create.`,
+    }
+  }
+  if (mode === 'create' && isUpdate) {
+    return {
+      success: false,
+      code: 'conflict',
+      error: `records.create: a record "${recordId}" already exists in ${collection} (ifAbsent)`,
     }
   }
 
@@ -399,7 +427,7 @@ export function putRecord(
       if (
         col.immutable &&
         data[col.name] !== undefined &&
-        data[col.name] !== existing!.data[col.name]
+        !sameStoredValue(data[col.name], existing!.data[col.name], col)
       ) {
         return { success: false, error: `Cannot modify immutable field '${col.name}'` }
       }
@@ -422,7 +450,8 @@ export function putRecord(
         // UPDATE: set timestamp if trigger field changed (and optionally to specified value)
         const oldVal = existing!.data[triggerField]
         const newVal = mergedData[triggerField]
-        if (newVal !== oldVal) {
+        const triggerCol = columns.find((c) => c.name === triggerField)
+        if (!sameStoredValue(newVal, oldVal, triggerCol)) {
           if (triggerValue === undefined || newVal === triggerValue) {
             mergedData[col.name] = triggerTimestamp(col)
           }
@@ -452,7 +481,7 @@ export function putRecord(
 
   const finalData = { ...mergedData }
 
-  // RBAC checks
+  // Record-level permission
   if (!skipUserRbac) {
     const permCtx = ctx.getPermissionContext()
     if (isUpdate) {
@@ -470,14 +499,31 @@ export function putRecord(
         }
       }
     }
+  }
 
+  // After the record-level check: the refusal names the record's current
+  // updatedAt, which a writer the record refuses must not learn. Before the
+  // field-level check: a stale copy differs from the current record and would
+  // otherwise read as a forbidden field change instead of a conflict.
+  if (options.ifUpdatedAt !== undefined && existing && existing.updatedAt !== options.ifUpdatedAt) {
+    return {
+      success: false,
+      code: 'conflict',
+      error:
+        `${collection}/${recordId} changed since ${options.ifUpdatedAt} (updatedAt is now ` +
+        `${existing.updatedAt}) — read it again and retry`,
+    }
+  }
+
+  if (!skipUserRbac) {
     // Check only caller-supplied fields. Defaults, user-bound values, and
     // timestamp triggers are server-owned and must not trip writableFields.
     const fieldError = checkFieldPermissions(
       schema,
       userRole,
       data,
-      isUpdate ? existing.data : undefined,
+      isUpdate ? existing : undefined,
+      userId,
     )
     if (fieldError) {
       return { success: false, error: `FIELD ERROR: ${fieldError}` }
@@ -513,8 +559,7 @@ export function putRecord(
       if (
         SYSTEM_ASSIGNED_COLUMNS.has(col.name) &&
         Object.hasOwn(data, col.name) &&
-        coerceValue(data[col.name], col.storage, col.interpretation) !==
-          coerceValue(current, col.storage, col.interpretation)
+        !sameStoredValue(data[col.name], current, col)
       ) {
         return { success: false, error: systemManagedColumnError(col.name, isUpdate) }
       }
@@ -525,7 +570,7 @@ export function putRecord(
   }
 
   const colValues = dataToColumnValues(finalData, columns)
-  const now = new Date().toISOString()
+  const now = nextUpdatedAt(existing?.updatedAt)
   const tbl = collectionTableName(collection)
 
   // Check the same resolved columns and coerced values as the UNIQUE index so
@@ -598,6 +643,19 @@ export function putRecord(
 }
 
 /**
+ * The `updatedAt` for a write: now, or one millisecond past the record's
+ * previous `updatedAt` when the clock has not moved past it (two writes in
+ * one millisecond, or a clock that is frozen between I/O as in production
+ * Workers). Strictly increasing per record, so an `ifUpdatedAt` precondition
+ * can never mistake a second write for the version it read.
+ */
+export function nextUpdatedAt(previous: string | undefined): string {
+  const now = Date.now()
+  const after = previous === undefined ? Number.NaN : Date.parse(previous)
+  return new Date(Number.isFinite(after) && now <= after ? after + 1 : now).toISOString()
+}
+
+/**
  * Delete a record. Returns ToolResult instead of sending WS messages.
  * Performs RBAC check and broadcasts the deletion.
  *
@@ -617,7 +675,7 @@ export function deleteRecord(
 
   const existing = getRecord(ctx.sql, collection, recordId, schema)
   if (!existing) {
-    return { success: false, error: RECORD_NOT_FOUND }
+    return { success: false, code: 'not_found', error: `${RECORD_NOT_FOUND}: ${collection}/${recordId}` }
   }
 
   if (
@@ -873,7 +931,7 @@ export function readRecord(
 
   const existing = getRecord(ctx.sql, collection, recordId, schema)
   if (!existing) {
-    return { success: false, error: RECORD_NOT_FOUND }
+    return { success: false, code: 'not_found', error: `${RECORD_NOT_FOUND}: ${collection}/${recordId}` }
   }
 
   if (

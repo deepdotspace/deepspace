@@ -5,8 +5,11 @@
  * pushes status to admin clients via the `/ws/cron/:roomId` WebSocket.
  *
  * Each task declares EITHER `intervalMinutes` (run every N minutes) OR
- * `schedule` + `timezone` (5-field cron expression). CronRoom validates
- * the config at construction time and throws on ambiguous declarations.
+ * `schedule` + `timezone` (5-field cron expression). Names are 1-64
+ * characters of letters, digits, `.`, `_`, `:` and `-` (`automations.tick`).
+ * CronRoom validates each task when it starts: an invalid or duplicate task
+ * is logged as `[cron] task "…" is not scheduled: …`, listed with a
+ * `configError` in `useCronMonitor`, and skipped; the other tasks still run.
  *
  * Example:
  *

@@ -33,7 +33,7 @@ import {
   readRecord,
   type RecordContext,
 } from './records'
-import { getUser, getAllUsers, registerUser, rosterForCaller } from './users'
+import { applyRoleChange, getUser, getAllUsers, registerUser, rosterForCaller } from './users'
 import {
   getOrCreateYjsDoc,
   unloadYjsDocIfUnused,
@@ -161,8 +161,14 @@ async function handleToolExecute(ctx: ToolsApiContext, request: Request): Promis
   }
 
   const result = await executeTool(recordCtx, tool, params, userId, userRole, isAppAction)
-  const status = result.success ? 200 : result.error?.includes('not found') ? 404 : 400
+  const status = result.success ? 200 : failureStatus(result)
   return Response.json(result, { status, headers: CORS_HEADERS })
+}
+
+function failureStatus(result: Extract<ToolResult, { success: false }>): number {
+  if (result.code === 'not_found') return 404
+  if (result.code === 'conflict') return 409
+  return result.error.includes('not found') ? 404 : 400
 }
 
 /**
@@ -251,8 +257,13 @@ async function executeTool(
       const data = params.data as Record<string, unknown>
       if (!collection) return { success: false, error: 'Missing required param: collection' }
       if (!data) return { success: false, error: 'Missing required param: data' }
+      if (params.ifAbsent !== undefined && typeof params.ifAbsent !== 'boolean') {
+        return { success: false, error: 'records.create: ifAbsent must be a boolean' }
+      }
       const recordId = (params.recordId as string) || generateId()
-      return putRecord(ctx, collection, recordId, data, userId, userRole, skipUserRbac)
+      return putRecord(ctx, collection, recordId, data, userId, userRole, skipUserRbac, false, {
+        mode: params.ifAbsent === true ? 'create' : 'upsert',
+      })
     }
 
     case 'records.update': {
@@ -262,6 +273,12 @@ async function executeTool(
       if (!collection) return { success: false, error: 'Missing required param: collection' }
       if (!recordId) return { success: false, error: 'Missing required param: recordId' }
       if (!data) return { success: false, error: 'Missing required param: data' }
+      if (params.ifUpdatedAt !== undefined && typeof params.ifUpdatedAt !== 'string') {
+        return {
+          success: false,
+          error: 'records.update: ifUpdatedAt must be the updatedAt string of a previous read',
+        }
+      }
       // UPDATE is not upsert: a typo'd or stringified-undefined recordId used
       // to silently author a phantom record and report success while the
       // record the caller watched never changed (v0.27.0 r1 AX AX-7 — five
@@ -270,7 +287,10 @@ async function executeTool(
       // canUpdate's (a read-denied but update-allowed role — the
       // `unclaimed-or-own` claim pattern — can still update) and the record
       // is read once; `records.create` remains the spelling that creates.
-      return putRecord(ctx, collection, recordId, data, userId, userRole, skipUserRbac, false, true)
+      return putRecord(ctx, collection, recordId, data, userId, userRole, skipUserRbac, false, {
+        mode: 'update',
+        ...(params.ifUpdatedAt === undefined ? {} : { ifUpdatedAt: params.ifUpdatedAt as string }),
+      })
     }
 
     case 'records.delete': {
@@ -300,6 +320,13 @@ async function executeTool(
     // registerUser's privileged path, bypassing the SYSTEM_MANAGED
     // stripping that blocks naive tools.create / tools.update.
     case 'users.register': {
+      // Registration writes the role (`isAdmin`) and another user's email
+      // and name, so it is gated like users.setRole below: an app action or
+      // an admin caller. Tools that enforce a member's permissions
+      // (`createActionTools(env, { enforcePermissions: true })`) cannot use it.
+      if (!skipUserRbac && userRole !== 'admin') {
+        return { success: false, error: 'users.register: admin access required' }
+      }
       const targetUserId = (params.userId as string) || userId
       if (!targetUserId) return { success: false, error: 'Missing userId' }
       const name = typeof params.name === 'string' ? params.name : ''
@@ -316,6 +343,36 @@ async function executeTool(
         'member',
         ctx.schemaRegistry,
       )
+      return { success: true, data: { user } }
+    }
+
+    // Change a member's app role from server code. `role` is system-managed,
+    // so `records.update('users', …)` refuses it; this is the same write the
+    // admin socket's `setRole` makes, gated the same way: an app action (the
+    // app's own server code, already the trust boundary) or an admin caller.
+    case 'users.setRole': {
+      if (!skipUserRbac && userRole !== 'admin') {
+        return { success: false, error: 'users.setRole: admin access required' }
+      }
+      const targetUserId = params.userId
+      const role = params.role
+      if (typeof targetUserId !== 'string' || !targetUserId) {
+        return { success: false, error: 'users.setRole: userId must be a non-empty string' }
+      }
+      if (typeof role !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/u.test(role)) {
+        return {
+          success: false,
+          error: `users.setRole: role must be a role name such as "viewer", "member" or "admin", not ${JSON.stringify(role)}`,
+        }
+      }
+      if (!applyRoleChange(ctx, targetUserId, role)) {
+        return {
+          success: false,
+          code: 'not_found',
+          error: `users.setRole: no users row for "${targetUserId}" — the row is created when they first sign in (or by users.register)`,
+        }
+      }
+      const user = getUser(ctx.sql, targetUserId, ctx.schemaRegistry)
       return { success: true, data: { user } }
     }
 

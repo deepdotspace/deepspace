@@ -557,6 +557,24 @@ function integrateIgnore(config: FeatureConfig, targetDir: string): void {
   writeFileSync(targetPath, `${current}${separator}${missing.join('\n')}\n`)
 }
 
+/**
+ * The wrangler.toml edits a feature makes, in words — shown by `add --info`
+ * before an install and printed by the install itself. `run_worker_first`
+ * changes how every request is routed, so it is never applied silently.
+ */
+export function describeWranglerChanges(config: FeatureConfig): string[] {
+  return [
+    ...(config.wrangler?.runWorkerFirst === true
+      ? [
+          'assets.run_worker_first = true — every request reaches the Worker first (replacing a route list), so it can serve the feature’s routes; other paths fall through to static assets',
+        ]
+      : []),
+    ...(config.wrangler?.rateLimits ?? []).map(
+      (binding) => `a ${binding.name} rate-limit binding in each environment`,
+    ),
+  ]
+}
+
 function integrateWrangler(
   config: FeatureConfig,
   targetDir: string,
@@ -597,7 +615,7 @@ function integrateWrangler(
 
   if (changed) {
     writeFileSync(targetPath, source)
-    emit('   Integrated: wrangler.toml')
+    emit(`   Integrated: wrangler.toml (${describeWranglerChanges(config).join('; ')})`)
   } else emit('   Integration already present: wrangler.toml')
   return []
 }

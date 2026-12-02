@@ -11,9 +11,12 @@ import {
   COMPOSIO_USER_BILLING_MIGRATION_ID,
   FILES_SESSION_COOKIE_READS_MIGRATION_ID,
   INTEGRATIONS_SIGN_IN_MIGRATION_ID,
+  JOB_VISIBILITY_MIGRATION_ID,
   PUBLIC_PAGE_SEO_MIGRATION_ID,
   ROUTE_PARAM_LOOKUPS_MIGRATION_ID,
   SECURE_ROOM_BOUNDARIES_MIGRATION_ID,
+  SDK_ACTION_TOOLS_MIGRATION_ID,
+  SIGN_IN_RETURN_MIGRATION_ID,
   WORKER_OWNED_NOT_FOUND_MIGRATION_ID,
   validateAppMigrationIds,
 } from '../../../shared/protocol/app-migrations'
@@ -116,6 +119,27 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     files: ['src/server/action-routes.ts', 'src/server/http-routes.ts', 'any other route that puts a URL parameter into a lookup or an api-worker path'],
     guidance:
       "Apply promptly; both holes are reachable by any signed-in user. In action-routes.ts, replace `actions[name]` with `lookupOwn(actions, name)` from 'deepspace/worker': plain indexing resolves `constructor`, which returns the handler argument, env secrets included, as the response. In the same file's `callIntegration`, replace the `endpoint.split('/')` and `/api/integrations/${endpoint}` path with `const target = splitIntegrationEndpoint(endpoint)` (null unless it is exactly two plain identifiers; return a failed ActionResult with code 'invalid_integration_endpoint' when null), read billing with `lookupOwn(integrations, target.name)`, and fetch `target.path`. In http-routes.ts, in /api/integrations/:name/:endpoint, build the target with `integrationPath(name, endpoint)` from 'deepspace/worker' and return 404 when it is null, before resolving auth; read the config with `lookupOwn(integrations, name)`. Params arrive decoded, so without this `..%2F..%2Fapi%2Fusers/me` reaches another api-worker route with the owner's token. Check any other route that puts a URL parameter into an api-worker path with `SAFE_PATH_SEGMENT`. The platform now blocks both patterns in front of every deployed app, but the app's own code should not depend on that.",
+  },
+  {
+    id: SDK_ACTION_TOOLS_MIGRATION_ID,
+    description: "Build server actions' tools with the SDK's createActionTools",
+    files: ['src/server/action-routes.ts, when the app has an ActionTools factory', 'any job, cron or webhook code that copied that factory'],
+    guidance:
+      "Required when the app type-checks its own ActionTools factory: ActionTools gained `setRole`, `create(collection, data, { recordId, ifAbsent })`, `update(..., { ifUpdatedAt })` and typed `query` paging, so a copied factory no longer satisfies it. In action-routes.ts, delete the local `createActionTools` function and build the tools with `createActionTools(c.env, { userId: auth.userId, callerJwt, integrations })` from 'deepspace/worker' (keep `integrations` from '../integrations.js'). Code outside a request (jobs, cron tasks, webhook routes) acts as a member with `createActionTools(env, { userId, integrations })`; pass `job.enqueuedBy` in a job, never a user id from the payload. Without `callerJwt`, integrations configured `billing: 'user'` are refused with code 'caller_token_required' instead of being billed to the owner; without `integrations`, every integration call is refused with code 'integrations_config_required'. Add `enforcePermissions: true` when the tools should apply that member's read and write rules. If the app has no ActionTools factory, record this migration as not applicable.",
+  },
+  {
+    id: JOB_VISIBILITY_MIGRATION_ID,
+    description: 'Decide who besides its enqueuer may see and manage a background job',
+    files: ['worker.ts (AppJobRoom)', 'src/jobs.ts'],
+    guidance:
+      "Nothing breaks, but behavior changed: a JobRoom now shows each user only the jobs they enqueued and refuses cancel or retry of anyone else's, so job payloads and results stay private. To keep an operator view for admins, add `authorizeAllJobs: async (user) => !user.userId.startsWith('anon-') && (await resolveAppRole(env, user.userId)) === 'admin'` to AppJobRoom's config; for a queue that is shared by design, `authorizeAllJobs: () => true`. Jobs enqueued from worker code without `enqueuedBy` are visible only to authorizeAllJobs readers, so pass `{ enqueuedBy: userId }` to `enqueueJob` for work a member should follow. In job handlers, read the acting user from `job.enqueuedBy`, never from the payload, and consider `clientJobTypes` for types that must only start from a server action.",
+  },
+  {
+    id: SIGN_IN_RETURN_MIGRATION_ID,
+    description: 'Return a person signed in with GitHub or Google to the page sign-in started on',
+    files: ['src/server/http-routes.ts', 'any custom sign-in button'],
+    guidance:
+      "Recommended; nothing breaks without it, but a signed-in person keeps landing on the page hardcoded in oauth-complete. In http-routes.ts, make the `/api/auth/social-redirect` route `(c) => socialSignInStart(c.req.raw, c.env)`, and in `/api/auth/oauth-complete`, after the `redirect_uri` branch that calls nativeAuthCallback, return `socialSignInComplete(c.req.raw, c.env, { home: '/home' })`, both from 'deepspace/worker'. Set `home` to the app's signed-in landing page (`/` when the app's home is there); it is used only when sign-in started without a page to return to. `signIn.social(...)` and `<AuthOverlay />` now send the starting page as `next`. Custom GitHub or Google buttons should call `signIn.social({ provider })` from 'deepspace', which navigates through social-redirect; remove any `fetch` or form post to `/api/auth/sign-in/social`, which can never finish because the provider returns to the auth host.",
   },
 ]
 

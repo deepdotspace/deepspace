@@ -56,7 +56,10 @@ describe('base scaffold dependency contract', () => {
       ),
     ) as { allowScripts?: Record<string, boolean> }
 
-    expect(template.allowScripts).toEqual({ esbuild: true, workerd: true })
+    // fsevents ships a prebuilt binary; npm only infers a `node-gyp rebuild`
+    // script from its binding.gyp. Declining it explicitly stops npm 11 from
+    // asking on every install whether to run it.
+    expect(template.allowScripts).toEqual({ esbuild: true, workerd: true, fsevents: false })
   })
 
   it('does not install unused model providers in every generated app', () => {

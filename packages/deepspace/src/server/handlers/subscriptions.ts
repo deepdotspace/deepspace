@@ -13,7 +13,9 @@ import {
   type PermissionContext,
   SchemaRegistry,
   canRead,
+  coerceValue,
   getRolePermissions,
+  matchesWhereValue,
   resolveColumn,
   buildTableSelect,
   rowToData,
@@ -327,7 +329,13 @@ function executeTableQuery(
       const col = columns.find(c => c.id === colId || c.name === fieldName)
       if (col) {
         whereClauses.push(`"${col.id}" = ?`)
-        params.push(value)
+        // Compare in stored form: a boolean column holds 1/0, so the filter
+        // `true` must bind as 1 (SQLite cannot bind a JS boolean at all).
+        params.push(
+          value === null || value === undefined
+            ? value
+            : coerceValue(value, col.storage, col.interpretation),
+        )
       } else if (fieldName === 'recordId') {
         whereClauses.push(`_row_id = ?`)
         params.push(value)
@@ -435,10 +443,12 @@ export function recordMatchesSubscription(
     return false
   }
 
-  // Filter check (equality only)
+  // Filter check (equality only), in stored form like the SQL query above.
   if (query.where) {
+    const columns = (schema.columns ?? []).map(resolveColumn)
     for (const [field, value] of Object.entries(query.where)) {
-      if (record.data[field] !== value) return false
+      const col = columns.find((c) => c.name === field)
+      if (!matchesWhereValue(record.data[field], value, col)) return false
     }
   }
 

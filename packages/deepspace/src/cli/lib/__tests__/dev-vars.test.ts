@@ -45,6 +45,8 @@ describe('writeDevVars', () => {
     )
     expect(body).toContain('APP_OWNER_JWT=owner-jwt')
     expect(body).toContain('APP_IDENTITY_TOKEN=identity-token')
+    // The local-run flag app code branches on (never deployed).
+    expect(body).toContain('DEEPSPACE_DEV=true')
     // The store block, after the SDK section so a store value wins locally.
     expect(body).toContain(`# App secrets · config prd · app ${APP_ID}`)
     expect(body).toContain('API_KEY=v1')

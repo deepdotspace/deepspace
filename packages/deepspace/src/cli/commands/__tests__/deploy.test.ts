@@ -28,6 +28,11 @@ import {
 import { acquireDeployLock, deployLockPath } from '../deploy/lock'
 import { MAX_DEPLOY_ASSET_FILE_BYTES } from '../../../shared/app-files'
 import {
+  HEARTBEAT_HEADER,
+  HEARTBEAT_LIMITS,
+  heartbeatResponse,
+} from '../../../shared/heartbeat-response'
+import {
   buildDeployBundle,
   ensureDeployInstallReady,
   collectAssets,
@@ -700,27 +705,37 @@ describe('on-behalf deploy attribution', () => {
     }
   })
 
-  it('release_in_progress is the "retry" tier: advice sentence, exit 2, the same deploy as the action', async () => {
-    vi.spyOn(p.log, 'info').mockImplementation(() => {})
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (String(url).endsWith('/api/health')) {
-          return Response.json({ capabilities: { assetTransport: 'content-addressed-v1' } })
-        }
-        if (String(url).endsWith('/asset-plan')) return Response.json({ missing: [] })
-        return Response.json(
-          { error: 'Another deploy is already prepared for this app', code: 'release_in_progress' },
-          { status: 409 },
-        )
-      }),
-    )
-    const emitJson = vi.fn()
-    const argv = process.argv
-    process.argv = [argv[0], argv[1], 'deploy', '--json']
-    let thrown: unknown
-    try {
-      await deployBuiltBundle({
+  describe('a release that went live but is not on record yet', () => {
+    const PENDING = {
+      error: 'Cloudflare activation may have completed, but … Rerun the same command unchanged.',
+      code: 'release_reconciliation_pending',
+    }
+    const RECORDED = { success: true, url: 'https://app.example.invalid', releaseId: 'rel_1' }
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** Answers each commit in turn; the last answer repeats. */
+    async function deployAgainst(answers: Array<[status: number, body: unknown] | 'network'>) {
+      vi.spyOn(p.log, 'info').mockImplementation(() => {})
+      vi.useFakeTimers({ toFake: ['setTimeout'] })
+      const started: number[] = []
+      const keys: unknown[] = []
+      const message = vi.fn()
+      let elapsed = 0
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (String(url).endsWith('/asset-plan')) return Response.json({ missing: [] })
+          keys.push((init?.body as FormData).get('deployKey'))
+          started.push(elapsed)
+          const answer = answers.length > 1 ? answers.shift()! : answers[0]
+          if (answer === 'network') throw new Error('socket hang up')
+          return Response.json(answer[1], { status: answer[0] })
+        }),
+      )
+      const result = deployBuiltBundle({
         deployUrl: 'https://deploy.test',
         appDir: '/tmp',
         appId: 'app_01ABCDEFGHJKMNPQRSTVWXYZ00',
@@ -749,43 +764,178 @@ describe('on-behalf deploy attribution', () => {
         repository: {
           commitOid: null,
           recoverable: false,
-          deployKey: 'key',
+          deployKey: 'one-key',
           source: null,
           sourceRevision: 0,
           branch: 'main',
           dirty: false,
-          observedRepository: null,
+          observedRepository: 'acme/rockets',
         },
         output: {
           json: true,
           nonInteractive: true,
-          emitJson,
+          emitJson: vi.fn(),
           showIntro: vi.fn(),
-          die(message, code, opts = {}): never {
-            // Model the real exit door (deploy/output.ts): envelope out,
-            // CliExit up — bail() now delegates here instead of hand-rolling.
-            this.emitJson(deployFailureEnvelope(message, code, opts))
-            throw new CliExit(opts.actionRequired ? 2 : 1)
+          die(text, code): never {
+            throw new Error(`${code}: ${text}`)
           },
         },
-        spinner: SILENT_SPINNER,
-      })
-    } catch (e) {
-      thrown = e
-    } finally {
-      process.argv = argv
+        spinner: { ...SILENT_SPINNER, message },
+      }).then(
+        (body) => ({ body, error: undefined }),
+        (error: Error) => ({ body: undefined, error }),
+      )
+      for (; elapsed < 60_000; elapsed += 1_000) await vi.advanceTimersByTimeAsync(1_000)
+      return { ...(await result), started, keys, message }
     }
-    expect(thrown).toMatchObject({ exitCode: 2 })
-    expect(emitJson).toHaveBeenCalledTimes(1)
-    const envelope = emitJson.mock.calls[0][0] as Record<string, unknown>
-    expect(envelope).toMatchObject({
-      ok: false,
-      code: 'release_in_progress',
-      actionRequired: true,
-      action: { cwd: process.cwd(), argv: ['deepspace', 'deploy', '--json'] },
+
+    it('is asked for again with the same key, and reported as a normal success', async () => {
+      const { body, started, keys, message } = await deployAgainst([
+        [503, PENDING],
+        [503, PENDING],
+        [200, RECORDED],
+      ])
+      expect(body).toMatchObject(RECORDED)
+      expect(keys).toEqual(['one-key', 'one-key', 'one-key'])
+      expect(started.map((at) => Math.round(at / 5_000) * 5)).toEqual([0, 5, 15])
+      expect(message).toHaveBeenCalledWith(expect.stringContaining('retry 1 of 3'))
     })
-    expect(String(envelope.error)).toMatch(/Wait a moment and run the same deploy again/)
+
+    it('is asked for at most three more times, then reported as it is', async () => {
+      const { error, keys } = await deployAgainst([[503, PENDING]])
+      expect(keys).toHaveLength(4)
+      expect(error?.message).toBe(`release_reconciliation_pending: ${PENDING.error}`)
+    })
+
+    it.each([
+      [
+        'another refusal',
+        [409, { error: 'reused', code: 'idempotency_key_reused' }] as [number, unknown],
+      ],
+      ['a lost connection', 'network' as const],
+    ])('still says the upload is live when a retry answers with %s', async (_label, answer) => {
+      const { error, keys } = await deployAgainst([[503, PENDING], answer])
+      expect(keys).toHaveLength(4)
+      expect(error?.message).toBe(`release_reconciliation_pending: ${PENDING.error}`)
+    })
+
+    // Sending a superseded deploy again would ship it over what replaced it.
+    it.each([
+      [503, { error: 'store fault', code: 'secrets_read_failed' }],
+      [409, { error: 'Nothing from this run is live.', code: 'release_superseded' }],
+    ])('is the only refusal retried this way, not a %i %o', async (status, refusal) => {
+      const { error, keys } = await deployAgainst([[status, refusal]])
+      expect(keys).toHaveLength(1)
+      expect(error?.message).toBe(`${refusal.code}: ${refusal.error}`)
+    })
   })
+
+  it.each([
+    {
+      blocker: 'a deploy committing now',
+      body: {
+        error: 'Another deploy is already prepared for this app',
+        code: 'release_in_progress',
+      },
+      says: /It is committing now .* Wait a moment and run the same deploy again/,
+    },
+    {
+      // The platform's sentence covers an upload in flight and one that is stuck.
+      blocker: 'an earlier upload with no clear outcome',
+      body: {
+        error:
+          'A deploy or rollback of this app started its upload to Cloudflare at 01:26 UTC and has not finished, so deploy, rollback, undeploy and transfer wait for it. An upload still in progress finishes within a few minutes, so try again shortly. If the upload never landed, the app unlocks automatically at 01:56 UTC (in about 18 minutes); try again after that.',
+        code: 'release_in_progress',
+        blocked: 'recent',
+      },
+      says: /^A deploy or rollback .* try again after that\. This run built and uploaded fine but did not release\.$/,
+    },
+  ])(
+    'release_in_progress ($blocker) is the "retry" tier: advice sentence, exit 2, the same deploy as the action',
+    async ({ body, says }) => {
+      vi.spyOn(p.log, 'info').mockImplementation(() => {})
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (String(url).endsWith('/api/health')) {
+            return Response.json({ capabilities: { assetTransport: 'content-addressed-v1' } })
+          }
+          if (String(url).endsWith('/asset-plan')) return Response.json({ missing: [] })
+          return Response.json(body, { status: 409 })
+        }),
+      )
+      const emitJson = vi.fn()
+      const argv = process.argv
+      process.argv = [argv[0], argv[1], 'deploy', '--json']
+      let thrown: unknown
+      try {
+        await deployBuiltBundle({
+          deployUrl: 'https://deploy.test',
+          appDir: '/tmp',
+          appId: 'app_01ABCDEFGHJKMNPQRSTVWXYZ00',
+          appName: 'example',
+          token: 'tok',
+          rename: false,
+          claimReleased: false,
+          ignoreStale: false,
+          bundle: {
+            assets: [],
+            assetConfig: {},
+            worker: {
+              main: 'index.js',
+              modules: [{ name: 'index.js', content: 'export default {}' }],
+            },
+            appMigrations: [],
+            doManifest: undefined,
+            customBindings: [],
+            extraRoutes: [],
+            compatibilityDate: null,
+            compatibilityFlags: [],
+            notFoundHandling: null,
+          },
+          secretsConfig: 'prd',
+          envName: undefined,
+          repository: {
+            commitOid: null,
+            recoverable: false,
+            deployKey: 'key',
+            source: null,
+            sourceRevision: 0,
+            branch: 'main',
+            dirty: false,
+            observedRepository: null,
+          },
+          output: {
+            json: true,
+            nonInteractive: true,
+            emitJson,
+            showIntro: vi.fn(),
+            die(message, code, opts = {}): never {
+              // Model the real exit door (deploy/output.ts): envelope out,
+              // CliExit up — bail() now delegates here instead of hand-rolling.
+              this.emitJson(deployFailureEnvelope(message, code, opts))
+              throw new CliExit(opts.actionRequired ? 2 : 1)
+            },
+          },
+          spinner: SILENT_SPINNER,
+        })
+      } catch (e) {
+        thrown = e
+      } finally {
+        process.argv = argv
+      }
+      expect(thrown).toMatchObject({ exitCode: 2 })
+      expect(emitJson).toHaveBeenCalledTimes(1)
+      const envelope = emitJson.mock.calls[0][0] as Record<string, unknown>
+      expect(envelope).toMatchObject({
+        ok: false,
+        code: 'release_in_progress',
+        actionRequired: true,
+        action: { cwd: process.cwd(), argv: ['deepspace', 'deploy', '--json'] },
+      })
+      expect(String(envelope.error)).toMatch(says)
+    },
+  )
 })
 
 describe('deploy secret authority', () => {
@@ -1570,7 +1720,7 @@ describe('deploy failure reporting', () => {
   it('names a deploy-service resource limit instead of blaming Cloudflare', () => {
     expect(isDeployServiceResourceLimit(500, HTML_1101)).toBe(true)
     const message = formatDeployWorkerError(500, HTML_1101)
-    expect(message).toMatch(/DeepSpace deploy service hit a resource limit/)
+    expect(message).toMatch(/DeepSpace deploy service stopped before it could answer/)
     expect(message).not.toMatch(/Cloudflare Dashboard\/API/)
   })
 
@@ -1583,7 +1733,7 @@ describe('deploy failure reporting', () => {
   it('still reports a relayed Cloudflare control-plane error as a Cloudflare incident', () => {
     const message = formatDeployWorkerError(500, 'Worker deploy failed (500): upstream broke')
     expect(message).toMatch(/Cloudflare Dashboard\/API/)
-    expect(message).not.toMatch(/DeepSpace deploy service hit a resource limit/)
+    expect(message).not.toMatch(/DeepSpace deploy service stopped before it could answer/)
   })
 
   it('prints a deterministic upload rejection verbatim instead of the incident hint', () => {
@@ -1718,6 +1868,131 @@ describe('postWithRetry', () => {
     await vi.runAllTimersAsync()
     await rejection
     expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('asks for a heartbeat and unwraps the answer it carries', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).get(HEARTBEAT_HEADER)).toBe('1')
+      return heartbeatResponse(
+        Promise.resolve(new Response('{"code":"rename_required"}', { status: 409 })),
+      )
+    })
+    const res = await postWithRetry(URL, makeInit, { timeoutMs: 25, heartbeat: true })
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ code: 'rename_required' })
+  })
+
+  it('gives a heartbeat response longer than timeoutMs, which only bounds the headers', async () => {
+    fetchMock.mockImplementation(async () =>
+      heartbeatResponse(
+        new Promise((resolve) => setTimeout(() => resolve(new Response('{}')), 100)),
+      ),
+    )
+    const res = await postWithRetry(URL, makeInit, { timeoutMs: 25, heartbeat: true })
+    expect(res.status).toBe(200)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('gives up on a heartbeat that never ends after HEARTBEAT_LIMITS.maxMs', async () => {
+    vi.useFakeTimers()
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      // A server that beats forever but never finishes its work.
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          const beat = setInterval(() => stream.enqueue(new Uint8Array([10])), 15_000)
+          init.signal?.addEventListener('abort', () => {
+            clearInterval(beat)
+            stream.error(init.signal?.reason)
+          })
+        },
+      })
+      return new Response(body, { headers: { [HEARTBEAT_HEADER]: '1' } })
+    })
+    const result = postWithRetry(URL, makeInit, { attempts: 1, timeoutMs: 25, heartbeat: true })
+    const settled = expect(result).rejects.toThrow('Request timed out')
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_LIMITS.maxMs)
+    await settled
+  })
+
+  it('answers a stream cut before its answer as a bodiless 502, without retrying', async () => {
+    fetchMock.mockResolvedValue(new Response('\n\n', { headers: { [HEARTBEAT_HEADER]: '1' } }))
+    const res = await postWithRetry(URL, makeInit, {
+      retryServerErrors: false,
+      timeoutMs: 25,
+      heartbeat: true,
+    })
+    expect(res.status).toBe(502)
+    expect(await res.text()).toBe('')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('answers a connection cut mid-stream the same way, not with a rerun and "terminated"', async () => {
+    fetchMock.mockImplementation(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          stream.enqueue(new Uint8Array([10]))
+          stream.error(new TypeError('terminated'))
+        },
+      })
+      return new Response(body, { headers: { [HEARTBEAT_HEADER]: '1' } })
+    })
+    const res = await postWithRetry(URL, makeInit, {
+      retryServerErrors: false,
+      attempts: 2,
+      timeoutMs: 25,
+      heartbeat: true,
+    })
+    expect(res.status).toBe(502)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('still retries an attempt whose server went silent', async () => {
+    vi.useFakeTimers()
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          init.signal?.addEventListener('abort', () => stream.error(init.signal?.reason))
+        },
+      })
+      return new Response(body, { headers: { [HEARTBEAT_HEADER]: '1' } })
+    })
+    const result = postWithRetry(URL, makeInit, {
+      retryServerErrors: false,
+      attempts: 2,
+      timeoutMs: 25,
+      heartbeat: true,
+    })
+    const settled = expect(result).rejects.toMatchObject({ name: 'TimeoutError' })
+    await vi.advanceTimersByTimeAsync(3 * HEARTBEAT_LIMITS.idleMs)
+    await settled
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the plain bound for a platform that answers without a heartbeat', async () => {
+    fetchMock
+      .mockImplementationOnce(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+          }),
+      )
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+    const res = await postWithRetry(URL, makeInit, { timeoutMs: 25, heartbeat: true })
+    expect(await res.text()).toBe('ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('bounds a plain answer whose body stalls after its headers', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          init.signal?.addEventListener('abort', () => stream.error(init.signal?.reason))
+        },
+      })
+      return new Response(body, { status: 200 })
+    })
+    const result = postWithRetry(URL, makeInit, { attempts: 1, timeoutMs: 25, heartbeat: true })
+    await expect(result).rejects.toMatchObject({ name: 'TimeoutError' })
   })
 })
 
@@ -2299,6 +2574,24 @@ describe('deploy lock (one deploy per checkout)', () => {
       (JSON.parse(readFileSync(deployLockPath(dir), 'utf-8')) as { token: string }).token,
     ).not.toBe('zombie-token')
     release()
+  })
+
+  it('keeps a long-running holder from reading as outlived', () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    try {
+      const release = acquireDeployLock(dir)
+      // Fifteen minutes into a large deploy's commit, past the max age.
+      vi.advanceTimersByTime(15 * 60_000)
+      expect(() => acquireDeployLock(dir)).toThrow(
+        expect.objectContaining({ code: 'deploy_in_progress' }),
+      )
+      release()
+      // Released: nothing is left to keep touching it.
+      expect(() => readFileSync(deployLockPath(dir))).toThrow()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('releases the lock and exits through process.exit on SIGINT', () => {

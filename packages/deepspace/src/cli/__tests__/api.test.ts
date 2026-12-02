@@ -13,6 +13,7 @@ import {
   ApiError,
   registerAuthRefresh,
 } from '../lib/api'
+import { HEARTBEAT_HEADER, heartbeatResponse } from '../../shared/heartbeat-response'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -103,6 +104,29 @@ function stubResponse(status: number, body: unknown) {
 }
 
 describe('apiFetch errors', () => {
+  it('asks for and unwraps a heartbeat response when told to', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      expect(new Headers(init.headers).get(HEARTBEAT_HEADER)).toBe('1')
+      expect(new Headers(init.headers).get('Authorization')).toBe('Bearer tok')
+      return heartbeatResponse(
+        Promise.resolve(
+          Response.json({ error: 'Pick a release', code: 'release_required' }, { status: 409 }),
+        ),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const error = await apiFetch('https://x', 'tok', '/api/deploy/a/rollback', {
+      method: 'POST',
+      heartbeat: { timeoutMs: 1_000 },
+    }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error).toMatchObject({
+      status: 409,
+      code: 'release_required',
+      message: 'Pick a release',
+    })
+  })
+
   it('throws the server sentence only, with path/status/code on fields', async () => {
     stubResponse(429, {
       error: 'Accepting exceeds your deployed-app limit (1/1).',

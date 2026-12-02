@@ -34,7 +34,7 @@ import {
   type RemoteRelease,
   type RemoteWorkspaceView,
 } from '../lib/repo-api'
-import { errorCode } from '../lib/cli-errors'
+import { errorCode, isNetworkFailure } from '../lib/cli-errors'
 import { externalGitSource, observedGitHubRepository } from './deploy/repository'
 import { installState } from '../lib/install-status'
 import { installCommand } from '../lib/package-manager'
@@ -244,7 +244,7 @@ export default defineCommand({
             userId = payload.sub ?? null
           } catch (err) {
             sessionLineEmitted = true
-            const offline = err instanceof TypeError || errorCode(err) === 'network_error'
+            const offline = isNetworkFailure(err)
             if (offline) {
               lines.push([
                 'Session',
@@ -348,7 +348,7 @@ export default defineCommand({
           // when the network is down, and reporting that as "expired" both
           // lies and obscures every local fact status already gathered. Only
           // a real auth failure clears loggedIn.
-          const offline = err instanceof TypeError || errorCode(err) === 'network_error'
+          const offline = isNetworkFailure(err)
           if (offline) {
             lines.push(['Cloud', `${UNREACHABLE} — local facts only`])
             json.cloudUnreachable = true

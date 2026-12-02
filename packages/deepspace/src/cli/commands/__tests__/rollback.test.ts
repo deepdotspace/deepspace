@@ -55,6 +55,7 @@ describe('rollback consent gate', () => {
   // AX S2 (docs/audits/2026-09-01): a bare `deepspace rollback` probe
   // silently rolled production back, while undeploy demanded consent.
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     process.exitCode = undefined
@@ -79,5 +80,46 @@ describe('rollback consent gate', () => {
     })
     expect(process.exitCode).toBe(1)
     expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  const runRollback = async (fetchSpy: ReturnType<typeof vi.fn>) => {
+    vi.stubGlobal('fetch', fetchSpy)
+    const lines: string[] = []
+    vi.spyOn(console, 'log').mockImplementation((line?: unknown) => lines.push(String(line)))
+    const command = rollback as unknown as {
+      run: (ctx: { args: Record<string, unknown> }) => Promise<unknown>
+    }
+    await command.run({ args: { release: `rel_${'0'.repeat(26)}`, json: true, yes: true } })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+    return JSON.parse(lines[0]!) as Record<string, unknown>
+  }
+
+  it('says a rollback may be live when the service stopped before answering', async () => {
+    // A heartbeat stream that ends before its answer: the service stopped mid-work.
+    const out = await runRollback(
+      vi.fn(async () => new Response('\n\n', { headers: { 'X-DeepSpace-Heartbeat': '1' } })),
+    )
+    expect(out).toMatchObject({ ok: false, code: 'server_error' })
+    expect(JSON.stringify(out)).toMatch(/may already be live.*deepspace releases/)
+  })
+
+  it('says the same when the connection goes silent and the CLI stops waiting', async () => {
+    vi.useFakeTimers()
+    // One beat, then nothing: a dead connection nothing reports as closed.
+    const fetchSpy = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = new ReadableStream<Uint8Array>({
+        start: (c) => {
+          c.enqueue(new TextEncoder().encode('\n'))
+          init.signal!.addEventListener('abort', () => c.error(init.signal!.reason))
+        },
+      })
+      return new Response(body, { headers: { 'X-DeepSpace-Heartbeat': '1' } })
+    })
+    const result = runRollback(fetchSpy)
+    await vi.advanceTimersByTimeAsync(61_000)
+    const out = await result
+    expect(out).toMatchObject({ ok: false, code: 'timeout' })
+    expect(JSON.stringify(out)).toMatch(/may already be live.*deepspace releases/)
+    expect(JSON.stringify(out)).not.toMatch(/Could not reach/)
   })
 })

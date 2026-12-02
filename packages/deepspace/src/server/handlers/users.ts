@@ -19,7 +19,7 @@ import {
   buildTableSelect,
   rowToData,
 } from '../schemas/registry'
-import { putRecord, type RecordContext } from './records'
+import { nextUpdatedAt, putRecord, type RecordContext } from './records'
 
 export interface UserContext {
   sql: SqlStorage
@@ -149,6 +149,14 @@ export function getUserRecord(sql: SqlStorage, userId: string, schemaRegistry?: 
   }
 }
 
+/** The next `updatedAt` for a user row, strictly after its current one (see nextUpdatedAt). */
+function nextUserUpdatedAt(sql: SqlStorage, userId: string): string {
+  const row = sql.exec(`SELECT _updated_at FROM c_users WHERE _row_id = ?`, userId).toArray()[0] as
+    | { _updated_at: string | null }
+    | undefined
+  return nextUpdatedAt(row?._updated_at ?? undefined)
+}
+
 /**
  * Get all users from the c_users table.
  */
@@ -257,7 +265,7 @@ export async function registerUser(
 
     sql.exec(
       `UPDATE c_users SET col_email = ?, col_name = ?, col_imageurl = ?, col_role = ?, col_lastseenat = ?, _updated_at = ? WHERE _row_id = ?`,
-      updatedEmail, updatedName, updatedImageUrl ?? null, role, now, now, userId
+      updatedEmail, updatedName, updatedImageUrl ?? null, role, now, nextUserUpdatedAt(sql, userId), userId
     )
 
     return {
@@ -458,17 +466,29 @@ export async function handleSetRole(
     return
   }
 
-  const existing = getUserRecord(ctx.sql, payload.userId, ctx.schemaRegistry)
-  if (!existing) {
+  if (!applyRoleChange(ctx, payload.userId, payload.role)) {
     ctx.send(ws, { type: MSG.ERROR, payload: { error: 'User not found' } })
-    return
   }
+}
+
+/**
+ * Set a user's app role — the one implementation behind the admin socket's
+ * `setRole` and the server tool `users.setRole`. Returns false when the user
+ * has no `users` row.
+ *
+ * `role` is a system-managed column, so ordinary record writes refuse it;
+ * this is the only write path. The changed user's live sockets are closed so
+ * their reconnect re-reads the role, and every other socket gets the new
+ * roster.
+ */
+export function applyRoleChange(ctx: UserContext, userId: string, role: string): boolean {
+  const existing = getUserRecord(ctx.sql, userId, ctx.schemaRegistry)
+  if (!existing) return false
 
   // Update role in the c_users table
-  const now = new Date().toISOString()
   ctx.sql.exec(
     `UPDATE c_users SET col_role = ?, _updated_at = ? WHERE _row_id = ?`,
-    payload.role, now, payload.userId
+    role, nextUserUpdatedAt(ctx.sql, userId), userId
   )
 
   // Close the changed user's live sockets. Reconnect runs the ordinary role
@@ -476,7 +496,7 @@ export async function handleSetRole(
   const closing = new Set<WebSocket>()
   for (const otherWs of ctx.state.getWebSockets()) {
     const otherAttachment = otherWs.deserializeAttachment() as ConnectionAttachment | null
-    if (otherAttachment?.userId !== payload.userId) continue
+    if (otherAttachment?.userId !== userId) continue
     closing.add(otherWs)
     try {
       otherWs.close(1008, 'role-changed')
@@ -490,4 +510,5 @@ export async function handleSetRole(
   // one until reconnect. The closed sockets are skipped by identity rather
   // than trusted to drop the frame.
   broadcastUserList(ctx, closing)
+  return true
 }

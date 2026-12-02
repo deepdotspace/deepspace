@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url'
 import { ensureInstallReady } from '../lib/install-status'
 import { cliAction, defineDeepspaceCommand, Refusal } from '../lib/command'
 import {
+  describeWranglerChanges,
   featureCatalog,
   featurePackageRoot,
   hasFeatureCatalog,
@@ -133,6 +134,11 @@ export function renderFeatureInfo(config: FeatureConfig): string {
   lines.push(`   ${config.description ?? ''}`, '', `   ${config.details ?? ''}`, '', '   Files:')
   for (const file of config.files) {
     lines.push(`   - ${file.src} -> ${resolveFeatureDestPath(file.dest, config.route)}`)
+  }
+  const wranglerChanges = describeWranglerChanges(config)
+  if (wranglerChanges.length) {
+    lines.push('', '   wrangler.toml changes:')
+    wranglerChanges.forEach((change) => lines.push(`   - ${change}`))
   }
   if (config.instructions?.length) {
     lines.push('', '   Integration steps:')

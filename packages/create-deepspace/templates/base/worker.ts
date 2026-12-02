@@ -65,7 +65,10 @@ export class AppCronRoom extends CronRoom<Env> {
   }
 }
 
-/** Runs durable background work defined in src/jobs.ts. */
+/**
+ * Runs durable background work defined in src/jobs.ts. Members see and
+ * manage only the jobs they enqueued; admins see every job.
+ */
 export class AppJobRoom extends JobRoom<Env> {
   constructor(state: DurableObjectState, env: Env) {
     super(state, env, {
@@ -74,6 +77,8 @@ export class AppJobRoom extends JobRoom<Env> {
         const role = await resolveAppRole(env, user.userId)
         return role === 'member' || role === 'admin'
       },
+      authorizeAllJobs: async (user) =>
+        !user.userId.startsWith('anon-') && (await resolveAppRole(env, user.userId)) === 'admin',
     })
   }
 
@@ -118,6 +123,12 @@ export interface Env extends DOBindings<typeof __DO_MANIFEST__> {
    * an authenticated app owner/admin. deepspace dev/test set it locally.
    */
   ALLOW_DEBUG_ROUTES?: string
+  /**
+   * "true" only under `deepspace dev` and `deepspace test`, never in a
+   * deployed Worker. Branch on it for local-only behavior (a mock endpoint,
+   * a looser allowlist in tests) rather than on ALLOW_DEBUG_ROUTES.
+   */
+  DEEPSPACE_DEV?: string
 }
 
 export type AppContext = { Bindings: Env }

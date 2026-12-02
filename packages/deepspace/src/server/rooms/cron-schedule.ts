@@ -1,6 +1,10 @@
 /** Pure validation and evaluation for CronRoom schedules. */
 
 export interface CronTask {
+  /**
+   * Unique task name, 1-64 characters: letters, digits, `.`, `_`, `:` and
+   * `-` (`automations.tick`, `daily-report`). `onTask` receives it.
+   */
   name: string
   /** Interval in minutes (interval mode) — mutually exclusive with `schedule`. */
   intervalMinutes?: number
@@ -12,7 +16,9 @@ export interface CronTask {
   paused?: boolean
 }
 
-const TASK_NAME_RE = /^[a-z0-9-]+$/
+// Names are SQL keys and message payloads only — never paths or URLs — so any
+// printable identifier works; the rule only keeps them legible.
+const TASK_NAME_RE = /^[A-Za-z0-9._:-]+$/
 
 /** Reject invalid task configuration before CronRoom mutates storage. */
 export function validateTask(task: CronTask): CronTask {
@@ -21,7 +27,7 @@ export function validateTask(task: CronTask): CronTask {
   }
   if (task.name.length > 64 || !TASK_NAME_RE.test(task.name)) {
     throw new Error(
-      `CronTask.name "${task.name}" must be lowercase alphanumeric with hyphens, 1-64 chars`,
+      `CronTask.name "${task.name}" must be 1-64 characters: letters, digits, '.', '_', ':' and '-'`,
     )
   }
 
@@ -58,6 +64,42 @@ export function validateTask(task: CronTask): CronTask {
     }
   }
   return task
+}
+
+/** A configured task that will not run, and why. */
+export interface RefusedCronTask {
+  name: string
+  error: string
+}
+
+/**
+ * Validate each task on its own, so one bad entry never stops the room and
+ * the app's other tasks. Valid tasks are kept; each invalid or duplicate one
+ * is returned with its reason.
+ */
+export function validateTasks(tasks: readonly CronTask[]): {
+  valid: CronTask[]
+  refused: RefusedCronTask[]
+} {
+  const valid: CronTask[] = []
+  const refused: RefusedCronTask[] = []
+  const seen = new Set<string>()
+  for (const task of tasks) {
+    const name = typeof task?.name === 'string' ? task.name : String(task?.name)
+    try {
+      validateTask(task)
+    } catch (error) {
+      refused.push({ name, error: error instanceof Error ? error.message : String(error) })
+      continue
+    }
+    if (seen.has(task.name)) {
+      refused.push({ name, error: `CronTask "${name}" is declared more than once` })
+      continue
+    }
+    seen.add(task.name)
+    valid.push(task)
+  }
+  return { valid, refused }
 }
 
 interface ParsedCron {

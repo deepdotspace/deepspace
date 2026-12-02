@@ -147,12 +147,35 @@ describe('streamDeepSpaceAgent tool results', () => {
     expect(await runTool(async () => result)).toBe(result)
   })
 
-  it("returns a streaming tool's iterable as is, so the AI SDK still streams it", () => {
+  async function collect(iterable: unknown): Promise<unknown[]> {
+    const values: unknown[] = []
+    for await (const value of iterable as AsyncIterable<unknown>) values.push(value)
+    return values
+  }
+
+  it("keeps a streaming tool an iterable and passes a small final yield through", async () => {
     async function* stream() {
-      yield 'partial'
+      yield { step: 1 }
+      yield { answer: 'done' }
     }
-    const iterable = stream()
-    expect(runTool(() => iterable)).toBe(iterable)
+    const output = runTool(() => stream())
+    expect(Symbol.asyncIterator in (output as object)).toBe(true)
+    expect(await collect(output)).toEqual([{ step: 1 }, { answer: 'done' }])
+  })
+
+  it("caps a streaming tool's final yield, which is what reaches the model", async () => {
+    const records = Array.from({ length: 400 }, (_, index) => ({ id: index, note: 'x'.repeat(200) }))
+    async function* stream() {
+      yield { progress: 'reading' }
+      yield { records }
+    }
+    const values = await collect(runTool(() => stream()))
+    // Every yield still reaches the UI; the capped one comes last.
+    expect(values).toHaveLength(3)
+    expect(values[0]).toEqual({ progress: 'reading' })
+    const final = values[2] as { records: unknown[]; truncated: boolean; total: number }
+    expect(JSON.stringify(final).length).toBeLessThanOrEqual(cap)
+    expect(final).toMatchObject({ truncated: true, total: 400 })
   })
 })
 

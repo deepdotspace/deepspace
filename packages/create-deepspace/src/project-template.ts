@@ -102,7 +102,7 @@ export function prepareProject(
   creatorVersion: string,
   progress: Progress,
 ): PreparedProject {
-  const target = resolveTarget(input.appName)
+  const target = resolveTarget(input.target ?? input.appName, input.target ? input.appName : undefined)
   const overlayMeta = readTemplateMeta(input.template)
   if (!existsSync(BASE_TEMPLATE_DIR) || !overlayMeta) {
     p.cancel(
@@ -148,23 +148,36 @@ function readTemplateMeta(name: string): TemplateMeta | null {
   return { ...metadata, name }
 }
 
-function resolveTarget(requestedAppName: string): PreparedProject {
-  const cwd = process.cwd()
+/**
+ * The directory to scaffold into and the app's name. Without `explicitName`,
+ * `requested` is the app name and names the directory too (`.` takes the
+ * name from the current directory). With it (`--name`), `requested` is only
+ * the directory, so a worktree named after its branch can hold any app.
+ */
+export function resolveTarget(
+  requested: string,
+  explicitName?: string,
+  cwd = process.cwd(),
+): PreparedProject {
   const cwdName = basename(cwd)
-  const explicitInPlace = requestedAppName === '.'
-  let appName = requestedAppName
+  const subdirectoryPath = resolve(cwd, requested)
+  const explicitInPlace = requested === '.' || (explicitName !== undefined && subdirectoryPath === cwd)
+  let appName = explicitName ?? requested
 
-  if (explicitInPlace) {
+  if (requested === '.' && explicitName === undefined) {
     appName = cwdName.toLowerCase()
     const error = validateAppName(appName)
     if (error) {
-      p.cancel(`${error} (derived from current directory '${cwdName}')`)
+      p.cancel(
+        `${error} (derived from current directory '${cwdName}'). Pass --name <app-name> to name the app separately.`,
+      )
       process.exit(1)
     }
   }
 
-  const subdirectoryPath = resolve(appName)
-  const cwdInPlace = appName.toLowerCase() === cwdName.toLowerCase() && isNearEmpty(cwd)
+  const cwdInPlace =
+    (explicitInPlace || (explicitName === undefined && appName.toLowerCase() === cwdName.toLowerCase())) &&
+    isNearEmpty(cwd)
   const cwdWrangler = join(cwd, 'wrangler.toml')
   const cwdIsDeepSpaceApp =
     existsSync(cwdWrangler) &&
@@ -199,7 +212,7 @@ function resolveTarget(requestedAppName: string): PreparedProject {
       /DEEPSPACE_APP_ID\s*=\s*"app_/.test(readFileSync(wranglerPath, 'utf-8'))
     ) {
       p.cancel(
-        `${directory === cwd ? 'This directory' : appName} is already a DeepSpace app (wrangler.toml has a DEEPSPACE_APP_ID). ` +
+        `${directory === cwd ? 'This directory' : requested} is already a DeepSpace app (wrangler.toml has a DEEPSPACE_APP_ID). ` +
           'Use `npx deepspace deploy` to ship it, or `npx deepspace app init --new-id` to fork it as a new app.',
       )
       process.exit(1)
@@ -210,10 +223,10 @@ function resolveTarget(requestedAppName: string): PreparedProject {
     const blockers = statSync(appDir).isDirectory() ? blockingEntries(appDir) : null
     p.cancel(
       blockers
-        ? `Directory ${appName} already exists with entries that block scaffolding:\n` +
+        ? `Directory ${requested} already exists with entries that block scaffolding:\n` +
             blockers.map((entry) => `    ${entry}`).join('\n') +
             `\nOnly boilerplate is tolerated (${BOILERPLATE_SUMMARY}). Move these files and re-run.`
-        : `${appName} already exists and is not a directory`,
+        : `${requested} already exists and is not a directory`,
     )
     process.exit(1)
   }

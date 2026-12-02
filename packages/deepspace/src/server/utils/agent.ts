@@ -10,6 +10,7 @@ import {
 import type { SandboxScope } from '../../shared/sandbox'
 import { createDeepSpaceAI, type DeepSpaceAIEnv } from './ai'
 import { DEFAULT_CONTEXT_CONFIG, capToolResultSize } from './chat-context'
+import { errorChain } from './error-chain'
 
 type StreamTextOptions<TOOLS extends ToolSet> = Parameters<typeof streamText<TOOLS>>[0]
 
@@ -148,8 +149,12 @@ function agentProviderOptions(
  * Cap every tool's output where it enters the model's context. This is the
  * one place the model-facing budget applies, so it covers app-defined tools
  * as well as record tools, while the code inside a tool (and the executor it
- * calls) reads whole results. A streaming tool's iterable passes through:
- * the AI SDK detects streaming from `execute`'s direct return value.
+ * calls) reads whole results.
+ *
+ * A streaming tool returns an async iterable: the AI SDK sends every yield to
+ * the UI as a preliminary result and gives the model only the last one. It
+ * stays an iterable here (the SDK detects streaming from `execute`'s direct
+ * return value), and only that final value is capped.
  */
 function capToolOutputs<TOOLS extends ToolSet>(tools: TOOLS | undefined): TOOLS | undefined {
   if (!tools) return tools
@@ -164,7 +169,7 @@ function capToolOutputs<TOOLS extends ToolSet>(tools: TOOLS | undefined): TOOLS 
           execute: (...args: Parameters<typeof execute>) => {
             const output: unknown = execute(...args)
             if (output !== null && typeof output === 'object' && Symbol.asyncIterator in output) {
-              return output
+              return capFinalYield(output as AsyncIterable<unknown>)
             }
             return Promise.resolve(output).then((value) =>
               capToolResultSize(value, DEFAULT_CONTEXT_CONFIG.toolResultCap),
@@ -174,6 +179,24 @@ function capToolOutputs<TOOLS extends ToolSet>(tools: TOOLS | undefined): TOOLS 
       ]
     }),
   ) as TOOLS
+}
+
+/**
+ * Re-yield a streaming tool's values unchanged, so the UI sees each one as it
+ * arrives, and when the final value is over the model budget, yield its
+ * capped form after it — the AI SDK hands the model the last value yielded.
+ */
+async function* capFinalYield(iterable: AsyncIterable<unknown>): AsyncGenerator<unknown> {
+  let last: unknown
+  let yielded = false
+  for await (const value of iterable) {
+    last = value
+    yielded = true
+    yield value
+  }
+  if (!yielded) return
+  const capped = capToolResultSize(last, DEFAULT_CONTEXT_CONFIG.toolResultCap)
+  if (capped !== last) yield capped
 }
 
 function resolveToolCallLimit(profile: DeepSpaceAgentProfile, requested: unknown): number {
@@ -271,13 +294,9 @@ export function deepSpaceAgentErrorSummary(
     context.modelId ? `model=${safeLogToken(context.modelId)}` : undefined,
   ].filter((part): part is string => Boolean(part))
   if (contextFields.length > 0) details.push(contextFields.join(' '))
-  const pending: unknown[] = [error]
-  const visited = new Set<unknown>()
-  while (pending.length > 0 && details.length < 8) {
-    const current = pending.shift()
-    if (current == null || visited.has(current)) continue
-    visited.add(current)
-    if (typeof current === 'object') {
+  for (const current of errorChain(error)) {
+    if (details.length >= 8) break
+    if (typeof current === 'object' && current !== null) {
       const record = current as Record<string, unknown>
       const parts = [
         typeof record.name === 'string'
@@ -294,9 +313,6 @@ export function deepSpaceAgentErrorSummary(
         ...safeProviderResponseMetadata(record.responseBody),
       ].filter((part): part is string => Boolean(part))
       details.push(parts.join(' ') || Object.prototype.toString.call(current))
-      if (record.lastError != null) pending.push(record.lastError)
-      if (record.cause != null) pending.push(record.cause)
-      if (Array.isArray(record.errors)) pending.push(...record.errors)
       continue
     }
     details.push(String(current))

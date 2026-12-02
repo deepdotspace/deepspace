@@ -60,6 +60,74 @@ function makeContext(collectionSchema: CollectionSchema = schema): RecordContext
 }
 
 describe('claimable record ownership', () => {
+  it('keys writableFields by relationship: the owner edits settings, collaborators only content', () => {
+    const projects: CollectionSchema = {
+      name: 'projects',
+      columns: [
+        { name: 'ownerId', storage: 'text', interpretation: 'plain', userBound: true, immutable: true },
+        { name: 'editorIds', storage: 'text', interpretation: { kind: 'json' } },
+        { name: 'name', storage: 'text', interpretation: 'plain' },
+        { name: 'settings', storage: 'text', interpretation: { kind: 'json' } },
+        { name: 'body', storage: 'text', interpretation: 'plain' },
+      ],
+      ownerField: 'ownerId',
+      collaboratorsField: 'editorIds',
+      permissions: {
+        member: {
+          read: 'collaborator',
+          create: true,
+          update: 'collaborator',
+          delete: 'own',
+          writableFields: { own: ['name', 'settings', 'editorIds', 'body'], collaborator: ['body'] },
+        },
+        reviewer: {
+          read: true,
+          create: false,
+          update: true,
+          delete: false,
+          writableFields: { own: ['body'] },
+        },
+      },
+    }
+    const ctx = makeContext(projects)
+    const created = putRecord(
+      ctx,
+      'projects',
+      'p1',
+      { name: 'Launch', settings: { model: 'fast' }, editorIds: ['user-2'], body: 'v1' },
+      'user-1',
+      'member',
+    )
+    expect(created).toMatchObject({ success: true })
+
+    expect(putRecord(ctx, 'projects', 'p1', { body: 'v2' }, 'user-2', 'member')).toMatchObject({
+      success: true,
+    })
+    expect(
+      putRecord(ctx, 'projects', 'p1', { settings: { model: 'slow' } }, 'user-2', 'member'),
+    ).toMatchObject({
+      success: false,
+      error: "FIELD ERROR: Role 'member' cannot modify field 'settings' as a collaborator",
+    })
+    // Echoing an unchanged owner-only field is still not a change.
+    expect(
+      putRecord(ctx, 'projects', 'p1', { name: 'Launch', body: 'v3' }, 'user-2', 'member'),
+    ).toMatchObject({ success: true })
+    expect(
+      putRecord(ctx, 'projects', 'p1', { settings: { model: 'slow' } }, 'user-1', 'member'),
+    ).toMatchObject({ success: true })
+
+    // A relationship the object does not list may write nothing.
+    expect(putRecord(ctx, 'projects', 'p1', { body: 'v4' }, 'user-3', 'reviewer')).toMatchObject({
+      success: false,
+      error: "FIELD ERROR: Role 'reviewer' cannot modify field 'body' as neither owner nor collaborator",
+    })
+    expect(getRecord(ctx.sql, 'projects', 'p1', projects)?.data).toMatchObject({
+      body: 'v3',
+      settings: { model: 'slow' },
+    })
+  })
+
   it('enforces writableFields on create without rejecting server defaults', () => {
     const ctx = makeContext()
     expect(

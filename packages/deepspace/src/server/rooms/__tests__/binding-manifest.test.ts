@@ -149,8 +149,20 @@ describe('validateBindingManifest', () => {
         'APP_IDENTITY_TOKEN',
         'APP_OWNER_JWT',
         'USAGE_EVENTS',
+        'DEEPSPACE_DEV',
       ]),
     )
+  })
+
+  it('reserves DEEPSPACE_DEV, so a Wrangler var cannot ship the dev flag to production', () => {
+    // `deepspace dev` writes DEEPSPACE_DEV=true to .dev.vars, which never
+    // deploys; app code reads it as "this is a local run". A var or secret
+    // of the same name would turn that on in production.
+    const result = validateBindingManifest(
+      bindingManifestFromOutputConfig({ vars: { DEEPSPACE_DEV: 'true' } }),
+    )
+    expect(result.valid).toBe(false)
+    if (!result.valid) expect(result.errors[0].reason).toMatch(/reserved by the SDK/)
   })
 })
 

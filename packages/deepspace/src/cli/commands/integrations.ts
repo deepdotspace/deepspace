@@ -24,11 +24,14 @@
  */
 
 import { defineCommand } from 'citty'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import * as p from '@clack/prompts'
 import { ensureToken, loginAction } from '../auth'
 import { API_URL } from '../env'
-import { ApiError, fetchIntegrationCatalog } from '../lib/api'
+import { ApiError, fetchIntegrationCatalog, isTransientFailure } from '../lib/api'
+import { retryTransient } from '../lib/fetch-retry'
 import { cliAction, defineDeepspaceCommand, Refusal, type CommandResult } from '../lib/command'
 import { normalizeApiError } from '../../shared/api-error'
 import { readStreamText } from '../lib/stdio'
@@ -188,11 +191,76 @@ async function fetchCatalog(opts: { summary?: boolean } = {}): Promise<Catalog> 
   // endpoint's schema is large enough to be truncated in an agent's terminal.
   // `info` omits the flag so it still gets the schema + example.
   try {
-    return await fetchIntegrationCatalog<Catalog>(API_URL, { summary: opts.summary })
+    return await fetchCatalogResilient<Catalog>({
+      baseUrl: API_URL,
+      summary: opts.summary,
+      fetchCatalog: (baseUrl, options) => fetchIntegrationCatalog<Catalog>(baseUrl, options),
+    })
   } catch (err) {
     if (err instanceof ApiError) throw new Refusal(err.message, err.code ?? 'catalog_unavailable')
     throw err
   }
+}
+
+/** Delays before the retries of a transient catalog failure. */
+const CATALOG_RETRY_DELAYS_MS = [500, 2000]
+
+/**
+ * Fetch the integration catalog, riding out a flaky network.
+ *
+ * Discovering an integration's request shape must not depend on one network
+ * call, and the catalog changes rarely. A transient failure (unreachable,
+ * timeout, 408, 429, 5xx) is retried twice; if it still fails, the copy
+ * cached by the last successful fetch for this platform is used, with a
+ * warning naming its age. A refusal from a catalog that answered (invalid
+ * shape) is not masked.
+ */
+export async function fetchCatalogResilient<T extends { integrations: Record<string, unknown> }>(opts: {
+  baseUrl: string
+  summary?: boolean
+  fetchCatalog: (baseUrl: string, options: { summary?: boolean }) => Promise<T>
+  cacheDir?: string
+  warn?: (message: string) => void
+}): Promise<T> {
+  const cacheDir =
+    opts.cacheDir ?? join(homedir(), '.deepspace', 'cache')
+  const host = (() => {
+    try {
+      return new URL(opts.baseUrl).host.replace(/[^A-Za-z0-9.-]/g, '_')
+    } catch {
+      return 'default'
+    }
+  })()
+  const cachePath = join(cacheDir, `integrations-${host}-${opts.summary ? 'summary' : 'full'}.json`)
+
+  let catalog: T
+  try {
+    catalog = await retryTransient(
+      () => opts.fetchCatalog(opts.baseUrl, { summary: opts.summary }),
+      { delaysMs: CATALOG_RETRY_DELAYS_MS, shouldRetryError: isTransientFailure },
+    )
+  } catch (err) {
+    if (!isTransientFailure(err)) throw err
+    let cached: T
+    let fetchedAt: string
+    try {
+      cached = JSON.parse(readFileSync(cachePath, 'utf8')) as T
+      fetchedAt = statSync(cachePath).mtime.toISOString()
+    } catch {
+      throw err
+    }
+    ;(opts.warn ?? ((message: string) => console.warn(message)))(
+      `${err.message} — showing the catalog fetched ${fetchedAt}.`,
+    )
+    return cached
+  }
+  try {
+    mkdirSync(cacheDir, { recursive: true })
+    writeFileSync(cachePath, JSON.stringify(catalog))
+  } catch {
+    // A cache is an aid, never a reason to fail the command.
+  }
+  return catalog
 }
 
 /** The catalog's endpoints for an integration name typed on the command line.

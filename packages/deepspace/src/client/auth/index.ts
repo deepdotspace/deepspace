@@ -1,6 +1,8 @@
 export { DeepSpaceAuthProvider } from './DeepSpaceAuthProvider'
 export { useAuth, useAuthUser } from './hooks'
 export { useSession, signIn, signOut, authClient } from './client'
+export type { DeepSpaceSignIn } from './client'
+export type { SocialProvider, SocialSignInOptions, SocialSignInResult } from './social-sign-in'
 export { getAuthToken, clearAuthToken } from './token'
 export { AuthOverlay } from './AuthOverlay'
 export { SignedIn, SignedOut, AuthGate, useDisplayName } from './helpers'

@@ -27,10 +27,12 @@
  */
 
 import { registerForLocalRun } from '../lib/app-registration'
-import { resolve, basename, join } from 'node:path'
+import { existsSync, readFileSync, statSync, watch } from 'node:fs'
+import { resolve, basename, join, sep } from 'node:path'
 import spawn from 'cross-spawn'
 import { ensureToken, loginAction } from '../auth'
 import { detectAppName, findAppDir, findChildApps } from '../lib/app-context'
+import { readAppId } from '../lib/app-identity'
 import {
   detectClaudeWorktree,
   detectLinkedWorktree,
@@ -41,10 +43,11 @@ import {
 import { DEPLOY_URL } from '../env'
 import { writeDevVars } from '../lib/dev-vars'
 import { decodeJwtPayload } from '../../shared/jwt'
+import { isNetworkFailure } from '../lib/cli-errors'
 import { ensureInstallReady } from '../lib/install-status'
 import { preflightNodeVersion, preflightWindowsWorkerd } from '../lib/preflight'
 import { removeMacosJunk } from '../lib/macos-junk'
-import { refreshSecretsCache, resolveSecretsConfigName } from '../lib/secrets'
+import { refreshSecretsCache, resolveSecretsConfigName, secretsCacheSource } from '../lib/secrets'
 import { lintProjectSchemas, formatSchemaLintFindings } from '../lib/schema-lint'
 import {
   DEFAULT_PORT,
@@ -59,6 +62,7 @@ const DEFAULT_DEV_HOST = '0.0.0.0'
 /** Long enough for a cold vite + workerd start, short enough to still be news. */
 const READINESS_TIMEOUT_MS = 120_000
 import {
+  devVarsPathFor,
   prepareWranglerEnvConfig,
   wranglerViteEnv,
   type PreparedWranglerEnvConfig,
@@ -85,6 +89,116 @@ export function noAppDirRefusal(start: string): Refusal {
 
 export function devExitSucceeded(code: number | null, stopping: boolean): boolean {
   return stopping || code === null || code === 0
+}
+
+/**
+ * What `dev start` does when vite exits.
+ *
+ * Vite exits when it restarts (a wrangler.toml, .dev.vars or documentation
+ * domain change) while the Worker graph cannot load, for example on one
+ * agent's half-written import in a dev server others share. A server that
+ * was serving is therefore restarted once a file changes; one that never
+ * came up is a startup failure, so a caller starting a broken app gets
+ * `dev_server_failed` rather than a server that waits forever.
+ */
+export function devExitNext(
+  code: number | null,
+  stopping: boolean,
+  everReady: boolean,
+): 'done' | 'failed' | 'restart' {
+  if (devExitSucceeded(code, stopping)) return 'done'
+  return everReady ? 'restart' : 'failed'
+}
+
+/** Paths whose changes cannot fix a crashed Worker graph (generated or vendored). */
+const IGNORED_RESTART_PATH =
+  /^(?:\.git|\.wrangler|\.deepspace|node_modules|dist|public\/_documentation(?:-root)?|test-results)(?:\/|$)/
+
+/** Resolve true on the first relevant file change in the app, false once `signal` aborts. */
+function waitForAppChange(appDir: string, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolveChange) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const watcher = watch(appDir, { recursive: true }, (_event, filename) => {
+      if (!filename) return
+      if (IGNORED_RESTART_PATH.test(filename.split(sep).join('/'))) return
+      if (timer) clearTimeout(timer)
+      // Editors write in bursts; restart once the burst settles.
+      timer = setTimeout(() => {
+        watcher.close()
+        resolveChange(true)
+      }, 400)
+    })
+    signal.addEventListener(
+      'abort',
+      () => {
+        if (timer) clearTimeout(timer)
+        watcher.close()
+        resolveChange(false)
+      },
+      { once: true },
+    )
+  })
+}
+
+/** The `.dev.vars` an earlier `dev start` wrote, reused because the platform is unreachable. */
+export interface OfflineDevVars {
+  path: string
+  writtenAt: Date
+  reason: string
+}
+
+/** What this `dev start` selected: the secrets config and the Wrangler env whose app id it runs. */
+export interface DevSelection {
+  secretsConfig: string
+  wranglerEnv?: string
+}
+
+/**
+ * Whether `dev start` may run on the `.dev.vars` an earlier start wrote,
+ * because refreshing it failed only for lack of a network.
+ *
+ * Refreshing needs auth.deep.space and the deploy service (a fresh session
+ * token, the app's secrets, the owner and identity tokens), but serving the
+ * app locally needs none of them once `.dev.vars` exists. Refusing to start
+ * turned every network blip — routine for developers in mainland China —
+ * into a dead dev server for everyone sharing it. A refusal from a service
+ * that answered (logged out, no access, unknown app) still stops the start;
+ * so does an outage with no `.dev.vars` to fall back on.
+ *
+ * There is one `.dev.vars` for every Wrangler env, so the file on disk may
+ * hold another selection's secrets: a start with `--env staging` after a
+ * production one would run the staging slot on production secrets. A file
+ * whose secrets block names a different config or app is refused, with the
+ * outage as the reason (`network_error`).
+ */
+export function offlineDevVars(
+  err: unknown,
+  appDir: string,
+  selection: DevSelection,
+): OfflineDevVars | null {
+  if (!isNetworkFailure(err)) return null
+  const path = devVarsPathFor(appDir)
+  if (!existsSync(path)) return null
+  const reason = err instanceof Error ? err.message : String(err)
+  const written = secretsCacheSource(readFileSync(path, 'utf8'))
+  if (written) {
+    let appId: string | null = null
+    try {
+      appId = readAppId(appDir, selection.wranglerEnv)
+    } catch {
+      // An unreadable id cannot vouch for the file; the config check still applies.
+    }
+    if (written.configName !== selection.secretsConfig || (appId !== null && written.appId !== appId)) {
+      throw new Refusal(
+        `Could not reach the DeepSpace platform (${reason}). The .dev.vars on disk holds secrets ` +
+          `config "${written.configName}" of ${written.appId}, and this start selects config ` +
+          `"${selection.secretsConfig}"${appId ? ` of ${appId}` : ''}, so it cannot start offline ` +
+          'on it. Reconnect and start again, or start with the --env / --secrets-config that wrote it.',
+        'network_error',
+      )
+    }
+  }
+  return { path, writtenAt: statSync(path).mtime, reason }
 }
 
 export default defineDeepspaceCommand({
@@ -122,6 +236,12 @@ export default defineDeepspaceCommand({
       type: 'string',
       description: `Interface to bind (default ${DEFAULT_DEV_HOST} — reachable from outside a container)`,
       required: false,
+    },
+    force: {
+      type: 'boolean',
+      description:
+        "Rebuild Vite's dependency cache (node_modules/.vite) before starting — for page loads stuck on /node_modules/.vite/deps after adding a dependency",
+      default: false,
     },
   },
   async run({ args }) {
@@ -204,26 +324,37 @@ export default defineDeepspaceCommand({
     // before dev can run regardless of how auth turns out.
     ensureInstallReady(appDir)
 
-    // Uncaught on purpose: ensureToken's refusal already carries the
-    // canonical wording, code, and login action — and re-tagging here would
-    // mislabel a coded `network_error` transport failure as a logout. The
-    // decode below keeps its own guard.
-    const token = await ensureToken()
-
-    let payload: { sub: string; name?: string; email?: string }
+    // ensureToken's refusal already carries the canonical wording, code, and
+    // login action — so it is rethrown untouched, and re-tagging here would
+    // mislabel a coded `network_error` transport failure as a logout. Only an
+    // unreachable auth service with an earlier `.dev.vars` on disk is
+    // absorbed (see offlineDevVars). The decode below keeps its own guard.
+    const selection: DevSelection = { secretsConfig, wranglerEnv }
+    let offline: OfflineDevVars | null = null
+    let token: string | undefined
     try {
-      payload = decodeJwtPayload<{ sub: string; name?: string; email?: string }>(token)
-    } catch {
-      throw new Refusal(
-        'Malformed session token. Run `deepspace auth login` again.',
-        'not_authenticated',
-        { action: loginAction() },
-      )
+      token = await ensureToken()
+    } catch (err) {
+      offline = offlineDevVars(err, appDir, selection)
+      if (!offline) throw err
+    }
+
+    let payload: { sub: string; name?: string; email?: string } | undefined
+    if (token !== undefined) {
+      try {
+        payload = decodeJwtPayload<{ sub: string; name?: string; email?: string }>(token)
+      } catch {
+        throw new Refusal(
+          'Malformed session token. Run `deepspace auth login` again.',
+          'not_authenticated',
+          { action: loginAction() },
+        )
+      }
     }
     // `--env` selects which `[env.<name>]` block of wrangler.toml we apply
     // (renames the app, swaps vars, etc.). Surface it in the startup log so
     // it's obvious which app slot a session is hitting when it's set.
-    say(`Logged in as ${payload.name ?? payload.email}`)
+    if (payload) say(`Logged in as ${payload.name ?? payload.email}`)
     if (wranglerEnv) say(`Wrangler env: ${wranglerEnv}`)
     say(`Secrets config: ${secretsConfig}`)
     say(`Port: ${port}`)
@@ -238,40 +369,64 @@ export default defineDeepspaceCommand({
       for (const line of formatSchemaLintFindings(lintFindings)) console.warn(line)
     }
 
-    // Refresh the app-store secrets cache (config = wrangler env, or 'prd').
-    // An id-less checkout heals here: apps register on first use, so a fresh
-    // scaffold's `dev start` needs no `app init` step first.
-    let generatedSecretsCache: string | undefined
-    // Local-first for an EXISTING id; an id-less checkout whose mint failed
-    // refuses with the mint's own cause (see registerForLocalRun).
-    const appIdForSecrets = await registerForLocalRun(appDir, token, wranglerEnv)
-    if (appIdForSecrets) {
+    if (payload && token !== undefined) {
       try {
-        const refreshed = await refreshSecretsCache(
-          DEPLOY_URL,
-          token,
-          appIdForSecrets,
-          wranglerEnv,
-          secretsConfig,
-        )
-        generatedSecretsCache = refreshed.rendered
-        if (refreshed.summary) say(refreshed.summary)
-      } catch (err: unknown) {
-        throw new Refusal(
-          `Failed to refresh app secrets: ${err instanceof Error ? err.message : String(err)}`,
-          'secrets_refresh_failed',
-        )
+        // Refresh the app-store secrets cache (config = wrangler env, or
+        // 'prd'). An id-less checkout heals here: apps register on first
+        // use, so a fresh scaffold's `dev start` needs no `app init` step.
+        let generatedSecretsCache: string | undefined
+        // Local-first for an EXISTING id; an id-less checkout whose mint
+        // failed refuses with the mint's own cause (see registerForLocalRun).
+        const appIdForSecrets = await registerForLocalRun(appDir, token, wranglerEnv)
+        if (appIdForSecrets) {
+          try {
+            const refreshed = await refreshSecretsCache(
+              DEPLOY_URL,
+              token,
+              appIdForSecrets,
+              wranglerEnv,
+              secretsConfig,
+            )
+            generatedSecretsCache = refreshed.rendered
+            if (refreshed.summary) say(refreshed.summary)
+          } catch (err: unknown) {
+            // An outage is decided by the outer catch; anything else is a
+            // real secrets refusal.
+            if (isNetworkFailure(err) && existsSync(devVarsPathFor(appDir))) throw err
+            throw new Refusal(
+              `Failed to refresh app secrets: ${err instanceof Error ? err.message : String(err)}`,
+              'secrets_refresh_failed',
+            )
+          }
+        }
+
+        // CLI-001: an unresolvable id surfaces as writeDevVars' own Refusal,
+        // already carrying the env-aware `app init` action.
+        await writeDevVars(appDir, payload.sub, token, wranglerEnv, {
+          generatedSecretsCache,
+        })
+      } catch (err) {
+        offline = offlineDevVars(err, appDir, selection)
+        if (!offline) throw err
       }
     }
-
-    // CLI-001: an unresolvable id surfaces as writeDevVars' own Refusal,
-    // already carrying the env-aware `app init` action.
-    await writeDevVars(appDir, payload.sub, token, wranglerEnv, {
-      generatedSecretsCache,
-    })
+    if (offline && !args.json) {
+      console.warn(
+        `Could not reach the DeepSpace platform (${offline.reason}).\n` +
+          `Starting with the .dev.vars written ${offline.writtenAt.toLocaleString()}: secrets ` +
+          'changed since then are not loaded, and sign-in, AI and integration calls need the ' +
+          'network. Restart `deepspace dev start` once the connection is back to refresh it.',
+      )
+    }
+    // Machine form of the same fact, for the readiness and exit envelopes.
+    const offlineFields = offline
+      ? { offline: true, devVarsWrittenAt: offline.writtenAt.toISOString() }
+      : {}
     // prepareWranglerEnvConfig throws typed errors that already carry slugs;
     // let them through untouched rather than flattening them to a message.
-    const wranglerConfig: PreparedWranglerEnvConfig = prepareWranglerEnvConfig(appDir, wranglerEnv)
+    const wranglerConfig: PreparedWranglerEnvConfig = prepareWranglerEnvConfig(appDir, wranglerEnv, {
+      localRuntime: true,
+    })
     preflightWindowsWorkerd(appDir)
 
     // Pre-probe the port so a collision gets a friendly remedy instead of
@@ -290,15 +445,33 @@ export default defineDeepspaceCommand({
 
     // --clearScreen false: vite would otherwise wipe the CLI's own preflight
     // output (secrets summary, port choice) the moment it boots.
-    const vite = spawn(
-      'npx',
-      ['vite', '--port', String(port), '--strictPort', '--host', host, '--clearScreen', 'false'],
-      {
-        cwd: appDir,
-        stdio: 'inherit',
-        env: wranglerViteEnv(process.env, wranglerConfig, { DEEPSPACE_PORT: String(port) }),
-      },
-    )
+    const startVite = (force: boolean) =>
+      spawn(
+        'npx',
+        [
+          'vite',
+          '--port',
+          String(port),
+          '--strictPort',
+          '--host',
+          host,
+          '--clearScreen',
+          'false',
+          ...(force ? ['--force'] : []),
+        ],
+        {
+          cwd: appDir,
+          stdio: 'inherit',
+          // DEEPSPACE_DEV_SUPERVISED: deepspaceBuild() exits on a failed
+          // in-place restart (which would otherwise leave a server answering
+          // 404) because this loop starts a fresh one.
+          env: wranglerViteEnv(process.env, wranglerConfig, {
+            DEEPSPACE_PORT: String(port),
+            DEEPSPACE_DEV_SUPERVISED: '1',
+          }),
+        },
+      )
+    let vite = startVite(Boolean(args.force))
     // The readiness envelope. `--json` used to emit nothing until the server
     // had already exited, which is the one moment a caller waiting to drive it
     // cannot use. Printed the instant the port answers; the runtime's exit
@@ -314,15 +487,19 @@ export default defineDeepspaceCommand({
     // open for up to READINESS_TIMEOUT_MS after a vite that died before the
     // port ever answered. Aborted on vite close — silently, exactly like the
     // old process.exit: vite's exit envelope is the caller's signal then.
+    //
+    // The same probe tells supervision whether this server ever served.
+    let everReady = false
     const readiness = new AbortController()
-    if (args.json) {
-      void waitForPortListening(port, host, READINESS_TIMEOUT_MS, readiness.signal).then(
-        (ready) => {
-          if (readiness.signal.aborted) return
+    void waitForPortListening(port, host, READINESS_TIMEOUT_MS, readiness.signal).then(
+      (ready) => {
+        if (readiness.signal.aborted) return
+        everReady = ready
+        if (args.json) {
           console.log(
             JSON.stringify(
               ready
-                ? { ok: true, ready: true, url, port, host, appDir }
+                ? { ok: true, ready: true, url, port, host, appDir, ...offlineFields }
                 : {
                     ok: false,
                     code: 'dev_server_not_ready',
@@ -334,27 +511,60 @@ export default defineDeepspaceCommand({
                   },
             ),
           )
-        },
-      )
-    }
+        }
+      },
+    )
     let stopping = false
+    const stopped = new AbortController()
+    // A generated config (an `--env` run, or one without manifest-only
+    // bindings) is what the Cloudflare plugin watches, so carry wrangler.toml
+    // edits into it; the plugin then restarts as it does for wrangler.toml.
+    let configTimer: ReturnType<typeof setTimeout> | undefined
+    const configWatcher = wranglerConfig.configPath
+      ? watch(join(appDir, 'wrangler.toml'), () => {
+          if (configTimer) clearTimeout(configTimer)
+          configTimer = setTimeout(() => {
+            try {
+              wranglerConfig.refresh()
+            } catch (err) {
+              console.error(
+                `[deepspace] wrangler.toml change not applied: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            }
+          }, 200)
+        })
+      : undefined
     const stop = () => {
       stopping = true
-      wranglerConfig.cleanup()
+      stopped.abort()
       vite.kill()
     }
     process.on('SIGINT', stop)
     process.on('SIGTERM', stop)
 
-    // `dev` runs until vite exits (Ctrl-C, or a crash). Await that instead of
-    // exiting from the close handler: the runtime owns exit codes now, and a
-    // body that called process.exit would skip the envelope entirely.
-    const code = await new Promise<number | null>((res) => {
-      vite.on('close', (c) => {
-        wranglerConfig.cleanup()
-        res(c)
-      })
-    })
+    // `dev` runs until vite exits for good (Ctrl-C, or a crash before it ever
+    // served). Await that instead of exiting from the close handler: the
+    // runtime owns exit codes now, and a body that called process.exit would
+    // skip the envelope entirely.
+    let code: number | null
+    while (true) {
+      const running = vite
+      code = await new Promise<number | null>((res) => running.on('close', res))
+      if (devExitNext(code, stopping, everReady) !== 'restart') break
+      if (!args.json) {
+        console.warn(
+          `\n[deepspace] The dev server stopped (exit code ${code}), usually because the Worker ` +
+            'could not load during a restart (an import of a missing file, a syntax error). ' +
+            'Fix the error above: it starts again on the next file change.\n',
+        )
+      }
+      if (!(await waitForAppChange(appDir, stopped.signal))) break
+      say('[deepspace] Restarting the dev server...\n')
+      vite = startVite(false)
+    }
+    if (configTimer) clearTimeout(configTimer)
+    configWatcher?.close()
+    wranglerConfig.cleanup()
     process.off('SIGINT', stop)
     process.off('SIGTERM', stop)
     readiness.abort()
@@ -373,6 +583,7 @@ export default defineDeepspaceCommand({
         appDir,
         wranglerEnv: wranglerEnv ?? null,
         secretsConfig,
+        ...offlineFields,
       },
     }
   },
