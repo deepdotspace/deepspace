@@ -16,15 +16,15 @@ export const listWorkspacesCommand = defineDeepspaceCommand({
   async run({ args }) {
     const { limit, error: limitError } = parseLimitArg(args.limit)
     if (limitError) throw new Refusal(limitError, 'invalid_limit')
-    const spinner = args.json ? null : createSpinner()
-    spinner?.start('Loading workspaces…')
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
+    spinner.start('Loading workspaces…')
     const { appId, api, token } = await resolveApiOnly(
       typeof args.app === 'string' ? args.app : undefined,
     )
     const all = Boolean(args.all)
     const { views, truncated } = await api.listWorkspaces({ all, limit })
     if (views.length === 0) {
-      spinner?.stop('No workspaces found.')
+      spinner.stop('No workspaces found.')
       if (!args.json) {
         p.log.info(
           all
@@ -47,7 +47,7 @@ export const listWorkspacesCommand = defineDeepspaceCommand({
       return { data: { workspaces: views, truncated: truncated === true } }
     }
     const actors = await actorLabels(token, appId)
-    spinner?.stop(`Loaded ${views.length} ${views.length === 1 ? 'workspace' : 'workspaces'}.`)
+    spinner.stop(`Loaded ${views.length} ${views.length === 1 ? 'workspace' : 'workspaces'}.`)
     for (const view of views) {
       const workspace = view.workspace
       const marker = workspace.status === 'active' ? ' ' : workspace.status === 'landed' ? '✓' : '✗'

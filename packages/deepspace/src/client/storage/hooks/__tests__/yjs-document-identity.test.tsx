@@ -73,7 +73,7 @@ class FakeWebSocket {
   readyState = FakeWebSocket.CONNECTING
   onopen: (() => void) | null = null
   onmessage: ((event: { data: string | ArrayBuffer }) => void) | null = null
-  onclose: (() => void) | null = null
+  onclose: ((event?: { code: number }) => void) | null = null
   onerror: (() => void) | null = null
 
   constructor(url: string | URL) {
@@ -89,9 +89,9 @@ class FakeWebSocket {
     this.sent.push(data)
   }
 
-  close(): void {
+  close(code?: number): void {
     this.readyState = FakeWebSocket.CLOSED
-    this.onclose?.()
+    this.onclose?.(code === undefined ? undefined : { code })
   }
 
   open(): void {
@@ -364,6 +364,26 @@ describe('useYjsRoom transport behavior', () => {
     expect(roomResult!.connected).toBe(true)
   })
 
+  it('stops reconnecting and reports deleted when the server deletes the document', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await render(<RoomProbe docId="room-deleted" />)
+      const socket = FakeWebSocket.instances.at(-1)!
+      expect(roomResult!.deleted).toBe(false)
+      await act(async () => {
+        socket.readyState = FakeWebSocket.CLOSED
+        ;(socket.onclose as unknown as (e: { code: number }) => void)?.({ code: 4410 })
+      })
+      expect(roomResult!.deleted).toBe(true)
+      await act(async () => {
+        vi.advanceTimersByTime(5000)
+      })
+      expect(FakeWebSocket.instances.at(-1)).toBe(socket)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('distinguishes unresolved write auth from a resolved read-only role', async () => {
     await render(<RoomProbe docId="room-auth" />)
     expect(roomResult!.canWrite).toBe(false)
@@ -379,6 +399,60 @@ describe('useYjsRoom transport behavior', () => {
     expect(roomResult!.writeAuthResolved).toBe(false)
   })
 
+  it('never reopens a deleted document, even when the browser comes back online', async () => {
+    vi.useFakeTimers()
+    try {
+      await render(<RoomProbe docId="room-deleted" />)
+      const socket = FakeWebSocket.instances.at(-1)!
+      await act(async () => socket.close(4410))
+      expect(roomResult!.deleted).toBe(true)
+      const count = FakeWebSocket.instances.length
+      await act(async () => {
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(FakeWebSocket.instances.length).toBe(count)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('backs off when sockets keep closing before the handshake completes', async () => {
+    vi.useFakeTimers()
+    try {
+      await render(<RoomProbe docId="room-refused" />)
+      const start = FakeWebSocket.instances.length
+      // Refused: every socket closes before the server's auth message.
+      for (let i = 0; i < 5; i++) {
+        await act(async () => FakeWebSocket.instances.at(-1)!.close())
+        await act(async () => vi.advanceTimersByTimeAsync(1100))
+      }
+      // A fixed 1 s retry would have opened five; backoff opens far fewer.
+      expect(FakeWebSocket.instances.length - start).toBeLessThan(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps backing off when the room drops each socket right after authorizing it', async () => {
+    vi.useFakeTimers()
+    try {
+      await render(<RoomProbe docId="room-flapping" />)
+      const start = FakeWebSocket.instances.length
+      // The room authorizes, then closes (1011 after a failed write) at once.
+      for (let i = 0; i < 5; i++) {
+        const socket = FakeWebSocket.instances.at(-1)!
+        await act(async () => socket.receive(JSON.stringify({ type: 'auth', canWrite: true })))
+        await act(async () => socket.close())
+        await act(async () => vi.advanceTimersByTimeAsync(1200))
+      }
+      expect(FakeWebSocket.instances.length - start).toBeLessThan(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('fails write permission closed while a replacement socket authenticates', async () => {
     vi.useFakeTimers()
     try {
@@ -392,7 +466,8 @@ describe('useYjsRoom transport behavior', () => {
       expect(roomResult!.canWrite).toBe(false)
       expect(roomResult!.writeAuthResolved).toBe(false)
 
-      await act(async () => vi.advanceTimersByTimeAsync(1000))
+      // The first retry comes after about a second (with jitter, at most 1.2 s).
+      await act(async () => vi.advanceTimersByTimeAsync(1200))
       const replacementSocket = FakeWebSocket.instances.at(-1)!
       expect(replacementSocket).not.toBe(oldSocket)
       await act(async () => replacementSocket.receive(encodeRoomStep1()))
@@ -453,7 +528,7 @@ describe('useYjsRoom transport behavior', () => {
       expect(peerAwareness.getStates().has(initial.clientId)).toBe(false)
 
       await act(async () => oldSocket.close())
-      await act(async () => vi.advanceTimersByTimeAsync(1000))
+      await act(async () => vi.advanceTimersByTimeAsync(1200))
       const replacementSocket = FakeWebSocket.instances.at(-1)!
       expect(replacementSocket).not.toBe(oldSocket)
       expect(replacementSocket.sent).toHaveLength(0)

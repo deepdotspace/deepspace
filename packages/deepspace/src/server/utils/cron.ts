@@ -10,8 +10,27 @@
  *   - ownerUserId: The app owner's user ID
  */
 
-import { apiWorkerFetch, type ApiWorkerEnv } from './proxies'
-import { splitIntegrationEndpoint } from './integration-path'
+import { updatePreconditions } from './action-tools'
+import type { UpdateActionOptions } from './action-types'
+import { callIntegration, type IntegrationCallEnv } from './integration-calls'
+
+/**
+ * A failed cron record or integration call. `code` and `details` are the
+ * tool's (for a failed `ifMatch`, `conflict` with `details.current`), so a
+ * handler can branch instead of parsing messages.
+ */
+export class CronToolError extends Error {
+  readonly code?: string
+  readonly status?: number
+  readonly details?: Record<string, unknown>
+  constructor(message: string, failure: { code?: string; status?: number; details?: Record<string, unknown> } = {}) {
+    super(message)
+    this.name = 'CronToolError'
+    this.code = failure.code
+    this.status = failure.status
+    this.details = failure.details
+  }
+}
 
 /** Context passed to cron handler functions */
 export interface CronContext {
@@ -22,13 +41,26 @@ export interface CronContext {
       opts?: { where?: Record<string, unknown>; limit?: number },
     ): Promise<unknown[]>
     create(collection: string, data: Record<string, unknown>): Promise<unknown>
-    update(collection: string, recordId: string, data: Record<string, unknown>): Promise<unknown>
+    /**
+     * Merge `data` into an existing record. `ifMatch` / `ifUpdatedAt` make it
+     * a compare-and-set (see `UpdateActionOptions`); a mismatch throws a
+     * `CronToolError` with `code: 'conflict'`.
+     */
+    update(
+      collection: string,
+      recordId: string,
+      data: Record<string, unknown>,
+      options?: UpdateActionOptions,
+    ): Promise<unknown>
     delete(collection: string, recordId: string): Promise<unknown>
   }
   /**
    * Call a platform integration endpoint (e.g. "openai/chat-completion",
    * "fal/run-model"). Billed to the app owner using the same
    * APP_OWNER_JWT the rest of the SDK uses for server-side billed calls.
+   * Integrations that act on someone's connected account (Google, Composio
+   * tool runs) refuse the app's token (`app_token_not_accepted`): they run as
+   * a signed-in user, from a browser call or an action with the user's token.
    */
   integrations: {
     call(endpoint: string, params?: Record<string, unknown>): Promise<unknown>
@@ -38,7 +70,7 @@ export interface CronContext {
 }
 
 /** Environment bindings needed by buildCronContext */
-interface CronEnv extends ApiWorkerEnv {
+interface CronEnv extends IntegrationCallEnv {
   RECORD_ROOMS: DurableObjectNamespace
   /**
    * Long-lived app-owner JWT minted at deploy time. Required for
@@ -78,9 +110,18 @@ export function buildCronContext(
         body: JSON.stringify({ tool, params }),
       }),
     )
-    const result = (await response.json()) as { success: boolean; data?: unknown; error?: string }
+    const result = (await response.json()) as {
+      success: boolean
+      data?: unknown
+      error?: string
+      code?: string
+      details?: Record<string, unknown>
+    }
     if (!result.success) {
-      throw new Error(`RecordRoom tool ${tool} failed: ${result.error || 'Unknown error'}`)
+      throw new CronToolError(`RecordRoom tool ${tool} failed: ${result.error || 'Unknown error'}`, {
+        code: result.code,
+        details: result.details,
+      })
     }
     return result.data
   }
@@ -97,8 +138,8 @@ export function buildCronContext(
     async create(collection, data) {
       return executeTool('records.create', { collection, data })
     },
-    async update(collection, recordId, data) {
-      return executeTool('records.update', { collection, recordId, data })
+    async update(collection, recordId, data, options) {
+      return executeTool('records.update', { collection, recordId, data, ...updatePreconditions(options) })
     },
     async delete(collection, recordId) {
       return executeTool('records.delete', { collection, recordId })
@@ -107,43 +148,14 @@ export function buildCronContext(
 
   const integrations: CronContext['integrations'] = {
     async call(endpoint, params = {}) {
-      // "name/endpoint" as the catalog writes it (e.g. "openai/chat-completion"),
-      // both plain identifiers: anything else could reach another api-worker
-      // route carrying the owner's token.
-      const parts = splitIntegrationEndpoint(endpoint)
-      if (!parts) {
-        throw new Error(
-          `Integration endpoint ${JSON.stringify(endpoint)} must be "<integration>/<endpoint>" with plain identifiers.`,
-        )
-      }
-      if (!env.APP_OWNER_JWT) {
-        throw new Error(
-          'integrations.call requires env.APP_OWNER_JWT. Deployed apps receive ' +
-            'this automatically; in dev, `deepspace dev start` writes it into .dev.vars.',
-        )
-      }
-      const response = await apiWorkerFetch(env, parts.path, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${env.APP_OWNER_JWT}`,
-        },
-        body: JSON.stringify(params),
-      })
-      // Read as text first so a non-JSON error body (e.g. a 502 from an
-      // upstream gateway) still yields a useful error message instead of
-      // surfacing a JSON parse failure.
-      const text = await response.text()
-      let result: { success?: boolean; data?: unknown; error?: string; message?: string } = {}
-      try {
-        result = text ? JSON.parse(text) : {}
-      } catch {
-        // fall through with empty `result`; the !response.ok branch below
-        // will throw using the raw text as the detail.
-      }
-      if (!response.ok || !result.success) {
-        const detail = result.message || result.error || text || `HTTP ${response.status}`
-        throw new Error(`Integration call ${endpoint} failed: ${detail}`)
+      // Billed to the owner, like every other server-side call without a caller.
+      const result = await callIntegration(env, endpoint, { body: params })
+      if (!result.success) {
+        throw new CronToolError(`Integration call ${endpoint} failed: ${result.error}`, {
+          code: result.code,
+          status: result.status,
+          details: result.details,
+        })
       }
       return result.data
     },

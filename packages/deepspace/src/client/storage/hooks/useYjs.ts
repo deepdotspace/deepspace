@@ -14,6 +14,7 @@ import {
   MSG_SYNC_STEP2,
   MSG_SYNC_UPDATE,
   Awareness,
+  type AwarenessOrigin,
   createEncoder,
   createDecoder,
   toUint8Array,
@@ -153,15 +154,21 @@ export function useYjsField(
   useEffect(() => {
     if (!ready) return
 
-    const handleAwarenessUpdate = ({
-      added,
-      updated,
-      removed,
-    }: {
-      added: number[]
-      updated: number[]
-      removed: number[]
-    }) => {
+    const handleAwarenessUpdate = (
+      {
+        added,
+        updated,
+        removed,
+      }: {
+        added: number[]
+        updated: number[]
+        removed: number[]
+      },
+      origin?: AwarenessOrigin,
+    ) => {
+      // Only our own changes go out: echoing remote updates (or peers that
+      // expired locally) back to the server multiplied awareness traffic.
+      if (origin === 'remote' || origin === 'timeout') return
       const changedClients = added.concat(updated).concat(removed)
       if (changedClients.length === 0) return
 

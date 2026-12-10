@@ -18,6 +18,7 @@ import React, {
 import type { CollectionSchema } from '../../shared/types'
 import { useAuth, getAuthToken } from '../auth'
 import { isLocalDevHost } from '../debug'
+import { getAppAvailability } from '../platform/app-availability'
 import { RecordStore } from './store'
 import { ScopeRegistryProvider } from './ScopeRegistry'
 import type {
@@ -61,6 +62,7 @@ export interface RecordContextValue {
   sendConfirmed: (
     message: { type: string; payload: Record<string, unknown> },
     timeoutMs?: number,
+    waitForReadyMs?: number,
   ) => Promise<unknown>
 }
 
@@ -112,6 +114,15 @@ interface RecordProviderStateProps {
   onWriteError: (error: WriteError) => void
 }
 
+/**
+ * A profile read that failed only because the app is paused or gone comes
+ * back null. Applying it would blank a signed-in user, and a sign-in-only app
+ * would then drop the socket that hears when the app is back.
+ */
+function keepsProfile(profile: UserProfile | null): boolean {
+  return profile !== null || getAppAvailability() === 'available'
+}
+
 function RecordProviderState({
   children,
   fetchUser,
@@ -135,7 +146,7 @@ function RecordProviderState({
   const refetchUserProfile = useCallback(async () => {
     try {
       const profile = await fetchUser()
-      setUserProfile(profile)
+      if (keepsProfile(profile)) setUserProfile(profile)
     } catch (err) {
       console.error('[RecordProvider] Failed to refetch user profile:', err)
     }
@@ -155,10 +166,11 @@ function RecordProviderState({
       })
 
     const interval = setInterval(() => {
-      if (mounted) {
+      // A paused app answers no profile; the poll waits until it is back.
+      if (mounted && getAppAvailability() === 'available') {
         fetchUser()
           .then((p) => {
-            if (mounted) setUserProfile(p)
+            if (mounted && keepsProfile(p)) setUserProfile(p)
           })
           .catch(() => {
             /* a transient profile-refresh failure keeps the last profile */

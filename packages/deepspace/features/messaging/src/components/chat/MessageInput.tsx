@@ -47,7 +47,7 @@ export function MessageInput({ onSend, placeholder = 'Type a message...' }: Mess
           onInput={handleInput}
           placeholder={placeholder}
           rows={1}
-          className="flex-1 bg-transparent px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground resize-none outline-none max-h-40"
+          className="flex-1 bg-transparent px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground resize-none outline-none focus-ring-none max-h-40"
         />
         <button
           data-testid="send-message-btn"

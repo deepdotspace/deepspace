@@ -19,7 +19,8 @@ export interface SocialSignInCompleteOptions {
   home?: string
 }
 
-const RETURN_COOKIE_PATH = '/api/auth/oauth-complete'
+// `__Host-` cookies must be `Path=/` (see SIGN_IN_RETURN_COOKIE).
+const RETURN_COOKIE_PATH = '/'
 const RETURN_COOKIE_MAX_AGE = 600
 const SESSION_MAX_AGE = 2592000
 

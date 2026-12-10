@@ -43,6 +43,8 @@ describe('canonical DeepSpace model catalog', () => {
     for (const id of ['claude-opus-5', 'claude-fable-5', 'claude-sonnet-5', 'claude-haiku-4-5', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']) {
       expect(getDeepSpaceAIModel(id)?.legacy).toBe(true)
       expect(resolveDeepSpaceAgentModel(id, 'application')?.modelId).toBe(id)
+      // Same field name as the catalog entry, so a picker and the server agree.
+      expect(resolveDeepSpaceAgentModel(id, 'application')?.id).toBe(id)
       expect(listed).not.toContain(id)
     }
   })

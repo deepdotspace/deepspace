@@ -27,15 +27,20 @@
  * `ensureCollectionTable`, and hand-inserted fixtures.
  */
 
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import type { ConnectionAttachment } from '../../../shared/protocol/types'
 import type { YjsSubscription } from '../../../shared/types'
 import { executeQuery } from '../subscriptions'
-import { deleteWhere } from '../records'
+import { deleteWhere, putRecord } from '../records'
 import { handleToolsRequest, type ToolsApiContext } from '../tools-api'
-import { DEFAULT_DELETE_WHERE_LIMIT, MAX_DELETE_WHERE_LIMIT } from '../../utils/tools'
 import {
+  BUILT_IN_TOOLS,
+  DEFAULT_DELETE_WHERE_LIMIT,
+  MAX_DELETE_WHERE_LIMIT,
+} from '../../utils/tools'
+import {
+  changeYjsDoc,
   getOrCreateYjsDoc,
   getYjsDocKey,
   handleYjsDisconnect,
@@ -261,7 +266,7 @@ describe('records.query oversized result degrades to a usable page', () => {
   })
 
   it('raw query path: executeQuery → capToolResultSize yields a partial page, not a failure', () => {
-    const records = executeQuery(ctx, { collection: 'companies' }, '', 'member', true)
+    const records = executeQuery(ctx, { collection: 'companies' }, { userId: '', role: 'member', rbac: false })
     expect(records.length).toBe(120) // raw path is unbounded — no default limit here
     const raw = { success: true, data: { records, count: records.length } }
     expect(JSON.stringify(raw).length).toBeGreaterThan(CAP) // precondition: actually oversized
@@ -316,7 +321,11 @@ describe('records.query paging', () => {
     let offset: number | undefined = 0
     while (offset !== undefined) {
       offsets.push(offset)
-      const page = await execTool(ctx, 'records.query', { collection: 'companies', limit: 30, offset })
+      const page = await execTool(ctx, 'records.query', {
+        collection: 'companies',
+        limit: 30,
+        offset,
+      })
       expect(page.success).toBe(true)
       expect(page.data.offset).toBe(offset)
       seen.push(...(page.data.records as Array<{ recordId: string }>).map((r) => r.recordId))
@@ -328,7 +337,11 @@ describe('records.query paging', () => {
 
   it('omits nextOffset on a page that ends exactly at the last record', async () => {
     seed(db, 60, 20)
-    const page = await execTool(ctx, 'records.query', { collection: 'companies', limit: 30, offset: 30 })
+    const page = await execTool(ctx, 'records.query', {
+      collection: 'companies',
+      limit: 30,
+      offset: 30,
+    })
     expect(page.data.records).toHaveLength(30)
     expect(page.data).not.toHaveProperty('nextOffset')
   })
@@ -339,7 +352,11 @@ describe('records.query paging', () => {
     let offset: number | undefined = 0
     let trimmedPages = 0
     while (offset !== undefined) {
-      const raw = await execTool(ctx, 'records.query', { collection: 'companies', limit: 50, offset })
+      const raw = await execTool(ctx, 'records.query', {
+        collection: 'companies',
+        limit: 50,
+        offset,
+      })
       const page = capToolResultSize(raw, CAP) as typeof raw
       if (page.data.truncated) trimmedPages++
       expect(page.data.count).toBe(page.data.records.length)
@@ -352,7 +369,10 @@ describe('records.query paging', () => {
   })
 
   it.each([
-    [{ orderBy: 'nmae' }, 'Unknown orderBy for "companies": "nmae" — sortable fields: createdAt, updatedAt, name, blob'],
+    [
+      { orderBy: 'nmae' },
+      'Unknown orderBy for "companies": "nmae" — sortable fields: createdAt, updatedAt, name, blob',
+    ],
     [{ orderDir: 'up' }, 'orderDir must be "asc" or "desc", not "up"'],
     [{ limit: 0 }, 'limit must be a whole number of at least 1, not 0'],
     [{ limit: 2.5 }, 'limit must be a whole number of at least 1, not 2.5'],
@@ -360,7 +380,7 @@ describe('records.query paging', () => {
   ])('refuses a page it would misread: %j', async (params, error) => {
     seed(db, 3, 20)
     const out = await execTool(ctx, 'records.query', { collection: 'companies', ...params })
-    expect(out).toEqual({ success: false, error })
+    expect(out).toEqual({ success: false, code: 'invalid', error })
   })
 })
 
@@ -629,7 +649,11 @@ describe('records.deleteWhere', () => {
       })
     }
 
-    const result = deleteWhere(ctx, 'own_notes', { chatId: 'c' }, 2, 'alice', 'member')
+    const result = deleteWhere(
+      ctx,
+      { userId: 'alice', role: 'member', rbac: true },
+      { collection: 'own_notes', where: { chatId: 'c' }, limit: 2 },
+    )
 
     expect(result).toMatchObject({
       success: false,
@@ -657,7 +681,11 @@ describe('records.deleteWhere', () => {
     })
 
     expect(
-      deleteWhere(ctx, deleteOnly.name, { chatId: 'c' }, undefined, 'dana', 'deleter'),
+      deleteWhere(
+        ctx,
+        { userId: 'dana', role: 'deleter', rbac: true },
+        { collection: deleteOnly.name, where: { chatId: 'c' }, limit: undefined },
+      ),
     ).toMatchObject({ success: true, data: { deleted: 1 } })
 
     insert(db, 'c_delete_only_notes', {
@@ -666,7 +694,11 @@ describe('records.deleteWhere', () => {
       cols: { chatId: 'c', body: 'still here' },
     })
     expect(
-      deleteWhere(ctx, deleteOnly.name, { chatId: 'c' }, undefined, 'riley', 'reader'),
+      deleteWhere(
+        ctx,
+        { userId: 'riley', role: 'reader', rbac: true },
+        { collection: deleteOnly.name, where: { chatId: 'c' }, limit: undefined },
+      ),
     ).toMatchObject({ success: false, error: expect.stringContaining('DELETE DENIED') })
   })
 
@@ -675,7 +707,11 @@ describe('records.deleteWhere', () => {
     // half-applied batch would leave the caller unable to tell what happened.
     seedNotes(db, 'chat-1', 4)
 
-    const denied = deleteWhere(ctx, 'notes', { chatId: 'chat-1' }, undefined, 'reader', 'viewer')
+    const denied = deleteWhere(
+      ctx,
+      { userId: 'reader', role: 'viewer', rbac: true },
+      { collection: 'notes', where: { chatId: 'chat-1' }, limit: undefined },
+    )
 
     expect(denied).toMatchObject({ success: false })
     expect((denied as { error: string }).error).toContain('DELETE DENIED')
@@ -685,7 +721,11 @@ describe('records.deleteWhere', () => {
   it('deletes under RBAC when the role is allowed to', async () => {
     seedNotes(db, 'chat-1', 4)
 
-    const allowed = deleteWhere(ctx, 'notes', { chatId: 'chat-1' }, undefined, 'member', 'member')
+    const allowed = deleteWhere(
+      ctx,
+      { userId: 'member', role: 'member', rbac: true },
+      { collection: 'notes', where: { chatId: 'chat-1' }, limit: undefined },
+    )
 
     expect(allowed).toMatchObject({ success: true, data: { deleted: 4 } })
     expect(noteCount(db, 'chat-1')).toBe(0)
@@ -811,8 +851,8 @@ describe('Yjs document cache lifetime', () => {
     } as unknown as DurableObjectState
     const ctx = makeYjsContext(sql, state)
     const docKey = getYjsDocKey('docs', 'doc-1', 'body')
+    changeYjsDoc(ctx, docKey, (target) => target.getText('body').insert(0, 'persisted'))
     const doc = getOrCreateYjsDoc(ctx, docKey)
-    doc.getText('body').insert(0, 'persisted')
 
     handleYjsLeave(ctx, firstSocket, firstAttachment, subscription)
     expect(ctx.yjsDocs.get(docKey)).toBe(doc)
@@ -873,6 +913,49 @@ describe('Yjs document cache lifetime', () => {
     expect(ctx.yjsDocs.size).toBe(0)
     db.close()
   })
+
+  it('keeps saving a document after one save fails, and never reports the failed one saved', async () => {
+    const db = new Database(':memory:')
+    createYjsTable(db)
+    const real = makeSql(db)
+    let failNext = false
+    const sql = {
+      ...real,
+      exec(query: string, ...bindings: unknown[]) {
+        if (failNext && query.includes('INSERT INTO yjs_docs')) {
+          failNext = false
+          throw new Error('SQLITE_TOOBIG')
+        }
+        return real.exec(query, ...bindings)
+      },
+    } as unknown as SqlStorage
+    const ctx = makeToolsContext(sql, [])
+    const set = (text: string) =>
+      execTool(ctx, 'yjs.setText', {
+        collection: 'canvas-settings',
+        recordId: 'canvas-1',
+        fieldName: 'body',
+        text,
+      })
+    const get = () =>
+      execTool(ctx, 'yjs.getText', {
+        collection: 'canvas-settings',
+        recordId: 'canvas-1',
+        fieldName: 'body',
+      })
+
+    expect((await set('one')).success).toBe(true)
+    failNext = true
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(await set('two')).toMatchObject({ success: false })
+    quiet.mockRestore()
+    // Storage still holds the last saved text, and later saves work (a throwing
+    // listener used to stop Yjs firing updates on the doc for good).
+    expect(await get()).toMatchObject({ data: { text: 'one' } })
+    expect((await set('three')).success).toBe(true)
+    expect(await get()).toMatchObject({ data: { text: 'three' } })
+    db.close()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -917,26 +1000,8 @@ async function seedRoster(schema: CollectionSchema): Promise<{
   const sql = makeSql(db)
   const ctx = makeToolsContext(sql, [schema])
   ensureCollectionTable(sql, schema)
-  await registerUser(
-    sql,
-    'admin',
-    'Admin',
-    'admin@example.test',
-    undefined,
-    true,
-    'member',
-    ctx.schemaRegistry,
-  )
-  await registerUser(
-    sql,
-    'member',
-    'Member',
-    'member@example.test',
-    undefined,
-    false,
-    'member',
-    ctx.schemaRegistry,
-  )
+  registerUser(sql, { userId: 'admin', name: 'Admin', email: 'admin@example.test', isAdmin: true, defaultRole: 'member' }, ctx.schemaRegistry)
+  registerUser(sql, { userId: 'member', name: 'Member', email: 'member@example.test', isAdmin: false, defaultRole: 'member' }, ctx.schemaRegistry)
   sql.exec(`UPDATE c_users SET col_privatenote = ? WHERE _row_id = ?`, 'private', 'member')
   return { db, ctx }
 }
@@ -1059,5 +1124,403 @@ describe('records.update is an update, never an upsert', () => {
       data: { name: 'acme-2' },
     })
     expect(hit.success).toBe(true)
+  })
+})
+
+describe('records.update with ifMatch (compare-and-set)', () => {
+  it('applies only when the fields still hold the expected values', async () => {
+    const db = new Database(':memory:')
+    const sql = makeSql(db)
+    const ctx = makeToolsContext(sql, [companies])
+    ensureCollectionTable(sql, companies)
+    const created = await execTool(ctx, 'records.create', {
+      collection: 'companies',
+      data: { name: 'running', blob: 'x' },
+    })
+    const id = (created.data as unknown as { recordId: string }).recordId
+
+    // First settle wins.
+    const first = await execTool(ctx, 'records.update', {
+      collection: 'companies',
+      recordId: id,
+      data: { name: 'failed' },
+      ifMatch: { name: 'running' },
+    })
+    expect(first.success).toBe(true)
+
+    // A second settle of the same job is refused, with the current value.
+    const second = await execTool(ctx, 'records.update', {
+      collection: 'companies',
+      recordId: id,
+      data: { name: 'failed' },
+      ifMatch: { name: 'running' },
+    })
+    expect(second.success).toBe(false)
+    expect(second.code).toBe('conflict')
+    expect(second.details).toEqual({ current: { name: 'failed' } })
+  })
+})
+
+describe('records.update ifMatch: permissions and stored values', () => {
+  const jobs: CollectionSchema = {
+    name: 'jobs',
+    columns: [
+      { name: 'status', storage: 'text', interpretation: { kind: 'plain' } },
+      { name: 'salary', storage: 'text', interpretation: { kind: 'plain' } },
+      { name: 'claimedBy', storage: 'text', interpretation: { kind: 'plain' } },
+      { name: 'done', storage: 'number', interpretation: { kind: 'boolean' } },
+      { name: 'meta', storage: 'text', interpretation: { kind: 'json' } },
+    ],
+    permissions: {
+      // Can update any row (the claim pattern) but read only their own.
+      member: { read: 'own', create: true, update: true, delete: false },
+      viewer: { read: true, create: false, update: false, delete: false },
+    },
+  }
+
+  // Failed results carry code/details; the union's success branch doesn't.
+  type Outcome = { success: boolean; error?: string; code?: string; details?: unknown }
+  const put = (...args: Parameters<typeof putRecord>) => putRecord(...args) as Outcome
+
+  function setup() {
+    const db = new Database(':memory:')
+    const sql = makeSql(db)
+    const ctx = makeToolsContext(sql, [jobs])
+    ensureCollectionTable(sql, jobs)
+    const created = put(
+      ctx,
+      { userId: 'owner', role: 'admin', rbac: false },
+      {
+        collection: 'jobs',
+        recordId: 'j1',
+        data: { status: 'running', salary: '250000', done: false, meta: { a: 1, b: [1, 2] } },
+      },
+    )
+    expect(created.success).toBe(true)
+    return ctx
+  }
+
+  it('lets a caller update a record it cannot read, blind: no record back, no ifMatch', () => {
+    const ctx = setup()
+    // The claim pattern still works, and the answer carries only the id.
+    const claimed = put(
+      ctx,
+      { userId: 'mallory', role: 'member', rbac: true },
+      { collection: 'jobs', recordId: 'j1', data: { claimedBy: 'mallory' }, mode: 'update' },
+    )
+    expect(claimed.success).toBe(true)
+    expect(JSON.stringify(claimed)).not.toContain('250000')
+    // ifMatch answers equality guesses, so it needs read access: wrong and right guesses read the same.
+    for (const ifMatch of [{ salary: 'guess' }, { salary: '250000' }]) {
+      const result = put(
+        ctx,
+        { userId: 'mallory', role: 'member', rbac: true },
+        {
+          collection: 'jobs',
+          recordId: 'j1',
+          data: { status: 'x' },
+          mode: 'update',
+          ifMatch: ifMatch,
+        },
+      )
+      expect(result.success).toBe(false)
+      expect(result.code).toBe('denied')
+      expect(result.error).toMatch(/UPDATE DENIED: ifMatch/)
+    }
+  })
+
+  it('answers a blind caller the same whether or not a guessed field value matches', () => {
+    const db = new Database(':memory:')
+    const sql = makeSql(db)
+    const locked: CollectionSchema = {
+      name: 'codes',
+      columns: [
+        { name: 'secret', storage: 'text', interpretation: { kind: 'plain' }, immutable: true },
+        { name: 'note', storage: 'text', interpretation: { kind: 'plain' } },
+      ],
+      permissions: {
+        member: {
+          read: 'own',
+          create: true,
+          update: true,
+          delete: false,
+          writableFields: ['note'],
+        },
+        stranger: { read: false, create: false, update: false, delete: false },
+      },
+    }
+    const ctx = makeToolsContext(sql, [locked])
+    ensureCollectionTable(sql, locked)
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        { collection: 'codes', recordId: 'c1', data: { secret: 's3cret', note: 'n' } },
+      ).success,
+    ).toBe(true)
+    // No update permission: refused before any comparison with stored values,
+    // and the same answer as for an id that doesn't exist.
+    const strangerWrong = put(
+      ctx,
+      { userId: 'x', role: 'stranger', rbac: true },
+      { collection: 'codes', recordId: 'c1', data: { secret: 'guess' }, mode: 'update' },
+    )
+    const strangerRight = put(
+      ctx,
+      { userId: 'x', role: 'stranger', rbac: true },
+      { collection: 'codes', recordId: 'c1', data: { secret: 's3cret' }, mode: 'update' },
+    )
+    const missing = put(
+      ctx,
+      { userId: 'x', role: 'stranger', rbac: true },
+      { collection: 'codes', recordId: 'c9', data: { secret: 'guess' }, mode: 'update' },
+    )
+    expect(strangerWrong.error).toMatch(/has no record "c1" this caller may update/)
+    expect(strangerRight.error).toBe(strangerWrong.error)
+    expect(missing.error).toBe(strangerWrong.error!.replace('"c1"', '"c9"'))
+    // Update without read: an immutable field is refused whatever its value.
+    const blindWrong = put(
+      ctx,
+      { userId: 'm', role: 'member', rbac: true },
+      { collection: 'codes', recordId: 'c1', data: { secret: 'guess' }, mode: 'update' },
+    )
+    const blindRight = put(
+      ctx,
+      { userId: 'm', role: 'member', rbac: true },
+      { collection: 'codes', recordId: 'c1', data: { secret: 's3cret' }, mode: 'update' },
+    )
+    expect(blindRight.success).toBe(false)
+    expect(blindRight.error).toMatch(/UPDATE REFUSED/)
+    expect(blindRight.error).toBe(blindWrong.error)
+  })
+
+  it("never shows a blind caller stored values in a refusal (uniqueOn's duplicate message)", () => {
+    const db = new Database(':memory:')
+    const sql = makeSql(db)
+    const claims: CollectionSchema = {
+      name: 'claims',
+      columns: [
+        { name: 'code', storage: 'text', interpretation: { kind: 'plain' } },
+        { name: 'holder', storage: 'text', interpretation: { kind: 'plain' } },
+      ],
+      uniqueOn: ['code', 'holder'],
+      permissions: {
+        member: { read: 'own', create: true, update: true, delete: false },
+      },
+    }
+    const ctx = makeToolsContext(sql, [claims])
+    ensureCollectionTable(sql, claims)
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        { collection: 'claims', recordId: 'a', data: { code: 'X', holder: 'secret-holder' } },
+      ).success,
+    ).toBe(true)
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        { collection: 'claims', recordId: 'b', data: { code: 'Y', holder: 'secret-holder' } },
+      ).success,
+    ).toBe(true)
+    // A reader learns which values collide; a blind updater gets the constant refusal.
+    const readable = put(
+      ctx,
+      { userId: 'owner', role: 'admin', rbac: false },
+      { collection: 'claims', recordId: 'b', data: { code: 'X' }, mode: 'update' },
+    )
+    expect(readable.error).toMatch(/Duplicate: a record with code=X, holder=secret-holder/)
+    const blind = put(
+      ctx,
+      { userId: 'm', role: 'member', rbac: true },
+      { collection: 'claims', recordId: 'b', data: { code: 'X' }, mode: 'update' },
+    )
+    expect(blind.success).toBe(false)
+    expect(blind.error).toMatch(/UPDATE REFUSED/)
+    expect(blind.error).not.toContain('secret-holder')
+  })
+
+  it('checks permissions before the precondition', () => {
+    const ctx = setup()
+    const result = put(
+      ctx,
+      { userId: 'v', role: 'viewer', rbac: true },
+      {
+        collection: 'jobs',
+        recordId: 'j1',
+        data: { status: 'x' },
+        mode: 'update',
+        ifMatch: { salary: 'guess' },
+      },
+    )
+    expect(result.success).toBe(false)
+    expect(result.code).toBe('denied')
+    expect(result.error).toMatch(/UPDATE DENIED/)
+  })
+
+  it('returns current values to a caller who can read them', () => {
+    const ctx = setup()
+    const result = put(
+      ctx,
+      { userId: 'owner', role: 'admin', rbac: false },
+      {
+        collection: 'jobs',
+        recordId: 'j1',
+        data: { status: 'failed' },
+        mode: 'update',
+        ifMatch: { status: 'done' },
+      },
+    )
+    expect(result.code).toBe('conflict')
+    expect(result.details).toEqual({ current: { status: 'running' } })
+  })
+
+  it('compares stored forms: false matches 0, null matches an empty column, JSON ignores key order', () => {
+    const ctx = setup()
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        {
+          collection: 'jobs',
+          recordId: 'j1',
+          data: { status: 'a' },
+          mode: 'update',
+          ifMatch: { done: false },
+        },
+      ).success,
+    ).toBe(true)
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        {
+          collection: 'jobs',
+          recordId: 'j1',
+          data: { claimedBy: 'u1' },
+          mode: 'update',
+          ifMatch: { claimedBy: null },
+        },
+      ).success,
+    ).toBe(true)
+    const second = put(
+      ctx,
+      { userId: 'owner', role: 'admin', rbac: false },
+      {
+        collection: 'jobs',
+        recordId: 'j1',
+        data: { claimedBy: 'u2' },
+        mode: 'update',
+        ifMatch: { claimedBy: null },
+      },
+    )
+    expect(second.code).toBe('conflict')
+    expect(second.details).toEqual({ current: { claimedBy: 'u1' } })
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        {
+          collection: 'jobs',
+          recordId: 'j1',
+          data: { status: 'b' },
+          mode: 'update',
+          ifMatch: { meta: { b: [1, 2], a: 1 } },
+        },
+      ).success,
+    ).toBe(true)
+  })
+
+  it('refuses an ifMatch that cannot be evaluated instead of applying unconditionally', () => {
+    const ctx = setup()
+    for (const ifMatch of [{}, [], 'running', null, { statuss: 'running' }]) {
+      const result = put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        {
+          collection: 'jobs',
+          recordId: 'j1',
+          data: { status: 'z' },
+          mode: 'update',
+          ifMatch: ifMatch as Record<string, unknown>,
+        },
+      )
+      expect(result.success).toBe(false)
+      expect(result.code).toBe('invalid')
+    }
+    expect(
+      put(
+        ctx,
+        { userId: 'owner', role: 'admin', rbac: false },
+        {
+          collection: 'jobs',
+          recordId: 'missing',
+          data: { status: 'z' },
+          ifMatch: { status: 'running' },
+        },
+      ).success,
+    ).toBe(false)
+  })
+})
+
+describe('BUILT_IN_TOOLS returns', () => {
+  /** Top-level keys of a `{ a, b?, c: ... }` shape string. */
+  function documentedKeys(shape: string): string[] {
+    const body = shape.slice(shape.indexOf('{') + 1)
+    const keys: string[] = []
+    let depth = 0
+    let token = ''
+    for (const ch of body) {
+      if ('{[<('.includes(ch)) depth++
+      if ('}]>)'.includes(ch)) depth--
+      if (depth < 0) break
+      if (depth === 0 && ch === ',') {
+        keys.push(token)
+        token = ''
+      } else token += ch
+    }
+    keys.push(token)
+    return keys.map((key) => key.split(':')[0].trim().replace(/\?$/, '')).filter(Boolean)
+  }
+
+  const documented = (name: string) =>
+    documentedKeys(BUILT_IN_TOOLS.find((tool) => tool.name === name)!.returns!)
+
+  it('lists every key the record and user tools actually return', async () => {
+    const { db, ctx } = await seedRoster(usersSchemaWith())
+    ensureCollectionTable(ctx.sql, companies)
+    const ctxWithCompanies = makeToolsContext(ctx.sql, [usersSchemaWith(), companies])
+    const created = await execTool(ctxWithCompanies, 'records.create', {
+      collection: 'companies',
+      data: { name: 'a' },
+    })
+    const id = (created.data as unknown as { recordId: string }).recordId
+    const results: Record<string, unknown> = {
+      'records.create': created.data,
+      'records.get': (
+        await execTool(ctxWithCompanies, 'records.get', { collection: 'companies', recordId: id })
+      ).data,
+      'records.update': (
+        await execTool(ctxWithCompanies, 'records.update', {
+          collection: 'companies',
+          recordId: id,
+          data: { name: 'b' },
+        })
+      ).data,
+      'records.query': (
+        await execTool(ctxWithCompanies, 'records.query', { collection: 'companies', limit: 1 })
+      ).data,
+      'user.current': (await execToolAs(ctx, 'user.current', { 'X-User-Id': 'member' })).data,
+    }
+    for (const [name, data] of Object.entries(results)) {
+      const missing = Object.keys(data as object).filter((key) => !documented(name).includes(key))
+      expect(missing, name).toEqual([])
+    }
+    const user = (results['user.current'] as { user: Record<string, unknown> }).user
+    const userShape = BUILT_IN_TOOLS.find((tool) => tool.name === 'user.current')!.returns!
+    const userKeys = documentedKeys(userShape.slice(userShape.indexOf('user:') + 5))
+    expect(Object.keys(user).filter((key) => !userKeys.includes(key))).toEqual([])
+    db.close()
   })
 })

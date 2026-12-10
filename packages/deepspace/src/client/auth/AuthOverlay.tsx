@@ -1,8 +1,10 @@
 /**
  * Full-page frosted-glass auth overlay for deployed DeepSpace apps.
  *
- * Primary: OAuth (GitHub, Google).
- * Secondary: Email/password sign-in (for test accounts created via CLI/API).
+ * OAuth (GitHub, Google) only by default. Email/password exists for test and
+ * operator accounts provisioned via CLI/API (public sign-up is disabled), so
+ * the form is opt-in: pass `emailSignIn`, or open the page with `?auth=email`
+ * to sign a provisioned account in on a deployed app without a code change.
  * Styled with shadcn semantic tokens so it themes along with the host app.
  * Hosts can brand the card via `title` / `description` / `logo` and re-tint
  * the backdrop by defining `--ds-auth-backdrop` (defaults to black/55).
@@ -17,34 +19,55 @@ interface AuthOverlayProps {
   onClose?: () => void
   /** Which OAuth providers to show. Defaults to both. */
   providers?: Array<'github' | 'google'>
-  /** Card heading. Defaults to "Sign in to DeepSpace". */
+  /** Card heading. Defaults to "Sign in". */
   title?: string
   /** Line under the heading. Defaults to "Sync your data across devices". */
   description?: string
   /** Optional brand mark rendered above the heading. Defaults to none (the current look). */
   logo?: React.ReactNode
+  /** Show the email/password form for provisioned test accounts. Defaults to
+   *  false; `?auth=email` in the page URL also enables it. */
+  emailSignIn?: boolean
+  /** Same-origin path to land on after OAuth. Defaults to the current page. */
+  returnTo?: string
+  /** Show the "Powered by DeepSpace" line. Defaults to true. */
+  poweredBy?: boolean
 }
+
+/** `?auth=email` opts a page into the email form (provisioned accounts only). */
+function emailRequestedByUrl(): boolean {
+  if (typeof window === 'undefined') return false
+  return new URLSearchParams(window.location.search).get('auth') === 'email'
+}
+
+type SocialProvider = 'github' | 'google'
+
+/** Shown in this order, whatever order `providers` lists them in. */
+const SOCIAL_BUTTONS: Array<{ provider: SocialProvider; label: string; icon: React.ReactNode }> = [
+  { provider: 'github', label: 'Continue with GitHub', icon: <GitHubIcon /> },
+  { provider: 'google', label: 'Continue with Google', icon: <GoogleIcon /> },
+]
 
 export function AuthOverlay({
   onClose,
   providers = ['github', 'google'],
-  title = 'Sign in to DeepSpace',
+  title = 'Sign in',
   description = 'Sync your data across devices',
   logo,
+  emailSignIn,
+  returnTo,
+  poweredBy = true,
 }: AuthOverlayProps = {}): React.ReactElement | null {
   const { isLoaded, isSignedIn } = useAuth()
-  const [showEmailForm, setShowEmailForm] = useState(false)
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
+  // A redirect or sign-in is under way: every way in is disabled.
+  const [busy, setBusy] = useState(false)
 
-  // A social button navigates away with `loading` set. Pressing Back can
+  // A social button navigates away with `busy` set. Pressing Back can
   // restore this page from the back/forward cache exactly as it was, with
   // every button still disabled; re-enable them when that happens.
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) setLoading(false)
+      if (event.persisted) setBusy(false)
     }
     window.addEventListener('pageshow', onPageShow)
     return () => window.removeEventListener('pageshow', onPageShow)
@@ -52,26 +75,14 @@ export function AuthOverlay({
 
   if (!isLoaded || isSignedIn) return null
 
-  const handleSocial = (provider: 'github' | 'google') => {
-    setLoading(true)
-    void signIn.social({ provider })
+  const showEmail = emailSignIn ?? emailRequestedByUrl()
+  const closeOnBackdrop = (e: React.MouseEvent) => {
+    if (e.target === e.currentTarget) onClose?.()
   }
-
-  const handleEmailSignIn = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setError('')
-    setLoading(true)
-
-    try {
-      const result = await signIn.email({ email, password })
-      if (result.error) {
-        setError(result.error.message ?? 'Sign in failed')
-        setLoading(false)
-      }
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Something went wrong')
-      setLoading(false)
-    }
+  const startSocial = (provider: SocialProvider) => {
+    setBusy(true)
+    // Lands back on `returnTo`, or on this page (see signIn.social).
+    void signIn.social({ provider, callbackURL: returnTo })
   }
 
   return (
@@ -89,7 +100,7 @@ export function AuthOverlay({
 
       <div
         data-testid="auth-overlay"
-        onClick={onClose ? (e) => { if (e.target === e.currentTarget) onClose() } : undefined}
+        onClick={onClose ? closeOnBackdrop : undefined}
         className="fixed inset-0 z-[99999] flex items-center justify-center bg-[var(--ds-auth-backdrop,#0000008c)] backdrop-blur-2xl"
         style={{
           opacity: 0,
@@ -103,16 +114,7 @@ export function AuthOverlay({
             animation: 'ds-auth-card-in 0.45s cubic-bezier(0.25, 1, 0.5, 1) 0.08s forwards',
           }}
         >
-          {onClose && (
-            <button
-              data-testid="auth-overlay-close"
-              onClick={onClose}
-              aria-label="Close"
-              className="absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-full bg-secondary text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              ✕
-            </button>
-          )}
+          {onClose && <CloseButton onClose={onClose} />}
 
           {logo && <div className="mb-4 flex justify-center">{logo}</div>}
 
@@ -124,102 +126,104 @@ export function AuthOverlay({
             {description}
           </p>
 
-          {/* OAuth buttons */}
           <div className="flex flex-col gap-2">
-            {providers.includes('github') && (
-              <OAuthButton onClick={() => handleSocial('github')} disabled={loading} icon={<GitHubIcon />}>
-                Continue with GitHub
-              </OAuthButton>
-            )}
-            {providers.includes('google') && (
-              <OAuthButton onClick={() => handleSocial('google')} disabled={loading} icon={<GoogleIcon />}>
-                Continue with Google
-              </OAuthButton>
+            {SOCIAL_BUTTONS.filter(({ provider }) => providers.includes(provider)).map(
+              ({ provider, label, icon }) => (
+                <OAuthButton key={provider} onClick={() => startSocial(provider)} disabled={busy} icon={icon}>
+                  {label}
+                </OAuthButton>
+              ),
             )}
           </div>
 
-          <Divider />
-
-          {!showEmailForm ? (
-            <button
-              type="button"
-              data-testid="auth-email-toggle"
-              onClick={() => setShowEmailForm(true)}
-              className="flex w-full items-center justify-center gap-2.5 rounded-lg border border-border bg-transparent px-4 py-2.5 text-sm font-semibold text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-            >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <rect x="2" y="4" width="20" height="16" rx="2" />
-                <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-              </svg>
-              Sign in with email
-            </button>
-          ) : (
-            <form onSubmit={handleEmailSignIn} className="text-left">
-              <input
-                type="email"
-                placeholder="Email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                required
-                autoComplete="email"
-                className="mb-3 block w-full rounded-lg border border-border bg-secondary px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
-              />
-              <input
-                type="password"
-                placeholder="Password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                minLength={8}
-                autoComplete="current-password"
-                className={`block w-full rounded-lg border border-border bg-secondary px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none ${error ? 'mb-3' : 'mb-5'}`}
-              />
-
-              {error && (
-                <div className="mb-4 text-center text-sm text-destructive">{error}</div>
-              )}
-
-              <button
-                type="submit"
-                disabled={loading}
-                className="block w-full rounded-lg bg-primary px-5 py-3 text-[15px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-70"
-              >
-                {loading ? 'Please wait…' : 'Sign in'}
-              </button>
-            </form>
+          {showEmail && (
+            <>
+              <Divider />
+              <EmailSignIn busy={busy} setBusy={setBusy} />
+            </>
           )}
 
-          <p className="mt-5 text-xs leading-snug text-muted-foreground">
-            By continuing, you agree to the DeepSpace{' '}
-            <a
-              href="https://deep.space/terms"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline hover:text-foreground"
-            >
-              Terms of Service
-            </a>{' '}
-            and{' '}
-            <a
-              href="https://deep.space/privacy"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline hover:text-foreground"
-            >
-              Privacy Policy
-            </a>
-            .
-          </p>
+          <LegalNotice />
 
-          <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" opacity="0.5" aria-hidden>
-              <circle cx="12" cy="12" r="10" />
-            </svg>
-            Powered by DeepSpace
-          </div>
+          {poweredBy && <PoweredBy />}
         </div>
       </div>
     </>
+  )
+}
+
+/** Email/password for provisioned accounts: a toggle that opens the form. */
+function EmailSignIn({ busy, setBusy }: { busy: boolean; setBusy: (busy: boolean) => void }) {
+  const [open, setOpen] = useState(false)
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+
+  if (!open) {
+    return (
+      <button
+        type="button"
+        data-testid="auth-email-toggle"
+        onClick={() => setOpen(true)}
+        className="flex w-full items-center justify-center gap-2.5 rounded-lg border border-border bg-transparent px-4 py-2.5 text-sm font-semibold text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <rect x="2" y="4" width="20" height="16" rx="2" />
+          <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+        </svg>
+        Sign in with email
+      </button>
+    )
+  }
+
+  // Success navigates away through the auth session, so only a failure
+  // clears `busy`.
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setError('')
+    setBusy(true)
+    try {
+      const result = await signIn.email({ email, password })
+      if (!result.error) return
+      setError(result.error.message ?? 'Sign in failed')
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Something went wrong')
+    }
+    setBusy(false)
+  }
+
+  return (
+    <form onSubmit={submit} className="text-left">
+      <input
+        type="email"
+        placeholder="Email"
+        value={email}
+        onChange={(e) => setEmail(e.target.value)}
+        required
+        autoComplete="email"
+        className="mb-3 block w-full rounded-lg border border-border bg-secondary px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+      />
+      <input
+        type="password"
+        placeholder="Password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+        required
+        minLength={8}
+        autoComplete="current-password"
+        className={`block w-full rounded-lg border border-border bg-secondary px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none ${error ? 'mb-3' : 'mb-5'}`}
+      />
+
+      {error && <div className="mb-4 text-center text-sm text-destructive">{error}</div>}
+
+      <button
+        type="submit"
+        disabled={busy}
+        className="block w-full rounded-lg bg-primary px-5 py-3 text-[15px] font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:cursor-wait disabled:opacity-70"
+      >
+        {busy ? 'Please wait…' : 'Sign in'}
+      </button>
+    </form>
   )
 }
 
@@ -248,6 +252,56 @@ function OAuthButton({
       {icon}
       {children}
     </button>
+  )
+}
+
+function CloseButton({ onClose }: { onClose: () => void }) {
+  return (
+    <button
+      data-testid="auth-overlay-close"
+      onClick={onClose}
+      aria-label="Close"
+      className="absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-full bg-secondary text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+    >
+      ✕
+    </button>
+  )
+}
+
+function LegalNotice() {
+  return (
+    <p className="mt-5 text-xs leading-snug text-muted-foreground">
+      By continuing, you agree to the DeepSpace{' '}
+      <a
+        href="https://deep.space/terms"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline hover:text-foreground"
+      >
+        Terms of Service
+      </a>{' '}
+      and{' '}
+      <a
+        href="https://deep.space/privacy"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline hover:text-foreground"
+      >
+        Privacy Policy
+      </a>
+      .
+    </p>
+  )
+}
+
+function PoweredBy() {
+  return (
+    <div className="mt-4 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" opacity="0.5" aria-hidden>
+        <circle cx="12" cy="12" r="10" />
+      </svg>
+      Powered by DeepSpace
+    </div>
   )
 }
 

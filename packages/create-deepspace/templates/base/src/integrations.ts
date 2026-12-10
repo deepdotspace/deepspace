@@ -10,13 +10,18 @@
  * 'developer' integration to let signed-out visitors call it too — the owner
  * then pays for anyone who can reach the app.
  *
- * Integrations not listed here default to 'developer' with sign-in required.
+ * Only integrations listed here can be called from the browser
+ * (`integration.post(...)`); others answer 404. Server code is not limited by
+ * this list: an action's `tools.integration(...)` bills by the entry here
+ * (unlisted ones bill the owner), and cron always bills the owner.
+ * A `'*'` entry applies to every unlisted integration, e.g.
+ * `'*': { billing: 'user' }`.
  *
- * IMPORTANT: any integration backed by per-user connected accounts (Google,
- * Composio) must be 'user' — the api-worker resolves the account from the
- * JWT subject. With 'developer' the app owner's JWT is forwarded, so every
- * signed-in user connects and acts on the app owner's account. Server code
- * that acts for a user in the background (e.g. a cron job) uses
+ * IMPORTANT: any integration that acts on a connected account (Google,
+ * Composio tool runs) must be 'user': it runs as the signed-in caller, on
+ * their own account. With 'developer' (or a developer `'*'` entry) the
+ * app's token would be sent, and the platform refuses it for these. Server
+ * code that acts for a user in the background (e.g. a cron job) uses
  * `callComposio(env, ..., { asUser })` from 'deepspace/worker' instead.
  */
 

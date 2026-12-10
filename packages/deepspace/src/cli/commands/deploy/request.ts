@@ -1,7 +1,9 @@
 import { projectArtifactForm } from '../../../shared/project-build'
 import * as p from '@clack/prompts'
+import { lookupOwn } from '../../../shared/lookup-own'
 import { readFileSync } from 'node:fs'
 import { ApiError } from '../../lib/api'
+import { pauseGuidance } from '../../lib/cli-errors'
 import { fetchWithTransientRetry } from '../../lib/fetch-retry'
 import { type CliAction } from '../../lib/output'
 import type { Spinner } from '../../lib/spinner'
@@ -170,13 +172,15 @@ export interface DeployCommitResponse {
   /** This upload's release-stamp nonce; lets the wait prove WHICH release the
    *  edge serves. Absent from an older platform or a resumed activation. */
   releaseStamp?: string
+  /** A deploy that succeeded but leaves something broken (`owner_redeploy_required`). */
+  warning?: { code: string; message: string }
   /** Why another release of this app, still running or left unfinished, blocks
    *  this one. The `error` sentence already says it and what ends it. Absent
    *  from an older platform. */
   blocked?: string
 }
 
-export async function deployBuiltBundle(options: {
+export interface DeployCommitOptions {
   deployUrl: string
   appDir: string
   appId: string
@@ -193,249 +197,213 @@ export async function deployBuiltBundle(options: {
   repository: DeployRepositoryState
   output: DeployOutput
   spinner: Spinner
-}): Promise<DeployCommitResponse> {
-  const {
-    deployUrl,
-    appDir,
-    appId,
-    appName,
-    token,
-    refreshToken,
-    claimReleased,
-    ignoreStale,
-    bundle,
-    secretsConfig,
-    envName,
-    repository,
-    output,
-    spinner,
-  } = options
-  const auth = createDeployAuthSession(token, refreshToken)
+}
 
+/**
+ * Upload the bundle's assets and commit the release. A commit-time rename
+ * refusal (an older platform that sends no `registeredHost`) is confirmed
+ * and retried once; any other refusal leaves through `output.die`.
+ */
+export async function deployBuiltBundle(options: DeployCommitOptions): Promise<DeployCommitResponse> {
+  const { deployUrl, appId, appName, bundle, output, spinner } = options
+  const auth = createDeployAuthSession(options.token, options.refreshToken)
   spinner.start(`Deploying ${appName}...`)
-  if (bundle.extraRoutes === true) {
-    p.log.info('Worker-first routing: all requests')
-  } else if (bundle.extraRoutes.length) {
-    p.log.info(`Custom worker-first routes: ${bundle.extraRoutes.join(', ')}`)
-  }
+  if (bundle.extraRoutes === true) p.log.info('Worker-first routing: all requests')
+  else if (bundle.extraRoutes.length) p.log.info(`Custom worker-first routes: ${bundle.extraRoutes.join(', ')}`)
 
-  // The unconditional capability gate (assetTransport + secretsSource) runs
-  // in deploy.ts BEFORE the secrets refresh, the build, and the repo push —
-  // failing there costs nothing. Only the workerModules arm waits here: it
-  // cannot be decided before the built bundle says whether the Vite graph
-  // emitted imported Worker chunks.
+  // The unconditional capability gate runs in deploy.ts before the build;
+  // only the workerModules arm waits for the built bundle.
   await requireWorkerModulesCapability(deployUrl, bundle.worker.modules.length > 1, spinner, output)
-  await uploadDeployAssetsWithAuth(
-    { deployUrl, appId, assets: bundle.assets, output, spinner },
-    auth,
-  )
+  await uploadDeployAssetsWithAuth({ deployUrl, appId, assets: bundle.assets, output, spinner }, auth)
   spinner.message(`Deploying ${appName}...`)
 
-  let confirmRename = options.rename
-  const bail = async (
-    message: string,
-    stopLabel: string | null = 'Deploy failed',
-    code: string,
-    actionRequired = false,
-    rawAction?: CliAction,
-  ): Promise<never> => {
-    // Deploy's post-upload exit door: stop the spinner with its verdict
-    // label, then leave through die() — ONE envelope shape, one argv-pinning
-    // rule, one CliExit — instead of a hand-rolled copy of all three.
+  const fail = (refusal: CommitRefusal, stopLabel: string | null = 'Deploy failed'): never => {
     if (stopLabel !== null) spinner.stop(stopLabel)
-    return output.die(message, code, { actionRequired, action: rawAction })
+    return output.die(refusal.message, refusal.code, { actionRequired: refusal.actionRequired ?? false, action: refusal.action })
   }
-
-  const makeForm = (): FormData => {
-    const form = projectArtifactForm(bundle)
-    form.append('secretsConfig', secretsConfig)
-    form.append('name', appName)
-    if (confirmRename) form.append('confirmRename', 'true')
-    if (claimReleased) form.append('claimReleased', 'true')
-    if (shouldSendLineage(repository.commitOid, repository.recoverable)) {
-      form.append('commitOid', repository.commitOid as string)
-    }
-    if (repository.source) {
-      form.append('sourceProvider', repository.source.provider)
-      form.append('sourceRevision', String(repository.sourceRevision))
-      if (repository.source.provider === 'github') {
-        form.append('sourceRepository', repository.source.repository)
-      }
-    }
-    // A GitHub-source release records no commit, so this flag is the ledger's
-    // only trace of whether the shipped tree was clean — without it a dirty
-    // deploy and a clean one are indistinguishable in `releases`, and a
-    // rollback picks between them blind.
-    if (repository.dirty !== null) form.append('sourceDirty', repository.dirty ? 'true' : 'false')
-    // Inferred-GitHub evidence rides its own field (never `sourceProvider`,
-    // which a 0.25.0 worker would trust as claimed source and skip its stale
-    // guard on); an older worker simply ignores it.
-    if (repository.observedRepository) {
-      form.append('observedRepository', repository.observedRepository)
-    }
-    if (ignoreStale) form.append('ignoreStale', 'true')
-    form.append('deployKey', repository.deployKey)
-    return form
-  }
-
-  // The commit does real provisioning work server-side: copying a many-file
-  // deploy to Cloudflare alone can take minutes. A platform that streams a
-  // heartbeat gets up to HEARTBEAT_LIMITS per attempt (a minute of silence, 20
-  // minutes in all); a plain answer gets 240 s. A
-  // timed-out attempt retries once rather than three times: a re-POST records
-  // another release, so hammering a slow service multiplies ledger rows for
-  // one intent.
-  let commitStarted = Date.now()
-  const postCommit = async (attempts = 2): Promise<Response> => {
-    commitStarted = Date.now()
-    return auth.request((bearer) =>
-      postWithRetry(
-        `${deployUrl}/api/deploy/${appId}`,
-        () => ({
-          method: 'POST',
-          headers: { Authorization: `Bearer ${bearer}` },
-          body: makeForm(),
-        }),
-        { retryServerErrors: false, attempts, timeoutMs: 240_000, heartbeat: true },
-      ),
-    )
-  }
-
-  let response: Response
-  try {
-    response = await postCommit()
-  } catch (error: unknown) {
-    await bail(
-      error instanceof ApiError
-        ? errorMessage(error)
-        : `Deploy request failed: ${errorMessage(error)}`,
-      'Deploy failed',
-      (error instanceof ApiError ? error.code : undefined) ?? 'deploy_request_failed',
-    )
-    throw error
-  }
-
-  let body = (await response.json().catch(() => ({}))) as DeployCommitResponse
+  const started = Date.now()
+  let commit = await postCommit(options, auth, options.rename, fail)
   let renamedFrom: string | undefined
-
-  if (response.status === 409 && body.code === 'rename_required' && !confirmRename) {
+  if (commit.response.status === 409 && commit.body.code === 'rename_required' && !options.rename) {
     spinner.stop('Rename confirmation needed')
-    const rename = { fromHost: body.fromHost ?? '', toHost: body.toHost ?? '' }
-    if (output.nonInteractive) {
-      await bail(renameRefusalMessage(rename), null, 'rename_required')
-    }
+    const rename = { fromHost: commit.body.fromHost ?? '', toHost: commit.body.toHost ?? '' }
+    if (output.nonInteractive) fail({ message: renameRefusalMessage(rename), code: 'rename_required' }, null)
     const confirmed = await p.confirm({ message: renamePromptMessage(rename) })
-    if (p.isCancel(confirmed) || !confirmed)
-      await bail('Deploy cancelled.', null, 'rename_declined')
-
-    confirmRename = true
+    if (p.isCancel(confirmed) || !confirmed) fail({ message: 'Deploy cancelled.', code: 'rename_declined' }, null)
     renamedFrom = rename.fromHost
     spinner.start(`Deploying ${appName}...`)
-    response = await postCommit()
-    body = (await response.json().catch(() => ({}))) as DeployCommitResponse
+    commit = await postCommit(options, auth, true, fail)
   }
+  commit = await awaitReconciliation(options, auth, options.rename || renamedFrom !== undefined, commit)
+  const refusal = commitRefusal(commit.response, commit.body, options)
+  if (refusal) fail(refusal)
 
-  for (const delay of RECONCILE_RETRY_DELAYS_MS) {
-    if (response.status !== 503 || body.code !== 'release_reconciliation_pending') break
-    const attempt = RECONCILE_RETRY_DELAYS_MS.indexOf(delay) + 1
-    spinner.message(
+  p.log.info(`Platform commit: ${Math.round((Date.now() - started) / 1000)}s`)
+  warnAboutCommit(commit.body)
+  return renamedFrom ? { ...commit.body, renamedFrom } : commit.body
+}
+
+interface CommitRefusal {
+  message: string
+  code: string
+  actionRequired?: boolean
+  action?: CliAction
+}
+
+type CommitAnswer = { response: Response; body: DeployCommitResponse }
+type DeployAuth = ReturnType<typeof createDeployAuthSession>
+
+/**
+ * The commit does real provisioning work server-side: copying a many-file
+ * deploy to Cloudflare alone can take minutes. A platform that streams a
+ * heartbeat gets up to HEARTBEAT_LIMITS per attempt (a minute of silence, 20
+ * minutes in all); a plain answer gets 240 s. A timed-out attempt retries
+ * once, not three times: a re-POST records another release, so hammering a
+ * slow service multiplies ledger rows for one intent.
+ */
+async function postCommit(
+  options: DeployCommitOptions,
+  auth: DeployAuth,
+  confirmRename: boolean,
+  fail: (refusal: CommitRefusal) => never,
+): Promise<CommitAnswer> {
+  try {
+    return await sendCommit(options, auth, confirmRename, 2)
+  } catch (error: unknown) {
+    return fail({
+      message: error instanceof ApiError ? errorMessage(error) : `Deploy request failed: ${errorMessage(error)}`,
+      code: (error instanceof ApiError ? error.code : undefined) ?? 'deploy_request_failed',
+    })
+  }
+}
+
+async function sendCommit(
+  options: DeployCommitOptions,
+  auth: DeployAuth,
+  confirmRename: boolean,
+  attempts: number,
+): Promise<CommitAnswer> {
+  const response = await auth.request((bearer) =>
+    postWithRetry(
+      `${options.deployUrl}/api/deploy/${options.appId}`,
+      () => ({ method: 'POST', headers: { Authorization: `Bearer ${bearer}` }, body: deployForm(options, confirmRename) }),
+      { retryServerErrors: false, attempts, timeoutMs: 240_000, heartbeat: true },
+    ),
+  )
+  return { response, body: (await response.json().catch(() => ({}))) as DeployCommitResponse }
+}
+
+/**
+ * A commit whose upload may be live but whose release is not on record yet
+ * (503 `release_reconciliation_pending`): the platform finishes it on a
+ * request with the same key and contents, and what it waits for usually
+ * clears in seconds, so ask again a few times. Only an answer about this same
+ * release replaces the original: any other refusal would hide that the
+ * upload may be live.
+ */
+async function awaitReconciliation(
+  options: DeployCommitOptions,
+  auth: DeployAuth,
+  confirmRename: boolean,
+  commit: CommitAnswer,
+): Promise<CommitAnswer> {
+  let current = commit
+  for (const [index, delay] of RECONCILE_RETRY_DELAYS_MS.entries()) {
+    if (current.response.status !== 503 || current.body.code !== 'release_reconciliation_pending') break
+    options.spinner.message(
       `The platform has not finished recording this release; asking again ` +
-        `(retry ${attempt} of ${RECONCILE_RETRY_DELAYS_MS.length})...`,
+        `(retry ${index + 1} of ${RECONCILE_RETRY_DELAYS_MS.length})...`,
     )
     await new Promise((resolve) => setTimeout(resolve, delay))
-    const retried = await postCommit(1).catch(() => null)
-    if (!retried) continue
-    const retriedBody = (await retried.json().catch(() => ({}))) as DeployCommitResponse
-    // Only an answer about this same release replaces the original one: any
-    // other refusal would hide that the upload may be live.
-    if (retried.ok || retriedBody.code === 'release_reconciliation_pending') {
-      response = retried
-      body = retriedBody
-    }
+    const retried = await sendCommit(options, auth, confirmRename, 1).catch(() => null)
+    if (retried && (retried.response.ok || retried.body.code === 'release_reconciliation_pending')) current = retried
   }
+  return current
+}
 
-  if (response.status === 409 && body.code === 'stale_base') {
-    // NO action, deliberately: the recoveries are a DECISION — integrate the
-    // live tip (`pull` when it lives on trunk, `workspace land` when it came
-    // from a workspace branch), or `--ignore-stale` to replace it. The old
-    // `deepspace pull` action looped forever after a workspace-branch
-    // release: pull answered up_to_date (the live commit sits on a ws/* ref
-    // trunk can never fast-forward to) and the next deploy refused
-    // identically — two r2 AX lanes hit it independently. Per the contract,
-    // a refusal naming a choice ships no action — but it KEEPS exit 2 /
-    // `actionRequired: true`: a local step remains (which one is the
-    // decision), and demoting it to exit 1 reads as a hard failure to
-    // wrappers built on the three-exit contract.
-    await bail(
+/** The commit's multipart form. Exported for tests. */
+export function deployForm(options: DeployCommitOptions, confirmRename: boolean): FormData {
+  const { repository } = options
+  const form = projectArtifactForm(options.bundle)
+  form.append('secretsConfig', options.secretsConfig)
+  form.append('name', options.appName)
+  if (confirmRename) form.append('confirmRename', 'true')
+  if (options.claimReleased) form.append('claimReleased', 'true')
+  if (shouldSendLineage(repository.commitOid, repository.recoverable)) form.append('commitOid', repository.commitOid as string)
+  if (repository.source) {
+    form.append('sourceProvider', repository.source.provider)
+    form.append('sourceRevision', String(repository.sourceRevision))
+    if (repository.source.provider === 'github') form.append('sourceRepository', repository.source.repository)
+  }
+  // A GitHub-source release records no commit, so this flag is the ledger's
+  // only trace of whether the shipped tree was clean.
+  if (repository.dirty !== null) form.append('sourceDirty', repository.dirty ? 'true' : 'false')
+  // Inferred-GitHub evidence rides its own field (never `sourceProvider`,
+  // which a 0.25.0 worker would trust as claimed source); an older worker
+  // ignores it.
+  if (repository.observedRepository) form.append('observedRepository', repository.observedRepository)
+  if (options.ignoreStale) form.append('ignoreStale', 'true')
+  form.append('deployKey', repository.deployKey)
+  return form
+}
+
+/** The refusals a commit can answer with, worded for what the caller can do next. */
+const COMMIT_CONFLICTS: Record<string, (body: DeployCommitResponse, options: DeployCommitOptions) => CommitRefusal> = {
+  // No action, deliberately: integrating the live tip (`pull` on trunk,
+  // `workspace land` from a workspace branch) or `--ignore-stale` is a
+  // decision. It keeps exit 2 (`actionRequired`), since a local step remains.
+  stale_base: (body) => ({
+    message:
       body.error ??
-        'A newer release landed while you worked. Integrate it — `deepspace pull` when the live ' +
-          'commit is on trunk, or land/`--ignore-stale` past a workspace-branch release — then redeploy.',
-      'Deploy failed',
-      'stale_base',
-      true,
-    )
-  }
-  // Backstop for the race the early check can't see: the config existed when
-  // loadDeploySecrets looked but was deleted before the server's commit-time
-  // read. Same executable fix as the early refusal.
-  if (response.status === 409 && body.code === 'secrets_config_missing') {
-    // Our own sentence, not body.error: the server cannot know the wrangler
-    // env, so its embedded remedy prose lacks --env and, followed as
-    // printed, would create the config on the WRONG app (--env = separate
-    // app). The structured action below is the same fix, env-aware.
-    await bail(
+      'A newer release landed while you worked. Integrate it — `deepspace pull` when the live ' +
+        'commit is on trunk, or land/`--ignore-stale` past a workspace-branch release — then redeploy.',
+    code: 'stale_base',
+    actionRequired: true,
+  }),
+  // The config was deleted between the pre-deploy check and the server's
+  // read. Our own sentence: the server can't know the wrangler env, so its
+  // remedy would create the config on the wrong app.
+  secrets_config_missing: (_body, { appDir, secretsConfig, envName }) => ({
+    message:
       `Secrets config "${secretsConfig}" does not exist on the platform (it was ` +
-        'deleted after the pre-deploy check). Create it explicitly before deploying' +
-        (envName
-          ? ` (run the action below — plain \`configs create\` targets the top-level app)`
-          : '') +
-        '.',
-      'Deploy failed',
-      'secrets_config_missing',
-      true,
-      secretsConfigCreateAction(appDir, secretsConfig, envName),
-    )
-  }
-  // Another deploy of this app (from another checkout — the local lock rules
-  // out this one) is between prepared and live. Nothing here is wrong and
-  // nothing needs changing: retrying once it lands is the whole remedy, so
-  // this is the "your turn" tier (exit 2) with the retry as the action, not
-  // a hard failure that tells an agent to stop retrying.
-  if (response.status === 409 && body.code === 'release_in_progress') {
-    await bail(
-      body.blocked
-        ? // Another release is uploading now or was left unfinished; the
-          // platform's sentence says which and what ends it.
-          `${body.error} This run built and uploaded fine but did not release.`
-        : `${body.error ?? 'Another deploy of this app is already in progress'}. It is committing now — ` +
-            'this run built and uploaded fine but did not release. Wait a moment and run the same deploy ' +
-            'again; if it keeps refusing for more than a couple of minutes, check `deepspace releases`.',
-      'Deploy failed',
-      'release_in_progress',
-      true,
-      { cwd: process.cwd(), argv: ['deepspace', ...process.argv.slice(2)] },
-    )
-  }
-  if (!response.ok || !body.success) {
-    // Cloudflare control-plane failures reach us as prose with no `code` — but
-    // the machine contract promises a stable code on every refusal, and this is
-    // the commonest failure an agent meets. Keep the server's code when it
-    // sends one; otherwise name the phase.
-    await bail(
-      formatDeployWorkerError(response.status, body.error, body.code),
-      'Deploy failed',
-      body.code ?? 'deploy_failed',
-    )
-  }
+      'deleted after the pre-deploy check). Create it explicitly before deploying' +
+      (envName ? ` (run the action below — plain \`configs create\` targets the top-level app)` : '') +
+      '.',
+    code: 'secrets_config_missing',
+    actionRequired: true,
+    action: secretsConfigCreateAction(appDir, secretsConfig, envName),
+  }),
+  // Another checkout's deploy of this app is between prepared and live.
+  // Retrying once it lands is the whole remedy, so it is exit 2 with the
+  // retry as the action.
+  release_in_progress: (body) => ({
+    message: body.blocked
+      ? // Another release is uploading now or was left unfinished; the
+        // platform's sentence says which and what ends it.
+        `${body.error} This run built and uploaded fine but did not release.`
+      : `${body.error ?? 'Another deploy of this app is already in progress'}. It is committing now — ` +
+        'this run built and uploaded fine but did not release. Wait a moment and run the same deploy ' +
+        'again; if it keeps refusing for more than a couple of minutes, check `deepspace releases`.',
+    code: 'release_in_progress',
+    actionRequired: true,
+    action: { cwd: process.cwd(), argv: ['deepspace', ...process.argv.slice(2)] },
+  }),
+}
 
-  p.log.info(`Platform commit: ${Math.round((Date.now() - commitStarted) / 1000)}s`)
+/** The refusal a commit answer stands for, or null for a release. Exported for tests. */
+export function commitRefusal(response: Response, body: DeployCommitResponse, options: DeployCommitOptions): CommitRefusal | null {
+  const conflict = response.status === 409 && body.code ? lookupOwn(COMMIT_CONFLICTS, body.code) : undefined
+  if (conflict) return conflict(body, options)
+  if (response.ok && body.success) return null
+  // Cloudflare control-plane failures arrive as prose with no `code`; every
+  // refusal still gets a stable one.
+  return {
+    message: formatDeployWorkerError(response.status, body.error, body.code, { ...body }),
+    code: body.code ?? 'deploy_failed',
+  }
+}
 
-  // No on-behalf attribution warning: it claimed the release was attributed to
-  // the owner, and the ledger records the opposite — the deploy worker writes
-  // the release `actor` from the CALLER's user id (routes/deploy/preflight.ts
-  // keeps `userId` as the caller and only `ownerUserId` is overridden), which
-  // is why `releases --json` names the collaborator and `status --json` reads
-  // `byYou: true` for them. The warning was simply false.
+function warnAboutCommit(body: DeployCommitResponse): void {
   if (body.staleBaseGuard === 'skipped') {
     p.log.warn(
       'The stale-base guard was skipped (repo store unavailable) — this deploy was NOT ' +
@@ -443,11 +411,9 @@ export async function deployBuiltBundle(options: {
     )
   }
   if (body.bundleRetained === false) {
-    p.log.warn(
-      'This deploy is live, but its rollback bundle was not retained because the app storage quota is full.',
-    )
+    p.log.warn('This deploy is live, but its rollback bundle was not retained because the app storage quota is full.')
   }
-  return renamedFrom ? { ...body, renamedFrom } : body
+  if (body.warning) p.log.warn(body.warning.message)
 }
 
 export function assetManifest(
@@ -456,21 +422,50 @@ export function assetManifest(
   return assets.map((asset) => ({ path: asset.path, hash: asset.hash, size: asset.size }))
 }
 
-/**
- * Refuse to start against a deploy service missing a required capability.
- * Failing here costs nothing; failing halfway through an upload wastes the
- * user's bandwidth — and an old server would misread the new secrets shape
- * silently rather than fail at all.
- */
-/** Stateless by design: the post-build workerModules arm re-probes rather
- *  than sharing module state with the pre-build gate — one extra bounded GET,
- *  only on multi-module builds, and nothing to reset between tests. */
 type DeployCapabilities = {
   assetTransport?: unknown
   secretsSource?: unknown
   workerModules?: unknown
 }
 
+/** Where a capability refusal is reported. */
+interface CapabilityGate {
+  deployUrl: string
+  spinner: Spinner | null
+  output: DeployOutput
+}
+
+interface CapabilityRequirement {
+  field: keyof DeployCapabilities
+  name: string
+  required: string
+  code: string
+  /** Only arms where an older CLI actually helps name a version — pinning
+   *  the last pre-cutover CLI (0.23) fixes a missing secretsSource, but it
+   *  requires assetTransport just the same, so that arm must not suggest it. */
+  pinHint?: string
+}
+
+/** Checked before anything costs: the secrets refresh, the build, the repo push. */
+const PRE_BUILD_REQUIREMENTS: CapabilityRequirement[] = [
+  {
+    field: 'assetTransport',
+    name: 'asset transport',
+    required: REQUIRED_ASSET_TRANSPORT,
+    code: 'asset_transport_unsupported',
+  },
+  {
+    field: 'secretsSource',
+    name: 'secrets source',
+    required: REQUIRED_SECRETS_SOURCE,
+    code: 'secrets_source_unsupported',
+    pinHint: ', or pin the last pre-cutover CLI (`npm i -g deepspace@0.23`)',
+  },
+]
+
+/** Stateless by design: the post-build workerModules arm re-probes rather
+ *  than sharing module state with the pre-build gate — one extra bounded GET,
+ *  only on multi-module builds, and nothing to reset between tests. */
 async function probeDeployCapabilities(
   deployUrl: string,
   spinner: Spinner | null,
@@ -499,57 +494,42 @@ async function probeDeployCapabilities(
   return capabilities
 }
 
+function foundCapability(advertised: unknown): string {
+  return advertised === undefined ? 'none' : `"${String(advertised)}"`
+}
+
 function requireCapability(
-  deployUrl: string,
-  spinner: Spinner | null,
-  output: DeployOutput,
-  name: string,
-  advertised: unknown,
-  required: string,
-  code: string,
-  // Only arms where an older CLI actually helps name a version — pinning
-  // the last pre-cutover CLI (0.23) fixes a missing secretsSource, but it
-  // requires assetTransport just the same, so that arm must not suggest it.
-  pinHint = '',
+  { deployUrl, spinner, output }: CapabilityGate,
+  capabilities: DeployCapabilities,
+  need: CapabilityRequirement,
 ): void {
-  if (advertised === required) return
+  const advertised = capabilities[need.field]
+  if (advertised === need.required) return
   spinner?.stop('Deploy failed')
   output.die(
-    `The DeepSpace deploy service at ${deployUrl} does not support this CLI's ${name} ` +
-      `(needs "${required}", found ` +
-      `${advertised === undefined ? 'none' : `"${String(advertised)}"`}). ` +
-      `Wait for the platform to finish updating${pinHint}.`,
-    code,
+    `The DeepSpace deploy service at ${deployUrl} does not support this CLI's ${need.name} ` +
+      `(needs "${need.required}", found ${foundCapability(advertised)}). ` +
+      `Wait for the platform to finish updating${need.pinHint ?? ''}.`,
+    need.code,
   )
 }
 
-/** The unconditional arms, hoisted pre-cost: deploy.ts calls this BEFORE the
- *  secrets refresh, the build, and the repo push. */
+/**
+ * Refuse to start against a deploy service missing a required capability.
+ * Failing here costs nothing; failing halfway through an upload wastes the
+ * user's bandwidth — and an old server would misread the new secrets shape
+ * silently rather than fail at all. deploy.ts calls this BEFORE the secrets
+ * refresh, the build, and the repo push.
+ */
 export async function requireDeployCapabilities(
   deployUrl: string,
   spinner: Spinner | null,
   output: DeployOutput,
 ): Promise<void> {
   const capabilities = await probeDeployCapabilities(deployUrl, spinner, output)
-  requireCapability(
-    deployUrl,
-    spinner,
-    output,
-    'asset transport',
-    capabilities.assetTransport,
-    REQUIRED_ASSET_TRANSPORT,
-    'asset_transport_unsupported',
-  )
-  requireCapability(
-    deployUrl,
-    spinner,
-    output,
-    'secrets source',
-    capabilities.secretsSource,
-    REQUIRED_SECRETS_SOURCE,
-    'secrets_source_unsupported',
-    ', or pin the last pre-cutover CLI (`npm i -g deepspace@0.23`)',
-  )
+  for (const need of PRE_BUILD_REQUIREMENTS) {
+    requireCapability({ deployUrl, spinner, output }, capabilities, need)
+  }
 }
 
 /** The one arm that needs the BUILT bundle: whether the Vite graph emitted
@@ -567,8 +547,7 @@ export async function requireWorkerModulesCapability(
     output.die(
       `This build contains multiple Worker modules, but the DeepSpace deploy service at ` +
         `${deployUrl} does not support their transport (needs ` +
-        `"${REQUIRED_WORKER_MODULE_TRANSPORT}", found ` +
-        `${capabilities.workerModules === undefined ? 'none' : `"${String(capabilities.workerModules)}"`}). ` +
+        `"${REQUIRED_WORKER_MODULE_TRANSPORT}", found ${foundCapability(capabilities.workerModules)}). ` +
         'Wait for the platform to finish updating before retrying this deploy.',
       'worker_module_transport_unsupported',
     )
@@ -632,7 +611,7 @@ async function uploadDeployAssetsWithAuth(
   if (!planResponse.ok) {
     spinner.stop('Deploy failed')
     output.die(
-      formatDeployWorkerError(planResponse.status, planBody.error, planBody.code),
+      formatDeployWorkerError(planResponse.status, planBody.error, planBody.code, planBody),
       planBody.code ?? 'upload_failed',
     )
   }
@@ -744,7 +723,11 @@ export function formatDeployWorkerError(
   status: number,
   error: string | undefined,
   code?: string,
+  /** The refusal's other fields, e.g. `owed` on a billing-pause refusal. */
+  details?: Record<string, unknown>,
 ): string {
+  const guidance = pauseGuidance(code, details)
+  if (guidance) return guidance
   const detail = error ?? `Deployment error (${status})`
   // The platform's own instruction is the whole message; wrapping it in
   // incident boilerplate would bury the one action that fixes it. The 503s

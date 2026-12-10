@@ -4,6 +4,7 @@
  * All collections use table-mode storage (c_* tables with typed columns).
  */
 
+import type { RecordCaller } from './caller'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
 import type { Query, RecordResult, SubscribePayload, UnsubscribePayload } from '../../shared/types'
 import { MSG } from '../../shared/protocol/constants'
@@ -11,6 +12,7 @@ import type { ServerMessage } from '../../shared/protocol/messages'
 import {
   type CollectionSchema,
   type PermissionContext,
+  type ResolvedColumn,
   SchemaRegistry,
   canRead,
   coerceValue,
@@ -49,7 +51,7 @@ export interface SubscriptionContext {
  */
 export type CollectionResolution =
   | { ok: true; schema: CollectionSchema | undefined; isSystem: boolean }
-  | { ok: false; error: string }
+  | { ok: false; code: 'unknown_collection'; error: string }
 
 /**
  * Resolve a collection name against the collections this room actually knows.
@@ -59,10 +61,7 @@ export type CollectionResolution =
  * for a collection it was never given is a routing mistake, not an empty
  * result — the failure names the collection, the room, and what that room
  * does serve so the caller can fix the scope instead of debugging silence.
- *
- * The `Schema not registered for collection: <name>` prefix is load-bearing:
- * the scaffolded Yjs route probes for an optional `documents` collection with
- * `startsWith` on it. Extend the message, never reword the prefix.
+ * Callers tell this failure apart by `code: 'unknown_collection'`.
  */
 export function resolveCollection(
   ctx: SubscriptionContext,
@@ -76,6 +75,7 @@ export function resolveCollection(
     const room = ctx.scopeId ? `Room '${ctx.scopeId}'` : 'This room'
     return {
       ok: false,
+      code: 'unknown_collection',
       error:
         `Schema not registered for collection: ${collection} — ` +
         `${room} serves only: ${known}. Records are sharded by scope, so ` +
@@ -102,7 +102,7 @@ export function handleSubscribe(
   const { subscriptionId, query } = payload
 
   // Execute query and send initial results
-  const records = executeQuery(ctx, query, attachment.userId, attachment.role)
+  const records = executeQuery(ctx, query, { userId: attachment.userId, role: attachment.role, rbac: true })
   ctx.send(ws, { type: MSG.QUERY_RESULT, payload: { subscriptionId, records } })
 }
 
@@ -157,9 +157,7 @@ export interface QueryReadOptions {
 export function executeQuery(
   ctx: SubscriptionContext,
   query: Query,
-  userId: string,
-  userRole: string,
-  skipUserRbac: boolean = false,
+  reader: RecordCaller,
   options: QueryReadOptions = {},
 ): RecordResult[] {
   const resolved = resolveCollection(ctx, query.collection)
@@ -176,16 +174,7 @@ export function executeQuery(
     return executeSystemQuery(ctx, query, options.offset ?? 0)
   }
 
-  return executeTableQuery(
-    ctx,
-    query,
-    resolved.schema,
-    userId,
-    userRole,
-    resolved.isSystem,
-    skipUserRbac,
-    options,
-  )
+  return executeTableQuery(ctx, query, { schema: resolved.schema, isSystem: resolved.isSystem }, reader, options)
 }
 
 /**
@@ -257,148 +246,147 @@ export function orderColumn(schema: CollectionSchema | undefined, orderBy: unkno
 function executeTableQuery(
   ctx: SubscriptionContext,
   query: Query,
-  schema: CollectionSchema,
-  userId: string,
-  userRole: string,
-  isSystem: boolean,
-  skipUserRbac: boolean = false,
+  { schema, isSystem }: { schema: CollectionSchema; isSystem: boolean },
+  reader: RecordCaller,
   options: QueryReadOptions = {},
 ): RecordResult[] {
-  const offset = options.offset ?? 0
   const columns = (schema.columns ?? []).map(resolveColumn)
-  const perms = getRolePermissions(schema, userRole)
+  const access = readAccessFilter(ctx, schema, columns, reader)
+  const filter = whereFilter(query.where, columns)
+  const clauses = [...access.clauses, ...filter.clauses]
+  const sql =
+    buildTableSelect(query.collection, columns) +
+    (clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : '') +
+    orderClause(schema, query)
+  const params = [...access.params, ...filter.params]
+  const checkRows = !isSystem && access.checkRows
+  const readPage = (limitClause: string, limitParams: number[]) => {
+    const rows = ctx.sql.exec(sql + limitClause, ...params, ...limitParams).toArray() as TableRow[]
+    const records = rows.map((row) => tableRowToResult(row, columns))
+    const readable = checkRows
+      ? records.filter((record) => canRead(schema, reader.role, record, reader.userId, ctx.getPermissionContext()))
+      : records
+    return { records: readable, scanned: rows.length }
+  }
+  return pagedRead(readPage, query.limit, options.offset ?? 0, checkRows, options.scan)
+}
 
-  let sql = buildTableSelect(query.collection, columns)
+interface TableRow {
+  _row_id: string
+  _created_by: string
+  _created_at: string
+  _updated_at: string
+  [key: string]: unknown
+}
+
+function tableRowToResult(row: TableRow, columns: ResolvedColumn[]): RecordResult {
+  return {
+    recordId: row._row_id,
+    data: rowToData(row, columns),
+    createdBy: row._created_by,
+    createdAt: row._created_at,
+    updatedAt: row._updated_at,
+  }
+}
+
+/**
+ * The role's read rule as SQL where it can be: team and own reads become
+ * predicates (so a page counts only rows the caller may read), and an
+ * unconditional read needs no check. `checkRows` is set when every row must
+ * still pass `canRead`. A caller with no identity belongs to no team and
+ * owns nothing. A team or owner field that names no real column is left to
+ * the per-row check, which matches nothing, instead of failing in SQL.
+ */
+function readAccessFilter(
+  ctx: SubscriptionContext,
+  schema: CollectionSchema,
+  columns: ResolvedColumn[],
+  reader: RecordCaller,
+): { clauses: string[]; params: unknown[]; checkRows: boolean } {
+  if (!reader.rbac) return { clauses: [], params: [], checkRows: false }
+  const read = getRolePermissions(schema, reader.role).read
+  if (read === true) return { clauses: [], params: [], checkRows: false }
+  const { userId } = reader
+  if (read === 'team' && schema.teamField) {
+    // '_rowId' is a sentinel: the record's own id is the team id (the teams table).
+    const teamColumn = schema.teamField === '_rowId' ? '_row_id' : columns.find((c) => c.name === schema.teamField)?.id
+    if (!teamColumn) return { clauses: [], params: [], checkRows: true }
+    if (!userId) return { clauses: ['0'], params: [], checkRows: false }
+    const teamIds = preloadUserTeamIds(ctx, userId) ?? []
+    if (teamIds.length === 0) return { clauses: ['_created_by = ?'], params: [userId], checkRows: false }
+    return {
+      clauses: [`("${teamColumn}" IN (${teamIds.map(() => '?').join(', ')}) OR _created_by = ?)`],
+      params: [...teamIds, userId],
+      checkRows: false,
+    }
+  }
+  if (read === 'own') {
+    // 'own' is exactly `isOwner`: the declared ownerField, else the creator.
+    const ownerColumn = schema.ownerField ? columns.find((c) => c.name === schema.ownerField)?.id : '_created_by'
+    if (!ownerColumn) return { clauses: [], params: [], checkRows: true }
+    return userId ? { clauses: [`"${ownerColumn}" = ?`], params: [userId], checkRows: false } : { clauses: ['0'], params: [], checkRows: false }
+  }
+  return { clauses: [], params: [], checkRows: true }
+}
+
+/**
+ * Equality on columns, `recordId` and `createdBy`; other keys are dropped
+ * (the records.query tool refuses them first). Column values bind in stored
+ * form: a boolean column holds 1/0, so the filter `true` binds as 1 (SQLite
+ * cannot bind a JS boolean at all).
+ */
+function whereFilter(where: Query['where'], columns: ResolvedColumn[]): { clauses: string[]; params: unknown[] } {
+  const clauses: string[] = []
   const params: unknown[] = []
-  const whereClauses: string[] = []
-
-  // SQL pushdown for team-scoped reads: filter at the SQL level instead
-  // of fetching all rows and checking team membership per-record.
-  // Skipped entirely when the caller is an app action bypassing user RBAC.
-  let skipPerRecordCheck = skipUserRbac
-  if (!skipUserRbac && schema.teamField && perms.read === 'team') {
-    // '_rowId' is a sentinel: the record's own ID is the team ID (e.g. teams table)
-    // Push down only when the field resolves to a real column — a synthesized
-    // id for a misdeclared field would throw `no such column` out of SQL,
-    // where the per-row check merely (and correctly) matches nothing.
-    const filterCol = schema.teamField === '_rowId'
-      ? '_row_id'
-      : columns.find(c => c.name === schema.teamField)?.id
-    const teamIds = filterCol && userId ? preloadUserTeamIds(ctx, userId) : null
-
-    if (filterCol) {
-      // A caller with no identity belongs to no team and owns nothing.
-      if (!userId) {
-        whereClauses.push('0')
-      } else if (teamIds && teamIds.length > 0) {
-        const placeholders = teamIds.map(() => '?').join(', ')
-        whereClauses.push(`("${filterCol}" IN (${placeholders}) OR _created_by = ?)`)
-        params.push(...teamIds, userId)
-      } else {
-        whereClauses.push(`_created_by = ?`)
-        params.push(userId)
-      }
-      skipPerRecordCheck = true
-    }
-  } else if (!skipUserRbac && perms.read === 'own') {
-    // Same shape as the team pushdown. 'own' is exactly `isOwner`: the
-    // declared ownerField when there is one, else the row's creator — so the
-    // SQL predicate is the whole check and the per-row pass can be skipped.
-    const ownerCol = schema.ownerField
-      ? columns.find(c => c.name === schema.ownerField)?.id
-      : '_created_by'
-    if (ownerCol) {
-      // A caller with no identity owns nothing, matching `isOwner`.
-      if (userId) {
-        whereClauses.push(`"${ownerCol}" = ?`)
-        params.push(userId)
-      } else {
-        whereClauses.push('0')
-      }
-      skipPerRecordCheck = true
-    }
-  } else if (!skipUserRbac && perms.read === true) {
-    // Unconditional read: the per-row check cannot refuse anything, and
-    // skipping it makes `limit` safe to push into SQL.
-    skipPerRecordCheck = true
+  for (const [field, value] of Object.entries(where ?? {})) {
+    const column = columns.find((c) => c.id === columnId(field) || c.name === field)
+    const target = column ? `"${column.id}"` : field === 'recordId' ? '_row_id' : field === 'createdBy' ? '_created_by' : null
+    if (!target) continue
+    clauses.push(`${target} = ?`)
+    params.push(
+      column && value !== null && value !== undefined
+        ? coerceValue(value, column.storage, column.interpretation)
+        : value,
+    )
   }
+  return { clauses, params }
+}
 
-  if (query.where) {
-    for (const [fieldName, value] of Object.entries(query.where)) {
-      const colId = columnId(fieldName)
-      const col = columns.find(c => c.id === colId || c.name === fieldName)
-      if (col) {
-        whereClauses.push(`"${col.id}" = ?`)
-        // Compare in stored form: a boolean column holds 1/0, so the filter
-        // `true` must bind as 1 (SQLite cannot bind a JS boolean at all).
-        params.push(
-          value === null || value === undefined
-            ? value
-            : coerceValue(value, col.storage, col.interpretation),
-        )
-      } else if (fieldName === 'recordId') {
-        whereClauses.push(`_row_id = ?`)
-        params.push(value)
-      } else if (fieldName === 'createdBy') {
-        whereClauses.push(`_created_by = ?`)
-        params.push(value)
-      }
-    }
-  }
-
-  if (whereClauses.length > 0) {
-    sql += ` WHERE ${whereClauses.join(' AND ')}`
-  }
-
-  // The record id breaks ties, so the order is total: equal sort keys would
-  // otherwise come back in any order, and consecutive `offset` pages could
-  // repeat or skip a record. An unknown `orderBy` (refused by the
-  // `records.query` tool) falls back to the default order.
+/**
+ * The order, made total by the record id: equal sort keys would otherwise
+ * come back in any order, and consecutive `offset` pages could repeat or skip
+ * a record. An unknown `orderBy` falls back to the default order.
+ */
+function orderClause(schema: CollectionSchema, query: Query): string {
   const dir = query.orderBy && query.orderDir === 'asc' ? 'ASC' : 'DESC'
-  const orderCol = orderColumn(schema, query.orderBy)
-  sql += orderCol
-    ? ` ORDER BY "${orderCol}" ${dir}, _row_id ${dir}`
-    : ` ORDER BY _created_at DESC, _row_id DESC`
+  const column = orderColumn(schema, query.orderBy)
+  return column ? ` ORDER BY "${column}" ${dir}, _row_id ${dir}` : ` ORDER BY _created_at DESC, _row_id DESC`
+}
 
-  const readPage = (limitClause: string, limitParams: number[]): { records: RecordResult[]; scanned: number } => {
-    const cursor = ctx.sql.exec(sql + limitClause, ...params, ...limitParams)
-    const rows = cursor.toArray()
-    const records: RecordResult[] = []
-    for (const row of rows) {
-      const r = row as { _row_id: string; _created_by: string; _created_at: string; _updated_at: string; [key: string]: unknown }
-      const record: RecordResult = {
-        recordId: r._row_id,
-        data: rowToData(r, columns),
-        createdBy: r._created_by,
-        createdAt: r._created_at,
-        updatedAt: r._updated_at,
-      }
-      if (isSystem || skipPerRecordCheck || canRead(schema, userRole, { data: record.data, createdBy: record.createdBy, recordId: record.recordId }, userId, ctx.getPermissionContext())) {
-        records.push(record)
-      }
-    }
-    return { records, scanned: rows.length }
-  }
-
-  // `limit` and `offset` count the records the caller receives. When the SQL
-  // predicates are the whole check they push straight into SQL; when a
-  // per-row read filter still applies, SQL would count unreadable rows (a
-  // page of them reads as "no more matches"), so scan in bounded batches,
-  // skipping `offset` readable records, until the limit is met, the rows run
-  // out, or the scan cap is hit. Skipped and unreadable rows count toward
-  // the same budget: an unreachable offset must not scan the whole room.
-  // `scan.capped` makes hitting it observable so a caller's drain loop cannot
-  // read a capped short page as exhaustion.
-  const rowFiltered = !isSystem && !skipPerRecordCheck
-  if (!rowFiltered) {
+/**
+ * `limit` and `offset` count the records the caller receives. When SQL holds
+ * the whole read rule they go straight into SQL. When rows still need
+ * `canRead`, SQL would count unreadable rows (a page of them reads as "no
+ * more"), so this scans in bounded batches, skipping `offset` readable
+ * records, until the limit is met, the rows run out, or the scan cap is hit;
+ * skipped and unreadable rows spend the same budget. `scan.capped` makes
+ * hitting the cap observable, so a drain loop can't read it as exhaustion.
+ */
+function pagedRead(
+  readPage: (limitClause: string, limitParams: number[]) => { records: RecordResult[]; scanned: number },
+  limit: number | undefined,
+  offset: number,
+  checkRows: boolean,
+  scan: QueryScanState | undefined,
+): RecordResult[] {
+  if (!checkRows) {
     // SQLite reads LIMIT -1 as "no limit", the only way to write OFFSET alone.
-    if (offset) return readPage(' LIMIT ? OFFSET ?', [query.limit || -1, offset]).records
-    return query.limit ? readPage(' LIMIT ?', [query.limit]).records : readPage('', []).records
+    if (offset) return readPage(' LIMIT ? OFFSET ?', [limit || -1, offset]).records
+    return limit ? readPage(' LIMIT ?', [limit]).records : readPage('', []).records
   }
-  if (!query.limit) return readPage('', []).records.slice(offset)
-
+  if (!limit) return readPage('', []).records.slice(offset)
   const results: RecordResult[] = []
-  const batch = Math.max(query.limit, 200)
+  const batch = Math.max(limit, 200)
   let skipped = 0
   for (let at = 0; ; at += batch) {
     const { records, scanned } = readPage(' LIMIT ? OFFSET ?', [batch, at])
@@ -408,51 +396,51 @@ function executeTableQuery(
         continue
       }
       results.push(record)
-      if (results.length >= query.limit) return results
+      if (results.length >= limit) return results
     }
     if (scanned < batch) return results
     if (at + batch >= MAX_FILTERED_SCAN_ROWS) {
-      // A full final page leaves "capped" and "exhausted exactly on the
-      // boundary" indistinguishable; one single-row probe settles it, so
-      // `capped` never fires on a table that simply ended here.
-      if (options.scan && readPage(' LIMIT ? OFFSET ?', [1, at + batch]).scanned > 0) {
-        options.scan.capped = true
-      }
+      // A full final page leaves "capped" and "ended exactly on the boundary"
+      // indistinguishable; one single-row probe settles it.
+      if (scan && readPage(' LIMIT ? OFFSET ?', [1, at + batch]).scanned > 0) scan.capped = true
       return results
     }
   }
 }
 
+/** The fields a read check needs from a record. */
+type ReadableRecord = { recordId: string; data: Record<string, unknown>; createdBy: string }
+
 /**
- * Check if a record matches a subscription's query and permissions
+ * Whether a record in `collection` belongs to a subscription's results: the
+ * same collection, readable by the subscriber, and equal on every `where`
+ * field (subscriptions filter by equality only), compared in stored form like
+ * the SQL query.
  */
 export function recordMatchesSubscription(
-  record: { recordId: string; data: Record<string, unknown>; createdBy: string },
-  collection: string,
+  change: { collection: string; record: ReadableRecord },
   query: Query,
-  userId: string,
-  userRole: string,
+  reader: Pick<RecordCaller, 'userId' | 'role'>,
   schema: CollectionSchema,
-  ctx: PermissionContext
+  permissions: PermissionContext,
 ): boolean {
-  // Collection must match
-  if (query.collection !== collection) return false
+  const { collection, record } = change
+  const columns = (schema.columns ?? []).map(resolveColumn)
+  return (
+    query.collection === collection &&
+    canRead(schema, reader.role, record, reader.userId, permissions) &&
+    Object.entries(query.where ?? {}).every(([field, value]) =>
+      matchesWhereValue(record.data[field], value, columns.find((c) => c.name === field)),
+    )
+  )
+}
 
-  // Permission check (includes collaborator/team)
-  if (!canRead(schema, userRole, { data: record.data, createdBy: record.createdBy, recordId: record.recordId }, userId, ctx)) {
-    return false
-  }
-
-  // Filter check (equality only), in stored form like the SQL query above.
-  if (query.where) {
-    const columns = (schema.columns ?? []).map(resolveColumn)
-    for (const [field, value] of Object.entries(query.where)) {
-      const col = columns.find((c) => c.name === field)
-      if (!matchesWhereValue(record.data[field], value, col)) return false
-    }
-  }
-
-  return true
+/** A stored record change, with the record as it was before an update. */
+export interface RecordChange {
+  collection: string
+  record: RecordResult
+  changeType: 'create' | 'update' | 'delete'
+  previous?: RecordResult
 }
 
 /**
@@ -464,49 +452,27 @@ export function recordMatchesSubscription(
  * Readers who lose access on an update receive an ID-only delete so their
  * cached copy is removed without sending the newly private contents.
  */
-export function broadcastChange(
-  ctx: SubscriptionContext,
-  state: DurableObjectState,
-  collection: string,
-  record: RecordResult,
-  changeType: 'create' | 'update' | 'delete',
-  previousRecord?: RecordResult,
-): void {
+export function broadcastChange(ctx: SubscriptionContext, change: RecordChange): void {
+  const { collection, record, changeType, previous } = change
   const isSystem = SYSTEM_COLLECTIONS.has(collection)
   const schema = ctx.schemaRegistry.get(collection)
-
   if (!schema && !isSystem) return // Schema not loaded yet
 
-  const webSockets = state.getWebSockets()
-
-  for (const ws of webSockets) {
-    const attachment = ws.deserializeAttachment() as ConnectionAttachment | null
-    if (!attachment) continue
-
-    // System collections broadcast to all; others check permissions
-    const canBroadcast = isSystem || recordMatchesSubscription(
-      record, collection, { collection }, attachment.userId, attachment.role, schema!, ctx.getPermissionContext()
-    )
-
-    if (canBroadcast) {
-      ctx.send(ws, { type: MSG.RECORD_CHANGE, payload: { collection, record, changeType } })
-    } else if (
-      changeType === 'update' &&
-      previousRecord &&
-      recordMatchesSubscription(
-        previousRecord,
-        collection,
-        { collection },
-        attachment.userId,
-        attachment.role,
-        schema!,
-        ctx.getPermissionContext(),
-      )
-    ) {
-      ctx.send(ws, {
-        type: MSG.RECORD_CHANGE,
-        payload: { collection, record: { recordId: record.recordId }, changeType: 'delete' },
-      })
+  // System collections broadcast to everyone; others to whoever may read.
+  const permissions = ctx.getPermissionContext()
+  const visible = (reader: ConnectionAttachment, shown: ReadableRecord) =>
+    isSystem || (schema !== undefined && canRead(schema, reader.role, shown, reader.userId, permissions))
+  const payloadFor = (reader: ConnectionAttachment) => {
+    if (visible(reader, record)) return { collection, record, changeType }
+    if (changeType === 'update' && previous && visible(reader, previous)) {
+      return { collection, record: { recordId: record.recordId }, changeType: 'delete' as const }
     }
+    return null
+  }
+
+  for (const ws of ctx.state.getWebSockets()) {
+    const reader = ws.deserializeAttachment() as ConnectionAttachment | null
+    const payload = reader ? payloadFor(reader) : null
+    if (payload) ctx.send(ws, { type: MSG.RECORD_CHANGE, payload })
   }
 }

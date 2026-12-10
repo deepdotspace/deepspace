@@ -22,19 +22,20 @@ import type { ToolResult } from '../utils/tools'
 import { BUILT_IN_TOOLS } from '../utils/tools'
 import type { YjsDocKey } from '../../shared/types'
 import { RECORD_NOT_FOUND } from '../../shared/protocol/constants'
-import { executeQuery, resolveCollection, type SubscriptionContext } from './subscriptions'
+import { lookupOwn } from '../../shared/lookup-own'
+import { resolveCollection, type SubscriptionContext } from './subscriptions'
 import {
   getRecord,
   putRecord,
   deleteRecord,
   deleteWhere,
-  refuseUnknownWhere,
-  refuseInvalidPage,
+  queryRecords,
   readRecord,
-  type RecordContext,
+  type RecordCaller,
 } from './records'
 import { applyRoleChange, getUser, getAllUsers, registerUser, rosterForCaller } from './users'
 import {
+  changeYjsDoc,
   getOrCreateYjsDoc,
   unloadYjsDocIfUnused,
   broadcastYjsUpdate,
@@ -111,381 +112,348 @@ async function handleToolExecute(ctx: ToolsApiContext, request: Request): Promis
   try {
     body = (await request.json()) as typeof body
   } catch {
-    return Response.json(
-      { success: false, error: 'Invalid JSON body' },
-      { status: 400, headers: CORS_HEADERS },
-    )
+    return toolResponse({ success: false, code: 'invalid', error: 'Invalid JSON body' })
   }
-
   const { tool, params = {} } = body
+  if (!tool)
+    return toolResponse({
+      success: false,
+      code: 'invalid',
+      error: 'Missing "tool" in request body',
+    })
+  const handler = typeof tool === 'string' ? lookupOwn(TOOLS, tool) : undefined
+  if (!handler)
+    return toolResponse({ success: false, code: 'invalid', error: `Unknown tool: ${tool}` })
+  return toolResponse(await handler(ctx, toolCaller(ctx, request), params))
+}
 
-  if (!tool) {
-    return Response.json(
-      { success: false, error: 'Missing "tool" in request body' },
-      { status: 400, headers: CORS_HEADERS },
-    )
-  }
-
-  // Caller identity is an HTTP header. Missing header ⇒ anonymous viewer.
-  const userId = request.headers.get('x-user-id') ?? ''
-  const isAppAction = request.headers.get('x-app-action')?.toLowerCase() === 'true'
-
-  // Look up user role for RBAC. If the caller is the deploy-time owner, grant
-  // admin — mirrors the WebSocket path which registers the owner explicitly.
-  // The HTTP tools API doesn't go through WebSocket, so the owner may not
-  // exist in the users table yet.
-  let userRole = 'viewer'
-  if (userId && ctx.ownerUserId && userId === ctx.ownerUserId) {
-    userRole = 'admin'
-  } else if (userId) {
-    const user = getUser(ctx.sql, userId, ctx.schemaRegistry)
-    if (user) {
-      userRole = user.role
-    }
-  }
-
-  // Yjs tools have a dedicated dispatcher because they need Yjs-specific context.
-  if (tool.startsWith('yjs.')) {
-    const result = executeYjsTool(ctx, tool, params, userId, userRole)
-    const status = result.success ? 200 : result.error?.includes('not found') ? 404 : 400
-    return Response.json(result, { status, headers: CORS_HEADERS })
-  }
-
-  const recordCtx: RecordContext = {
-    sql: ctx.sql,
-    schemaRegistry: ctx.schemaRegistry,
-    scopeId: ctx.scopeId,
-    state: ctx.state,
-    getPermissionContext: ctx.getPermissionContext,
-    send: ctx.send,
-  }
-
-  const result = await executeTool(recordCtx, tool, params, userId, userRole, isAppAction)
-  const status = result.success ? 200 : failureStatus(result)
+/** Not found answers 404, a failed precondition 409, any other failure 400. */
+function toolResponse(result: ToolResult): Response {
+  const status = result.success ? 200 : failureStatus(result.code)
   return Response.json(result, { status, headers: CORS_HEADERS })
 }
 
-function failureStatus(result: Extract<ToolResult, { success: false }>): number {
-  if (result.code === 'not_found') return 404
-  if (result.code === 'conflict') return 409
-  return result.error.includes('not found') ? 404 : 400
+function failureStatus(code: string | undefined): number {
+  if (code === 'not_found') return 404
+  if (code === 'conflict') return 409
+  return 400
 }
 
 /**
- * Dispatch a tool call to the appropriate handler.
+ * The caller, from headers (the outer worker sets them). No `X-User-Id` is an
+ * anonymous viewer. The deploy-time owner is admin even before they have a
+ * users row (the WebSocket path registers them; this one doesn't).
  */
-async function executeTool(
-  ctx: RecordContext,
-  toolName: string,
-  params: Record<string, unknown>,
-  userId: string,
-  userRole: string,
-  skipUserRbac: boolean,
-): Promise<ToolResult> {
-  switch (toolName) {
-    // ---- Records ----
-    case 'records.query': {
-      const collection = params.collection as string
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      // An unknown collection is a wrong-room mistake, not an empty table. The
-      // other `records.*` tools inherit this from putRecord/readRecord/
-      // deleteRecord; the query path is row-returning, so it asks directly.
-      const resolved = resolveCollection(ctx, collection)
-      if (!resolved.ok) return { success: false, error: resolved.error }
-      // A `where` key that names no field is refused, not dropped: dropped, it
-      // returned the whole readable collection as if filtered (the same class
-      // `records.deleteWhere` refuses). `refuseUnknownWhere` is the one place
-      // that decides what a `where` may be — shape included.
-      if (params.where !== undefined) {
-        const refusal = refuseUnknownWhere(collection, resolved.schema, params.where)
-        if (refusal) return refusal
-      }
-      // Validated above: a plain object of field=value pairs, or absent.
-      const where = params.where as Record<string, unknown> | undefined
-      const pageRefusal = refuseInvalidPage(collection, resolved.schema, params)
-      if (pageRefusal) return pageRefusal
-      const limit = params.limit as number | undefined
-      const offset = (params.offset as number | undefined) ?? 0
-      // No default `limit` here: this dispatch is the SDK's general record-read
-      // path (chat history, cron, app `actions.query`), which must return every
-      // row. The assistant's page-size default is applied upstream in the AI
-      // tool layer (`applyAiToolDefaults` in `buildTools`).
-      // One record past the page answers "is there more?", so a full page and
-      // the last page are distinguishable and `nextOffset` is exact.
-      const query = {
-        collection,
-        where,
-        orderBy: params.orderBy as string | undefined,
-        orderDir: params.orderDir as 'asc' | 'desc' | undefined,
-        limit: limit === undefined ? undefined : limit + 1,
-      }
-      const scan = { capped: false }
-      const records = executeQuery(ctx, query, userId, userRole, skipUserRbac, { offset, scan })
-      const more = limit !== undefined && records.length > limit
-      if (more) records.length = limit
-      if (scan.capped && records.length === 0) {
-        return {
+function toolCaller(ctx: ToolsApiContext, request: Request): RecordCaller {
+  const userId = request.headers.get('x-user-id') ?? ''
+  const rbac = request.headers.get('x-app-action')?.toLowerCase() !== 'true'
+  if (userId && ctx.ownerUserId && userId === ctx.ownerUserId)
+    return { userId, role: 'admin', rbac }
+  const role = userId ? (getUser(ctx.sql, userId, ctx.schemaRegistry)?.role ?? 'viewer') : 'viewer'
+  return { userId, role, rbac }
+}
+
+type ToolParams = Record<string, unknown>
+type ToolHandler = (
+  ctx: ToolsApiContext,
+  caller: RecordCaller,
+  params: ToolParams,
+) => ToolResult | Promise<ToolResult>
+
+/** The first of `names` the call left out, as a refusal; null when all are there. */
+function missing(params: ToolParams, ...names: string[]): ToolResult | null {
+  const name = names.find(
+    (candidate) =>
+      params[candidate] === undefined || params[candidate] === null || params[candidate] === '',
+  )
+  return name ? { success: false, code: 'invalid', error: `Missing required param: ${name}` } : null
+}
+
+const text = (params: ToolParams, name: string) => params[name] as string
+
+/** Every built-in tool (BUILT_IN_TOOLS describes them), looked up by own key. */
+const TOOLS: Record<string, ToolHandler> = {
+  'records.query': (ctx, caller, params) =>
+    missing(params, 'collection') ?? queryRecords(ctx, caller, params),
+
+  'records.get': (ctx, caller, params) =>
+    missing(params, 'collection', 'recordId') ??
+    readRecord(ctx, caller, text(params, 'collection'), text(params, 'recordId')),
+
+  'records.create': (ctx, caller, params) =>
+    missing(params, 'collection', 'data') ??
+    (params.ifAbsent !== undefined && typeof params.ifAbsent !== 'boolean'
+      ? { success: false, code: 'invalid', error: 'records.create: ifAbsent must be a boolean' }
+      : null) ??
+    putRecord(ctx, caller, {
+      collection: text(params, 'collection'),
+      recordId: text(params, 'recordId') || generateId(),
+      data: params.data as Record<string, unknown>,
+      mode: params.ifAbsent === true ? 'create' : 'upsert',
+    }),
+
+  // An update, never an upsert: a typo'd or stringified-undefined recordId
+  // used to create a phantom record and report success. A malformed ifMatch
+  // is refused by putRecord, never dropped (that would make it unconditional).
+  'records.update': (ctx, caller, params) =>
+    missing(params, 'collection', 'recordId', 'data') ??
+    (params.ifUpdatedAt !== undefined && typeof params.ifUpdatedAt !== 'string'
+      ? {
           success: false,
-          error:
-            `Scanned the most rows one call may scan in "${collection}" without reaching a record ` +
-            `you can read past offset ${offset}; narrow the query with \`where\``,
-        }
-      }
-      // A capped scan stopped early: the next page continues after what it found.
-      const nextOffset = more || scan.capped ? offset + records.length : undefined
-      return {
-        success: true,
-        data: {
-          records,
-          count: records.length,
-          offset,
-          ...(nextOffset === undefined ? {} : { nextOffset }),
-        },
-      }
-    }
-
-    case 'records.get': {
-      const collection = params.collection as string
-      const recordId = params.recordId as string
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      if (!recordId) return { success: false, error: 'Missing required param: recordId' }
-      return readRecord(ctx, collection, recordId, userId, userRole, skipUserRbac)
-    }
-
-    case 'records.create': {
-      const collection = params.collection as string
-      const data = params.data as Record<string, unknown>
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      if (!data) return { success: false, error: 'Missing required param: data' }
-      if (params.ifAbsent !== undefined && typeof params.ifAbsent !== 'boolean') {
-        return { success: false, error: 'records.create: ifAbsent must be a boolean' }
-      }
-      const recordId = (params.recordId as string) || generateId()
-      return putRecord(ctx, collection, recordId, data, userId, userRole, skipUserRbac, false, {
-        mode: params.ifAbsent === true ? 'create' : 'upsert',
-      })
-    }
-
-    case 'records.update': {
-      const collection = params.collection as string
-      const recordId = params.recordId as string
-      const data = params.data as Record<string, unknown>
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      if (!recordId) return { success: false, error: 'Missing required param: recordId' }
-      if (!data) return { success: false, error: 'Missing required param: data' }
-      if (params.ifUpdatedAt !== undefined && typeof params.ifUpdatedAt !== 'string') {
-        return {
-          success: false,
+          code: 'invalid',
           error: 'records.update: ifUpdatedAt must be the updatedAt string of a previous read',
         }
-      }
-      // UPDATE is not upsert: a typo'd or stringified-undefined recordId used
-      // to silently author a phantom record and report success while the
-      // record the caller watched never changed (v0.27.0 r1 AX AX-7 — five
-      // green no-ops in one request). `updateOnly` makes putRecord's own
-      // existence read the decision point, so the RBAC posture stays
-      // canUpdate's (a read-denied but update-allowed role — the
-      // `unclaimed-or-own` claim pattern — can still update) and the record
-      // is read once; `records.create` remains the spelling that creates.
-      return putRecord(ctx, collection, recordId, data, userId, userRole, skipUserRbac, false, {
-        mode: 'update',
-        ...(params.ifUpdatedAt === undefined ? {} : { ifUpdatedAt: params.ifUpdatedAt as string }),
-      })
-    }
+      : null) ??
+    putRecord(ctx, caller, {
+      collection: text(params, 'collection'),
+      recordId: text(params, 'recordId'),
+      data: params.data as Record<string, unknown>,
+      mode: 'update',
+      ifMatch: params.ifMatch as Record<string, unknown> | undefined,
+      ifUpdatedAt: params.ifUpdatedAt as string | undefined,
+    }),
 
-    case 'records.delete': {
-      const collection = params.collection as string
-      const recordId = params.recordId as string
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      if (!recordId) return { success: false, error: 'Missing required param: recordId' }
-      return deleteRecord(ctx, collection, recordId, userId, userRole, skipUserRbac)
-    }
+  'records.delete': (ctx, caller, params) =>
+    missing(params, 'collection', 'recordId') ??
+    deleteRecord(ctx, caller, text(params, 'collection'), text(params, 'recordId')),
 
-    // Bounded batch delete — one subrequest per page instead of one per row.
-    // Same authorization posture as `records.delete`; `deleteWhere` itself
-    // validates `where` (every key must name a real field) and `limit`, so no
-    // dispatch path can reach a collection-wide truncation.
-    case 'records.deleteWhere': {
-      const collection = params.collection as string
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      return deleteWhere(ctx, collection, params.where, params.limit, userId, userRole, skipUserRbac)
-    }
+  'records.deleteWhere': (ctx, caller, params) =>
+    missing(params, 'collection') ??
+    deleteWhere(ctx, caller, {
+      collection: text(params, 'collection'),
+      where: params.where,
+      limit: params.limit,
+    }),
 
-    // ---- Users ----
-    // Bootstrap or refresh the `users` row for a given userId. Same path
-    // the SDK uses on WS connect via registerUser, exposed for server
-    // contexts (CLI-only callers, action handlers) where there's no WS
-    // connection to trigger the natural registration. System-managed
-    // columns (email, name, imageUrl, role) are written through
-    // registerUser's privileged path, bypassing the SYSTEM_MANAGED
-    // stripping that blocks naive tools.create / tools.update.
-    case 'users.register': {
-      // Registration writes the role (`isAdmin`) and another user's email
-      // and name, so it is gated like users.setRole below: an app action or
-      // an admin caller. Tools that enforce a member's permissions
-      // (`createActionTools(env, { enforcePermissions: true })`) cannot use it.
-      if (!skipUserRbac && userRole !== 'admin') {
-        return { success: false, error: 'users.register: admin access required' }
-      }
-      const targetUserId = (params.userId as string) || userId
-      if (!targetUserId) return { success: false, error: 'Missing userId' }
-      const name = typeof params.name === 'string' ? params.name : ''
-      const email = typeof params.email === 'string' ? params.email : ''
-      const imageUrl = typeof params.imageUrl === 'string' ? params.imageUrl : undefined
-      const isAdmin = params.isAdmin === true
-      const user = await registerUser(
-        ctx.sql,
-        targetUserId,
-        name,
-        email,
-        imageUrl,
-        isAdmin,
-        'member',
-        ctx.schemaRegistry,
-      )
-      return { success: true, data: { user } }
-    }
+  // Bootstrap or refresh a `users` row through registerUser's privileged path
+  // (system-managed columns included), for server callers with no socket.
+  // It writes the role (`isAdmin`) and another user's email and name, so it
+  // is gated like users.setRole: an app action or an admin caller. Tools that
+  // enforce a member's permissions (`enforcePermissions: true`) cannot use it.
+  'users.register': async (ctx, caller, params) => {
+    if (caller.rbac && caller.role !== 'admin')
+      return { success: false, code: 'denied', error: 'users.register: admin access required' }
+    const userId = text(params, 'userId') || caller.userId
+    if (!userId) return { success: false, code: 'invalid', error: 'Missing userId' }
+    const field = (name: string) =>
+      typeof params[name] === 'string' ? (params[name] as string) : undefined
+    const user = registerUser(
+      ctx.sql,
+      {
+        userId,
+        name: field('name') ?? '',
+        email: field('email') ?? '',
+        imageUrl: field('imageUrl'),
+        isAdmin: params.isAdmin === true,
+      },
+      ctx.schemaRegistry,
+    )
+    return { success: true, data: { user } }
+  },
 
-    // Change a member's app role from server code. `role` is system-managed,
-    // so `records.update('users', …)` refuses it; this is the same write the
-    // admin socket's `setRole` makes, gated the same way: an app action (the
-    // app's own server code, already the trust boundary) or an admin caller.
-    case 'users.setRole': {
-      if (!skipUserRbac && userRole !== 'admin') {
-        return { success: false, error: 'users.setRole: admin access required' }
+  // Change a member's app role from server code. `role` is system-managed, so
+  // `records.update('users', …)` refuses it; this is the same write the admin
+  // socket's `setRole` makes, gated the same way: an app action (the app's own
+  // server code, already the trust boundary) or an admin caller.
+  'users.setRole': (ctx, caller, params) => {
+    if (caller.rbac && caller.role !== 'admin')
+      return { success: false, code: 'denied', error: 'users.setRole: admin access required' }
+    const { userId, role } = params
+    if (typeof userId !== 'string' || !userId)
+      return { success: false, code: 'invalid', error: 'users.setRole: userId must be a non-empty string' }
+    if (typeof role !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/u.test(role)) {
+      return {
+        success: false,
+        code: 'invalid',
+        error: `users.setRole: role must be a role name such as "viewer", "member" or "admin", not ${JSON.stringify(role)}`,
       }
-      const targetUserId = params.userId
-      const role = params.role
-      if (typeof targetUserId !== 'string' || !targetUserId) {
-        return { success: false, error: 'users.setRole: userId must be a non-empty string' }
-      }
-      if (typeof role !== 'string' || !/^[a-z][a-z0-9_-]{0,31}$/u.test(role)) {
-        return {
-          success: false,
-          error: `users.setRole: role must be a role name such as "viewer", "member" or "admin", not ${JSON.stringify(role)}`,
-        }
-      }
-      if (!applyRoleChange(ctx, targetUserId, role)) {
-        return {
-          success: false,
-          code: 'not_found',
-          error: `users.setRole: no users row for "${targetUserId}" — the row is created when they first sign in (or by users.register)`,
-        }
-      }
-      const user = getUser(ctx.sql, targetUserId, ctx.schemaRegistry)
-      return { success: true, data: { user } }
     }
+    if (!applyRoleChange(ctx, userId, role)) {
+      return {
+        success: false,
+        code: 'not_found',
+        error: `users.setRole: no users row for "${userId}" — the row is created when they first sign in (or by users.register)`,
+      }
+    }
+    return { success: true, data: { user: getUser(ctx.sql, userId, ctx.schemaRegistry) } }
+  },
 
-    // ---- Schema ----
-    case 'schema.list': {
-      const schemas = ctx.schemaRegistry.all()
+  'schema.list': (ctx) => ({
+    success: true,
+    data: {
+      schemas: ctx.schemaRegistry.all().map((s) => ({
+        name: s.name,
+        columns: s.columns,
+        permissions: s.permissions,
+        ...(s.ownerField ? { ownerField: s.ownerField } : {}),
+        ...(s.collaboratorsField ? { collaboratorsField: s.collaboratorsField } : {}),
+        ...(s.teamField ? { teamField: s.teamField } : {}),
+      })),
+    },
+  }),
+
+  'schema.describe': (ctx, _caller, params) => {
+    const refusal = missing(params, 'collection')
+    if (refusal) return refusal
+    const schema = ctx.schemaRegistry.get(text(params, 'collection'))
+    if (!schema)
+      return {
+        success: false,
+        code: 'not_found',
+        error: `Schema not found: ${text(params, 'collection')}`,
+      }
+    return { success: true, data: { schema } }
+  },
+
+  'user.current': (ctx, caller) => {
+    if (!caller.userId) return { success: false, code: 'invalid', error: 'No userId provided' }
+    const user = getUser(ctx.sql, caller.userId, ctx.schemaRegistry)
+    // The owner (and any access-granted caller) is admitted without a users
+    // row, which a signed-in app visit creates; say so rather than "not found".
+    if (!user) {
+      return {
+        success: false,
+        code: 'not_found',
+        error:
+          'No users row for this identity yet — it is created by signing in to the app in a ' +
+          'browser. Tool access does not require one, so other tools keep working.',
+      }
+    }
+    return { success: true, data: { user } }
+  },
+
+  // The roster the socket's `user.list` returns, for the same caller, so the
+  // room's users policy holds here too. An app action keeps full rows.
+  'user.list': (ctx, caller) => ({
+    success: true,
+    data: {
+      users: caller.rbac
+        ? rosterForCaller(ctx, caller.userId, caller.role)
+        : getAllUsers(ctx.sql, ctx.schemaRegistry),
+    },
+  }),
+
+  'yjs.list': (ctx) => {
+    const rows = ctx.sql
+      .exec(`SELECT doc_key, updated_at FROM yjs_docs ORDER BY updated_at DESC`)
+      .toArray() as Array<{ doc_key: string; updated_at: string }>
+    const docs = rows.map((row) => {
+      const firstColon = row.doc_key.indexOf(':')
+      const lastColon = row.doc_key.lastIndexOf(':')
+      return {
+        docKey: row.doc_key,
+        collection: row.doc_key.slice(0, firstColon),
+        recordId: row.doc_key.slice(firstColon + 1, lastColon),
+        fieldName: row.doc_key.slice(lastColon + 1),
+        updatedAt: row.updated_at,
+      }
+    })
+    return { success: true, data: { docs, count: docs.length } }
+  },
+
+  'yjs.getText': (ctx, caller, params) => {
+    const refusal =
+      missing(params, 'collection', 'recordId', 'fieldName') ??
+      yjsFieldAccess(ctx, caller, params, 'read')
+    if (refusal) return refusal
+    const docKey = getYjsDocKey(
+      text(params, 'collection'),
+      text(params, 'recordId'),
+      text(params, 'fieldName'),
+    )
+    const yjsCtx = yjsContext(ctx)
+    return withYjsDoc(yjsCtx, docKey, (doc) => {
+      const sharedTypes: Record<string, string> = {}
+      for (const [key, type] of doc.share) {
+        if (type instanceof Y.Text)
+          sharedTypes[key || '(default)'] = `Y.Text (${type.length} chars)`
+        else if (type instanceof Y.Map)
+          sharedTypes[key] = `Y.Map (${(type as Y.Map<unknown>).size} entries)`
+        else if (type instanceof Y.Array)
+          sharedTypes[key] = `Y.Array (${(type as Y.Array<unknown>).length} items)`
+      }
       return {
         success: true,
-        data: {
-          schemas: schemas.map((s) => ({
-            name: s.name,
-            columns: s.columns,
-            permissions: s.permissions,
-            ...(s.ownerField ? { ownerField: s.ownerField } : {}),
-            ...(s.collaboratorsField ? { collaboratorsField: s.collaboratorsField } : {}),
-            ...(s.teamField ? { teamField: s.teamField } : {}),
-          })),
-        },
+        data: { docKey, text: doc.getText(text(params, 'fieldName')).toString(), sharedTypes },
       }
-    }
+    })
+  },
 
-    case 'schema.describe': {
-      const collection = params.collection as string
-      if (!collection) return { success: false, error: 'Missing required param: collection' }
-      const schema = ctx.schemaRegistry.get(collection)
-      if (!schema) return { success: false, error: `Schema not found: ${collection}` }
-      return { success: true, data: { schema } }
-    }
-
-    // ---- Users ----
-    case 'user.current': {
-      if (!userId) return { success: false, error: 'No userId provided' }
-      const user = getUser(ctx.sql, userId, ctx.schemaRegistry)
-      if (!user) {
-        // A coherent state, not a contradiction: the app owner (and any
-        // access-granted caller) is admitted to tools WITHOUT a users row —
-        // the row is created by a signed-in app visit. Say so, or this
-        // four-word miss lands right after a successful records call and
-        // reads as one (2026-08-28 agent-tools AX F6).
-        return {
-          success: false,
-          error:
-            'No users row for this identity yet — it is created by signing in to the app in a ' +
-            'browser. Tool access does not require one, so other tools keep working.',
-        }
+  'yjs.setText': (ctx, caller, params) => {
+    // `text` may be empty (that clears the field), so it is checked apart.
+    const refusal =
+      missing(params, 'collection', 'recordId', 'fieldName') ??
+      (params.text === undefined || params.text === null
+        ? { success: false, code: 'invalid', error: 'Missing required param: text' }
+        : yjsFieldAccess(ctx, caller, params, 'write'))
+    if (refusal) return refusal
+    const fieldName = text(params, 'fieldName')
+    const value = String(params.text)
+    const docKey = getYjsDocKey(text(params, 'collection'), text(params, 'recordId'), fieldName)
+    const yjsCtx = yjsContext(ctx)
+    return withYjsDoc(yjsCtx, docKey, () => {
+      let update: Uint8Array | null
+      try {
+        update = changeYjsDoc(yjsCtx, docKey, (doc) =>
+          doc.transact(() => {
+            const field = doc.getText(fieldName)
+            field.delete(0, field.length)
+            field.insert(0, value)
+          }),
+        )
+      } catch {
+        return { success: false, error: `Could not save ${docKey}; nothing was changed.` }
       }
-      return { success: true, data: { user } }
-    }
-
-    // The same roster the socket's `user.list` returns, for the same caller.
-    // Reading the users table directly here handed any member every peer's
-    // email regardless of the room's users policy, while their own socket
-    // roster and `useQuery('users')` obeyed it.
-    //
-    // An app action (`X-App-Action`) is the app's own server-side code, which
-    // is already the trust boundary and reads every other collection RBAC-off;
-    // it keeps the full rows.
-    case 'user.list': {
-      const users = skipUserRbac
-        ? getAllUsers(ctx.sql, ctx.schemaRegistry)
-        : rosterForCaller(ctx, userId, userRole)
-      return { success: true, data: { users } }
-    }
-
-    default:
-      return { success: false, error: `Unknown tool: ${toolName}` }
-  }
+      if (update) broadcastYjsUpdate(yjsCtx, docKey, update, null)
+      return { success: true, data: { docKey, length: value.length } }
+    })
+  },
 }
 
-// ============================================================================
-// Yjs Tool Execution
-// ============================================================================
-
 /**
- * Check RBAC permission for Yjs doc access.
- * System collections are permissive (same as handleYjsJoin).
- * Returns null if permitted, or an error ToolResult if denied.
+ * Whether the caller may read or write a record's Yjs field. System
+ * collections are open, as on the socket (`handleYjsJoin`). Null when allowed.
  */
-function checkYjsPermission(
+function yjsFieldAccess(
   ctx: ToolsApiContext,
-  collection: string,
-  recordId: string,
-  userId: string,
-  userRole: string,
+  caller: RecordCaller,
+  params: ToolParams,
   action: 'read' | 'write',
 ): ToolResult | null {
+  const collection = text(params, 'collection')
+  const recordId = text(params, 'recordId')
   if (SYSTEM_COLLECTIONS.has(collection)) return null
-
   const resolution = resolveCollection(ctx, collection)
-  if (!resolution.ok) return { success: false, error: resolution.error }
+  if (!resolution.ok) return { success: false, code: resolution.code, error: resolution.error }
   const schema = resolution.schema
   if (!schema)
-    return { success: false, error: `Schema not registered for collection: ${collection}` }
-
+    return {
+      success: false,
+      code: 'invalid',
+      error: `Schema not registered for collection: ${collection}`,
+    }
   const record = getRecord(ctx.sql, collection, recordId, schema)
-  if (!record) return { success: false, error: `${RECORD_NOT_FOUND}: ${collection}/${recordId}` }
-
-  const recordWithId = { ...record, recordId }
+  if (!record)
+    return {
+      success: false,
+      code: 'not_found',
+      error: `${RECORD_NOT_FOUND}: ${collection}/${recordId}`,
+    }
+  const target = { ...record, recordId }
   const permCtx = ctx.getPermissionContext()
-  if (action === 'read' && !canRead(schema, userRole, recordWithId, userId, permCtx)) {
-    return { success: false, error: 'Permission denied: cannot read this record' }
+  const allowed =
+    action === 'read'
+      ? canRead(schema, caller.role, target, caller.userId, permCtx)
+      : canUpdate(schema, caller.role, target, caller.userId, permCtx)
+  if (allowed) return null
+  return {
+    success: false,
+    code: 'denied',
+    error: `Permission denied: cannot ${action === 'read' ? 'read' : 'update'} this record`,
   }
-  if (action === 'write' && !canUpdate(schema, userRole, recordWithId, userId, permCtx)) {
-    return { success: false, error: 'Permission denied: cannot update this record' }
-  }
-
-  return null
 }
 
-/**
- * Build a YjsContext from ToolsApiContext for calling Yjs helpers.
- */
-function buildYjsCtx(ctx: ToolsApiContext): YjsContext {
+function yjsContext(ctx: ToolsApiContext): YjsContext {
   return {
     sql: ctx.sql,
     state: ctx.state,
@@ -507,117 +475,7 @@ function withYjsDoc<T>(ctx: YjsContext, docKey: YjsDocKey, operation: (doc: Y.Do
   }
 }
 
-/** Execute a Yjs tool (yjs.list, yjs.getText, yjs.setText). */
-function executeYjsTool(
-  ctx: ToolsApiContext,
-  toolName: string,
-  params: Record<string, unknown>,
-  userId: string,
-  userRole: string,
-): ToolResult {
-  switch (toolName) {
-    case 'yjs.list': {
-      const rows = ctx.sql
-        .exec(`SELECT doc_key, updated_at FROM yjs_docs ORDER BY updated_at DESC`)
-        .toArray() as Array<{ doc_key: string; updated_at: string }>
-
-      const docs = rows.map((row) => {
-        const firstColon = row.doc_key.indexOf(':')
-        const lastColon = row.doc_key.lastIndexOf(':')
-        return {
-          docKey: row.doc_key,
-          collection: row.doc_key.slice(0, firstColon),
-          recordId: row.doc_key.slice(firstColon + 1, lastColon),
-          fieldName: row.doc_key.slice(lastColon + 1),
-          updatedAt: row.updated_at,
-        }
-      })
-      return { success: true, data: { docs, count: docs.length } }
-    }
-
-    case 'yjs.getText': {
-      const { collection, recordId, fieldName } = params as {
-        collection: string
-        recordId: string
-        fieldName: string
-      }
-      if (!collection || !recordId || !fieldName) {
-        return { success: false, error: 'Missing required params: collection, recordId, fieldName' }
-      }
-
-      const permError = checkYjsPermission(ctx, collection, recordId, userId, userRole, 'read')
-      if (permError) return permError
-
-      const docKey = getYjsDocKey(collection, recordId, fieldName)
-      const yjsCtx = buildYjsCtx(ctx)
-      return withYjsDoc(yjsCtx, docKey, (doc) => {
-        const ytext = doc.getText(fieldName)
-        const text = ytext.toString()
-
-        const sharedTypes: Record<string, string> = {}
-        for (const [key, type] of doc.share) {
-          if (type instanceof Y.Text) {
-            sharedTypes[key || '(default)'] = `Y.Text (${type.length} chars)`
-          } else if (type instanceof Y.Map) {
-            sharedTypes[key] = `Y.Map (${(type as Y.Map<unknown>).size} entries)`
-          } else if (type instanceof Y.Array) {
-            sharedTypes[key] = `Y.Array (${(type as Y.Array<unknown>).length} items)`
-          }
-        }
-
-        return { success: true, data: { docKey, text, sharedTypes } }
-      })
-    }
-
-    case 'yjs.setText': {
-      const { collection, recordId, fieldName, text } = params as {
-        collection: string
-        recordId: string
-        fieldName: string
-        text: string
-      }
-      if (!collection || !recordId || !fieldName) {
-        return { success: false, error: 'Missing required params: collection, recordId, fieldName' }
-      }
-      if (text === undefined || text === null) {
-        return { success: false, error: 'Missing required param: text' }
-      }
-
-      const permError = checkYjsPermission(ctx, collection, recordId, userId, userRole, 'write')
-      if (permError) return permError
-
-      const docKey = getYjsDocKey(collection, recordId, fieldName)
-      const yjsCtx = buildYjsCtx(ctx)
-      return withYjsDoc(yjsCtx, docKey, (doc) => {
-        const ytext = doc.getText(fieldName)
-        let capturedUpdate: Uint8Array | null = null
-        const updateHandler = (update: Uint8Array) => {
-          capturedUpdate = update
-        }
-        doc.on('update', updateHandler)
-
-        try {
-          doc.transact(() => {
-            ytext.delete(0, ytext.length)
-            ytext.insert(0, text)
-          })
-        } finally {
-          doc.off('update', updateHandler)
-        }
-
-        if (capturedUpdate) {
-          broadcastYjsUpdate(yjsCtx, docKey, capturedUpdate, null)
-        }
-
-        return { success: true, data: { docKey, length: text.length } }
-      })
-    }
-
-    default:
-      return { success: false, error: `Unknown Yjs tool: ${toolName}` }
-  }
-}
-
+/** A record id: creation time (so ids sort by age), then random characters. */
 function generateId(): string {
-  return `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  return `${Date.now()}_${crypto.randomUUID().slice(0, 8)}`
 }

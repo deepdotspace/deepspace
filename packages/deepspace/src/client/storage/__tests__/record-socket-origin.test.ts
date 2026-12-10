@@ -33,16 +33,16 @@ function socketUrl(config: Partial<RecordSocketConfig>): Promise<string> {
 
 describe('RecordSocket base URL', () => {
   it('defaults to the page origin with the matching ws scheme', async () => {
-    const expected = `${window.location.origin.replace(/^http/, 'ws')}/ws/app:test?token=jwt`
+    const expected = `${window.location.origin.replace(/^http/, 'ws')}/ws/app:test?token=jwt&ds_wait=1`
     await expect(socketUrl({})).resolves.toBe(expected)
   })
 
   it('maps an explicit https base to wss and keeps an explicit ws base', async () => {
     await expect(socketUrl({ wsUrl: 'https://tasks.app.space' })).resolves.toBe(
-      'wss://tasks.app.space/ws/app:test?token=jwt',
+      'wss://tasks.app.space/ws/app:test?token=jwt&ds_wait=1',
     )
     await expect(socketUrl({ wsUrl: 'ws://localhost:5173', wsPathPrefix: '/rt' })).resolves.toBe(
-      'ws://localhost:5173/rt/app:test?token=jwt',
+      'ws://localhost:5173/rt/app:test?token=jwt&ds_wait=1',
     )
   })
 
@@ -52,7 +52,7 @@ describe('RecordSocket base URL', () => {
     Object.defineProperty(window, 'location', { configurable: true, get: () => undefined })
     try {
       await expect(socketUrl({ wsUrl: 'https://tasks.app.space' })).resolves.toBe(
-        'wss://tasks.app.space/ws/app:test?token=jwt',
+        'wss://tasks.app.space/ws/app:test?token=jwt&ds_wait=1',
       )
     } finally {
       if (original) Object.defineProperty(window, 'location', original)

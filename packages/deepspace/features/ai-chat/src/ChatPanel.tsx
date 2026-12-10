@@ -14,6 +14,7 @@ import {
   useState,
   type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from 'react'
 import {
   AlertCircle,
@@ -92,37 +93,135 @@ export function ChatPanel({
   compact = false,
   disabled = false,
 }: ChatPanelProps) {
-  const models = modelOptions ?? DEFAULT_MODELS
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const model = useModelSelection(modelOptions ?? DEFAULT_MODELS)
+  const { activeChatId, handleChatCreated } = useKeptChatId(chatId, onChatCreated)
+  const { send, stop, retry, isLoading, error, inFlight } = useStreamingChat({
+    chatId: activeChatId,
+    modelId: model.modelId,
+    onChatCreated: handleChatCreated,
+  })
+  const messages = useChatMessages(activeChatId, userId, inFlight)
+  const scrollRef = useStickToBottom(isLoading, messages)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const stickToBottomRef = useRef(true)
   const [input, setInput] = useState('')
-  const [modelId, setModelId] = useState<string | undefined>(() =>
-    initialModelId(models),
-  )
 
-  // A custom model list may change at runtime. Never keep sending an id the
-  // picker no longer offers (the worker correctly rejects unknown ids).
+  function selectPrompt(prompt: string) {
+    setInput(prompt)
+    inputRef.current?.focus()
+  }
+
+  const horizontalPadding = compact ? 'px-4' : 'px-6'
+
+  return (
+    <div
+      className={`relative flex h-full min-h-0 flex-col bg-background text-foreground ${compact ? 'text-[13px]' : 'text-[14px]'} ${className ?? ''}`}
+    >
+      {header && <div className="shrink-0">{header}</div>}
+
+      <div
+        ref={scrollRef}
+        role="log"
+        aria-live="polite"
+        aria-atomic="false"
+        aria-label="Assistant conversation"
+        className={`min-h-0 flex-1 overflow-y-auto ${horizontalPadding} py-8`}
+      >
+        {messages.length === 0 ? (
+          <EmptyState prompts={emptyStatePrompts} onPick={selectPrompt} />
+        ) : (
+          <ChatTurns messages={messages} isLoading={isLoading} compact={compact} />
+        )}
+      </div>
+
+      {error && <ChatError message={error.message} onRetry={retry} padding={horizontalPadding} />}
+
+      <ChatComposer
+        inputRef={inputRef}
+        input={input}
+        onInputChange={setInput}
+        onSend={(content) => void send(content)}
+        onStop={stop}
+        isLoading={isLoading}
+        disabled={disabled}
+        padding={horizontalPadding}
+        model={model}
+      />
+    </div>
+  )
+}
+
+/** The conversation's turns; the last assistant turn streams, and a pending user turn shows the indicator. */
+function ChatTurns({
+  messages,
+  isLoading,
+  compact,
+}: {
+  messages: RenderMessage[]
+  isLoading: boolean
+  compact: boolean
+}) {
+  const lastMessage = messages[messages.length - 1]
+  const streamingAssistantId = isLoading && lastMessage?.role === 'assistant' ? lastMessage.id : null
+  return (
+    <div className={`mx-auto flex max-w-[44rem] flex-col ${compact ? 'gap-6' : 'gap-8'}`}>
+      {messages.map((message) => (
+        <MessageTurn
+          key={message.id}
+          role={message.role}
+          content={message.content}
+          parts={message.parts}
+          isStreaming={message.id === streamingAssistantId}
+        />
+      ))}
+      {isLoading && lastMessage?.role === 'user' && <ThinkingIndicator />}
+    </div>
+  )
+}
+
+/**
+ * The picked model, remembered across visits. A custom model list may change
+ * at runtime, so an id the picker no longer offers is never kept (the worker
+ * correctly rejects unknown ids).
+ */
+function useModelSelection(models: ModelOption[]) {
+  const [modelId, setModelId] = useState<string | undefined>(() => initialModelId(models))
+
   useEffect(() => {
     if (modelId && models.some((model) => model.id === modelId)) return
     setModelId(models[0]?.id)
   }, [modelId, models])
 
-  const groupedModels = useMemo(() => groupModelsByProvider(models), [models])
-  const selectedModel = models.find((model) => model.id === modelId)
+  const grouped = useMemo(() => groupModelsByProvider(models), [models])
+  const selectModel = useCallback((id: string) => {
+    setModelId(id)
+    try {
+      window.localStorage.setItem(MODEL_STORAGE_KEY, id)
+    } catch {
+      // Storage can be unavailable in privacy modes; selection still works.
+    }
+  }, [])
 
-  // Uncontrolled fallback: with `chatId={null}` the panel keeps the chat it
-  // auto-creates on first send, so the overlay, the messages query, and later
-  // sends all target that chat. Any prop change — including back to null,
-  // which means "new chat" — takes precedence and clears it.
+  return {
+    modelId,
+    selected: models.find((model) => model.id === modelId),
+    grouped,
+    selectModel,
+  }
+}
+
+/**
+ * Uncontrolled fallback: with `chatId={null}` the panel keeps the chat it
+ * auto-creates on first send, so the overlay, the messages query, and later
+ * sends all target that chat. Any prop change — including back to null,
+ * which means "new chat" — takes precedence and clears it.
+ */
+function useKeptChatId(chatId: string | null, onChatCreated?: (chatId: string) => void) {
   const [ownChatId, setOwnChatId] = useState<string | null>(null)
   const [seenChatId, setSeenChatId] = useState(chatId)
   if (seenChatId !== chatId) {
     setSeenChatId(chatId)
     setOwnChatId(null)
   }
-  const activeChatId = chatId ?? ownChatId
-
   const handleChatCreated = useCallback(
     (id: string) => {
       setOwnChatId(id)
@@ -130,13 +229,15 @@ export function ChatPanel({
     },
     [onChatCreated],
   )
+  return { activeChatId: chatId ?? ownChatId, handleChatCreated }
+}
 
-  const { send, stop, retry, isLoading, error, inFlight } = useStreamingChat({
-    chatId: activeChatId,
-    modelId,
-    onChatCreated: handleChatCreated,
-  })
-
+/** Persisted messages, then the in-flight ones the server has not stored yet. */
+function useChatMessages(
+  activeChatId: string | null,
+  userId: string,
+  inFlight: ReturnType<typeof useStreamingChat>['inFlight'],
+): RenderMessage[] {
   const queryWhere = useMemo(
     () => ({ chatId: activeChatId ?? '__none__', userId }),
     [activeChatId, userId],
@@ -146,27 +247,32 @@ export function ChatPanel({
     orderBy: 'createdAt',
     orderDir: 'asc',
   })
-  const persisted = useMemo<RenderMessage[]>(
-    () => records.map((record) => ({
+  // Kept apart from the overlay: in-flight messages change on every streamed
+  // delta, and the persisted list should not be rebuilt for each one.
+  const { persisted, persistedIds } = useMemo(() => {
+    const list: RenderMessage[] = records.map((record) => ({
       id: record.recordId,
       role: record.data.role,
       content: record.data.content ?? '',
       parts: record.data.parts,
-    })),
-    [records],
-  )
-  const persistedIds = useMemo(
-    () => new Set(persisted.map((message) => message.id)),
-    [persisted],
-  )
-  const messages = useMemo<RenderMessage[]>(() => {
-    const overlay = inFlight.filter((message) => {
-      if (message.forChatId !== activeChatId) return false
-      if (persistedIds.has(message.id)) return false
-      return !message.serverId || !persistedIds.has(message.serverId)
-    })
+    }))
+    return { persisted: list, persistedIds: new Set(list.map((message) => message.id)) }
+  }, [records])
+  return useMemo(() => {
+    const overlay = inFlight.filter(
+      (message) =>
+        message.forChatId === activeChatId &&
+        !persistedIds.has(message.id) &&
+        !(message.serverId && persistedIds.has(message.serverId)),
+    )
     return [...persisted, ...overlay]
   }, [activeChatId, inFlight, persisted, persistedIds])
+}
+
+/** Follows new messages while the reader is near the bottom of the log. */
+function useStickToBottom(isLoading: boolean, messages: RenderMessage[]) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const stickToBottomRef = useRef(true)
 
   useEffect(() => {
     const element = scrollRef.current
@@ -188,10 +294,15 @@ export function ChatPanel({
     })
   }, [isLoading, messages])
 
+  return scrollRef
+}
+
+/** Grows the textarea with its content up to 200px; empty resets it. */
+function useAutosize(inputRef: RefObject<HTMLTextAreaElement | null>, value: string) {
   useEffect(() => {
     const element = inputRef.current
     if (!element) return
-    if (!input) {
+    if (!value) {
       element.style.height = ''
       return
     }
@@ -200,19 +311,70 @@ export function ChatPanel({
       element.style.height = `${Math.min(element.scrollHeight, 200)}px`
     })
     return () => cancelAnimationFrame(frame)
-  }, [input])
+  }, [inputRef, value])
+}
 
+function ChatError({
+  message,
+  onRetry,
+  padding,
+}: {
+  message: string
+  onRetry: () => void
+  padding: string
+}) {
+  return (
+    <div className={`mx-auto mb-2 w-full max-w-[44rem] ${padding}`} role="alert">
+      <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive">
+        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+        <div className="flex-1 text-[13px] leading-relaxed">{message}</div>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="rounded-md border border-destructive/30 px-2 py-0.5 text-[12px] font-medium transition-colors hover:bg-destructive/10"
+        >
+          Retry
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ChatComposer({
+  inputRef,
+  input,
+  onInputChange,
+  onSend,
+  onStop,
+  isLoading,
+  disabled,
+  padding,
+  model,
+}: {
+  inputRef: RefObject<HTMLTextAreaElement | null>
+  input: string
+  onInputChange: (value: string) => void
+  onSend: (content: string) => void
+  onStop: () => void
+  isLoading: boolean
+  disabled: boolean
+  padding: string
+  model: ReturnType<typeof useModelSelection>
+}) {
+  useAutosize(inputRef, input)
   const canSend = input.trim().length > 0 && !isLoading && !disabled
 
   function submit() {
     if (!canSend) return
     const content = input.trim()
-    setInput('')
-    void send(content)
+    onInputChange('')
+    onSend(content)
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     // Enter commits an active IME composition; it must not also send it.
+    // Safari reports the committing keydown with isComposing false but
+    // keyCode 229, so both are checked.
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
@@ -220,129 +382,61 @@ export function ChatPanel({
     }
   }
 
-  function selectPrompt(prompt: string) {
-    setInput(prompt)
-    inputRef.current?.focus()
-  }
-
-  function selectModel(id: string) {
-    setModelId(id)
-    try {
-      window.localStorage.setItem(MODEL_STORAGE_KEY, id)
-    } catch {
-      // Storage can be unavailable in privacy modes; selection still works.
-    }
-  }
-
-  const lastMessage = messages[messages.length - 1]
-  const streamingAssistantId =
-    isLoading && lastMessage?.role === 'assistant' ? lastMessage.id : null
-  const waitingForAssistant = isLoading && lastMessage?.role === 'user'
-  const horizontalPadding = compact ? 'px-4' : 'px-6'
-  const textSize = compact ? 'text-[13px]' : 'text-[14px]'
-  const turnGap = compact ? 'gap-6' : 'gap-8'
-
   return (
-    <div
-      className={`relative flex h-full min-h-0 flex-col bg-background text-foreground ${textSize} ${className ?? ''}`}
-    >
-      {header && <div className="shrink-0">{header}</div>}
-
-      <div
-        ref={scrollRef}
-        role="log"
-        aria-live="polite"
-        aria-atomic="false"
-        aria-label="Assistant conversation"
-        className={`min-h-0 flex-1 overflow-y-auto ${horizontalPadding} py-8`}
+    <div className={`shrink-0 border-t border-border/60 ${padding} pb-4 pt-3`}>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault()
+          submit()
+        }}
+        className="mx-auto w-full max-w-[44rem]"
       >
-        {messages.length === 0 ? (
-          <EmptyState prompts={emptyStatePrompts} onPick={selectPrompt} />
-        ) : (
-          <div className={`mx-auto flex max-w-[44rem] flex-col ${turnGap}`}>
-            {messages.map((message) => (
-              <MessageTurn
-                key={message.id}
-                role={message.role}
-                content={message.content}
-                parts={message.parts}
-                isStreaming={message.id === streamingAssistantId}
-              />
-            ))}
-            {waitingForAssistant && <ThinkingIndicator />}
-          </div>
-        )}
-      </div>
+        <div className="relative rounded-2xl border border-border bg-background transition-colors focus-within:border-foreground/25 focus-within:ring-4 focus-within:ring-foreground/[0.04]">
+          <textarea
+            ref={inputRef}
+            rows={1}
+            value={input}
+            onChange={(event) => onInputChange(event.target.value)}
+            onKeyDown={handleKeyDown}
+            disabled={disabled}
+            placeholder={disabled ? 'Creating chat…' : 'Message the assistant…'}
+            className="block w-full resize-none bg-transparent px-4 pt-3 pb-12 leading-[1.5] text-foreground placeholder:text-muted-foreground/60 outline-none focus-ring-none disabled:cursor-not-allowed"
+          />
 
-      {error && (
-        <div className={`mx-auto mb-2 w-full max-w-[44rem] ${horizontalPadding}`} role="alert">
-          <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div className="flex-1 text-[13px] leading-relaxed">{error.message}</div>
-            <button
-              type="button"
-              onClick={retry}
-              className="rounded-md border border-destructive/30 px-2 py-0.5 text-[12px] font-medium transition-colors hover:bg-destructive/10"
-            >
-              Retry
-            </button>
+          <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-between">
+            {model.grouped.length > 0 && model.modelId && model.selected ? (
+              <ModelPicker
+                grouped={model.grouped}
+                modelId={model.modelId}
+                label={model.selected.label}
+                onChange={model.selectModel}
+              />
+            ) : (
+              <span />
+            )}
+
+            {isLoading ? (
+              <button
+                type="button"
+                onClick={onStop}
+                aria-label="Stop generating"
+                className="pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full bg-foreground text-background transition-opacity hover:opacity-90"
+              >
+                <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!canSend}
+                aria-label="Send message"
+                className="pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full bg-primary text-primary-foreground transition-all hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground/60 disabled:cursor-not-allowed"
+              >
+                <ArrowUp className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
-      )}
-
-      <div className={`shrink-0 border-t border-border/60 ${horizontalPadding} pb-4 pt-3`}>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault()
-            submit()
-          }}
-          className="mx-auto w-full max-w-[44rem]"
-        >
-          <div className="relative rounded-2xl border border-border bg-background transition-colors focus-within:border-foreground/25 focus-within:ring-4 focus-within:ring-foreground/[0.04]">
-            <textarea
-              ref={inputRef}
-              rows={1}
-              value={input}
-              onChange={(event) => setInput(event.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={disabled}
-              placeholder={disabled ? 'Creating chat…' : 'Message the assistant…'}
-              className="block w-full resize-none bg-transparent px-4 pt-3 pb-12 leading-[1.5] text-foreground placeholder:text-muted-foreground/60 outline-none disabled:cursor-not-allowed"
-            />
-
-            <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-between">
-              {groupedModels.length > 0 && modelId && selectedModel ? (
-                <ModelPicker
-                  grouped={groupedModels}
-                  modelId={modelId}
-                  label={selectedModel.label}
-                  onChange={selectModel}
-                />
-              ) : <span />}
-
-              {isLoading ? (
-                <button
-                  type="button"
-                  onClick={stop}
-                  aria-label="Stop generating"
-                  className="pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full bg-foreground text-background transition-opacity hover:opacity-90"
-                >
-                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={!canSend}
-                  aria-label="Send message"
-                  className="pointer-events-auto inline-flex h-8 w-8 items-center justify-center rounded-full bg-primary text-primary-foreground transition-all hover:opacity-90 disabled:bg-muted disabled:text-muted-foreground/60 disabled:cursor-not-allowed"
-                >
-                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          </div>
-        </form>
-      </div>
+      </form>
     </div>
   )
 }

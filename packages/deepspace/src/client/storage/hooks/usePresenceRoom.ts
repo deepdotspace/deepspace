@@ -23,6 +23,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { getAuthToken } from '../../auth'
+import { createAppHold, withAppWaitFlag } from '../../platform/app-availability'
 import { useRecordAuth } from '../context'
 import { wsLog } from '../ws-log'
 import { MSG } from '@/shared/protocol/constants'
@@ -67,11 +68,14 @@ export function usePresenceRoom(scopeId: string): UsePresenceRoomResult {
     let alive = true
     let browserOnline = typeof navigator === 'undefined' || navigator.onLine
     let connecting = false
+    // Held by the dispatcher while the app is paused (platform/app-availability.ts).
+    const hold = createAppHold()
 
     const connect = async () => {
       if (!alive || !browserOnline || connecting) return
       if (ws?.readyState === WebSocket.CONNECTING || ws?.readyState === WebSocket.OPEN) return
       connecting = true
+      hold.stopWaiting()
 
       let token: string | null
       try {
@@ -84,6 +88,7 @@ export function usePresenceRoom(scopeId: string): UsePresenceRoomResult {
       const baseUrl = `${protocol}//${window.location.host}`
       const url = new URL(`/ws/presence/${encodeURIComponent(scopeId)}`, baseUrl)
       if (token) url.searchParams.set('token', token)
+      withAppWaitFlag(url)
 
       wsLog('connecting', `presence:${scopeId}`)
       const socket = new WebSocket(url.toString())
@@ -97,6 +102,12 @@ export function usePresenceRoom(scopeId: string): UsePresenceRoomResult {
       }
 
       socket.onmessage = (event) => {
+        if (hold.frame(event.data, (code) => socket.close(code))) {
+          wsLog('held', `presence:${scopeId}`)
+          wsRef.current = null
+          setConnected(false)
+          return
+        }
         dispatch<ServerMessage>(event.data, {
           [MSG.PRESENCE_SYNC]: (p) => {
             setPeers(p.peers as PresencePeerClient[])
@@ -118,13 +129,16 @@ export function usePresenceRoom(scopeId: string): UsePresenceRoomResult {
         })
       }
 
-      socket.onclose = () => {
+      socket.onclose = (event?: CloseEvent) => {
         if (ws !== socket) return
         wsLog('disconnected', `presence:${scopeId}`)
         ws = null
         wsRef.current = null
         setConnected(false)
-        if (alive && browserOnline) reconnectTimer = setTimeout(connect, 1000)
+        const after = hold.closed(event)
+        if (!alive || !browserOnline) return
+        if (after === 'wait') hold.wait(() => void connect())
+        else reconnectTimer = setTimeout(connect, after === 'now' ? 0 : 1000)
       }
 
       socket.onerror = () => socket.close()
@@ -148,6 +162,7 @@ export function usePresenceRoom(scopeId: string): UsePresenceRoomResult {
       wsLog('closing', `presence:${scopeId}`)
       alive = false
       if (reconnectTimer) clearTimeout(reconnectTimer)
+      hold.end()
       window.removeEventListener('offline', handleOffline)
       window.removeEventListener('online', handleOnline)
       if (ws) {

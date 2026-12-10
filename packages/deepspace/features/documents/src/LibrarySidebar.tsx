@@ -168,7 +168,7 @@ function SidebarFolderRenameField({
         }
       }}
       data-testid={testId}
-      className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+      className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-[13px]"
       style={{
         borderColor: 'var(--documents-el-line)',
         backgroundColor: 'var(--documents-el-bg)',
@@ -215,8 +215,12 @@ export function LibrarySidebar({
   const [newFolderName, setNewFolderName] = useState('')
   const folderRenameBlurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const folderRenameSessionStartRef = useRef(0)
+  // The deferred blur commit runs after a timer, so it reads the latest
+  // callback; the ref is updated after render, never during it.
   const onCommitFolderRenameRef = useRef(onCommitRenameFolder)
-  onCommitFolderRenameRef.current = onCommitRenameFolder
+  useLayoutEffect(() => {
+    onCommitFolderRenameRef.current = onCommitRenameFolder
+  })
 
   const clearPendingFolderRename = useCallback(() => {
     if (folderRenameBlurTimerRef.current) clearTimeout(folderRenameBlurTimerRef.current)
@@ -433,7 +437,7 @@ export function LibrarySidebar({
                       }}
                       placeholder="Folder name"
                       data-testid="new-folder-input"
-                      className="w-full rounded-md border px-2 py-1.5 text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+                      className="w-full rounded-md border px-2 py-1.5 text-[13px]"
                       style={{
                         borderColor: 'var(--documents-el-line)',
                         backgroundColor: 'var(--documents-el-bg)',

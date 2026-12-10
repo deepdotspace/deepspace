@@ -1,7 +1,9 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { installStaleChunkRecovery } from '../../templates/base/src/stale-chunk-recovery'
+import * as migrationProtocol from '../../../deepspace/src/shared/protocol/app-migrations'
 
 describe('base scaffold static headers', () => {
   it('uses the Cloudflare static-assets header contract without constraining app integrations', () => {
@@ -91,6 +93,51 @@ describe('worker error handler', () => {
     )
     expect(worker).toContain("app.onError(workerErrorHandler('error'))")
     expect(worker).toMatch(/import \{[^}]*\bworkerErrorHandler\b[^}]*\} from 'deepspace\/worker'/)
+  })
+})
+
+describe('base scaffold lint directives', () => {
+  it('disables only rules the template lints, so dev never shows an unused-directive overlay', () => {
+    // The template's eslint.config.js enables react-hooks/rules-of-hooks and
+    // nothing else, and ESLint reports a directive for any other rule as
+    // unused. vite-plugin-checker turns that into a full-page overlay.
+    const root = fileURLToPath(new URL('../../templates/base/', import.meta.url))
+    const offenders: string[] = []
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === 'router.ts') continue
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) walk(path)
+        else if (/\.(ts|tsx|js|mjs)$/.test(entry.name) && entry.name !== 'eslint.config.js') {
+          for (const match of readFileSync(path, 'utf8').matchAll(/eslint-disable(?:-next-line|-line)?\s+([^\n*]*)/g)) {
+            const rules = match[1].split('--')[0].split(',').map((rule) => rule.trim()).filter(Boolean)
+            if (rules.length === 0 || rules.some((rule) => !rule.startsWith('react-hooks/')))
+              offenders.push(`${path.slice(root.length)}: ${match[0].trim()}`)
+          }
+        }
+      }
+    }
+    walk(root)
+    expect(offenders).toEqual([])
+  })
+})
+
+describe('base scaffold migration ledger', () => {
+  it('stamps every migration the CLI guides, so a fresh app has none pending', () => {
+    // A new scaffold already contains each change. Without its id here,
+    // `deepspace app update` would tell a fresh app to apply it again.
+    const guided = Object.entries(migrationProtocol)
+      .filter(([name, value]) => name.endsWith('_MIGRATION_ID') && typeof value === 'string')
+      .map(([, value]) => value as string)
+    const ledger = JSON.parse(
+      readFileSync(
+        fileURLToPath(new URL('../../templates/base/deepspace.migrations.json', import.meta.url)),
+        'utf8',
+      ),
+    ) as string[]
+    expect(guided.length).toBeGreaterThanOrEqual(13)
+    expect(guided.filter((id) => !ledger.includes(id))).toEqual([])
+    expect(new Set(ledger).size).toBe(ledger.length)
   })
 })
 
@@ -258,5 +305,69 @@ describe('base scaffold route loading', () => {
     failure({ preventDefault })
     expect(reload).not.toHaveBeenCalled()
     expect(preventDefault).not.toHaveBeenCalled()
+  })
+})
+
+describe('base scaffold focus ring', () => {
+  it('uses the SDK focus ring: deepspace/focus.css and installFocusSource from deepspace/focus', () => {
+    const base = (path: string) => readFileSync(fileURLToPath(new URL(`../../templates/base/src/${path}`, import.meta.url)), 'utf8')
+    const styles = base('styles.css')
+    // After the theme, whose --color-ring and --color-background it reads.
+    expect(styles.indexOf('@import "deepspace/focus.css";')).toBeGreaterThan(styles.indexOf('@import "./themes.css";'))
+    expect(styles).not.toMatch(/@custom-variant focus-ring|outline-offset/)
+    expect(base('main.tsx')).toContain("import { installFocusSource } from 'deepspace/focus'")
+  })
+
+  it('leaves the ring to the SDK: only Checkbox and Switch move it (2px outside), and no outline-none leaves the band', () => {
+    const roots = ['../../templates/', '../../../deepspace/features/'].map((path) => fileURLToPath(new URL(path, import.meta.url)))
+    const sources = roots.flatMap((root) =>
+      (readdirSync(root, { recursive: true }) as string[])
+        .filter((file) => file.endsWith('.tsx') && !file.includes('node_modules'))
+        .map((file) => join(root, file)),
+    )
+    expect(sources.length).toBeGreaterThan(20)
+    const movesRing: string[] = []
+    for (const file of sources) {
+      const source = readFileSync(file, 'utf8')
+      // A second ring of its own doubles the SDK's, and outside it is clipped by overflow-hidden parents.
+      expect(source, file).not.toMatch(/(?<![\w-])(focus|focus-visible):(ring|outline)/)
+      if (source.includes('focus-ring:outline-offset-2')) movesRing.push(file.split('/').at(-1)!)
+      // outline-none alone leaves the band: opting out is focus-ring-none.
+      for (const line of source.split('\n')) {
+        if (/(?<![\w:-])outline-none(?![\w-])/.test(line)) expect(line, file).toContain('focus-ring-none')
+      }
+    }
+    // Too small for the inset band; an overflow-hidden parent with no room around them clips their ring.
+    expect(movesRing.sort()).toEqual(['Checkbox.tsx', 'Switch.tsx'])
+  })
+
+  it('keeps every theme’s ring visible: ring against background, background against fills', () => {
+    const tokens = (css: string) =>
+      Object.fromEntries([...css.matchAll(/--color-(background|primary|destructive|ring):\s*(#[0-9a-f]{6})/gi)].map((m) => [m[1], m[2]]))
+    const luminance = (hex: string) => {
+      const [r, g, b] = [1, 3, 5].map((i) => {
+        const c = parseInt(hex.slice(i, i + 2), 16) / 255
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+      })
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    const contrast = (a: string, b: string) => {
+      const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+      return (hi + 0.05) / (lo + 0.05)
+    }
+    const styles = readFileSync(fileURLToPath(new URL('../../templates/base/src/styles.css', import.meta.url)), 'utf8')
+    const themes = readFileSync(fileURLToPath(new URL('../../templates/base/src/themes.css', import.meta.url)), 'utf8')
+    const slate = tokens(styles.slice(styles.indexOf('@theme {'), styles.indexOf('}', styles.indexOf('@theme {'))))
+    // Each theme block on its own, over the slate defaults it inherits.
+    const blocks = Object.fromEntries(
+      [...themes.matchAll(/\[data-theme="([^"]+)"\]\s*\{([^}]*)\}/g)].map((m) => [m[1], { ...slate, ...tokens(m[2]) }]),
+    )
+    expect(Object.keys(blocks)).toContain('paper')
+    for (const [name, theme] of Object.entries({ slate, ...blocks })) {
+      expect(Object.keys(theme).sort(), name).toEqual(['background', 'destructive', 'primary', 'ring'])
+      expect(contrast(theme.ring, theme.background), `${name} ring`).toBeGreaterThanOrEqual(3)
+      expect(contrast(theme.background, theme.primary), `${name} primary`).toBeGreaterThanOrEqual(3)
+      expect(contrast(theme.background, theme.destructive), `${name} destructive`).toBeGreaterThanOrEqual(3)
+    }
   })
 })

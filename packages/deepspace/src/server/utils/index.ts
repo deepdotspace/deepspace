@@ -20,7 +20,17 @@ export {
   type ActionToolsEnv,
   type CreateActionToolsOptions,
 } from './action-tools'
-export { type CronContext, buildCronContext } from './cron'
+export {
+  callIntegration,
+  integrationConfig,
+  integrationHeaders,
+  type AppIntegrationConfig,
+  type AppIntegrations,
+  type CallIntegrationOptions,
+  type IntegrationBilling,
+  type IntegrationCallEnv,
+} from './integration-calls'
+export { type CronContext, buildCronContext, CronToolError } from './cron'
 export { integrationPath, splitIntegrationEndpoint } from './integration-path'
 export { resolveAppMembership, resolveAppRole, type AppMembership } from './app-role'
 export { createDeepSpaceAI, type DeepSpaceAIEnv, type DeepSpaceAIOptions } from './ai'
@@ -86,3 +96,4 @@ export * from './chat-history'
 export { meterUsage, meterAi, meterVectorize, COST_RATES, priceBindingUsageEvent } from './metering'
 export * from './knowledge-base'
 export { runMigrations, type RunMigrationsResult } from './d1-migrations'
+export * from './yjs-documents'

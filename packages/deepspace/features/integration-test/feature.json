@@ -18,7 +18,9 @@
     "path": "/integration-test",
     "protected": false
   },
-  "instructions": [],
+  "instructions": [
+    "The browser integration proxy only reaches integrations listed in src/integrations.ts. Add `'*': { billing: 'developer' }` there so this tester can call every integration (internal/test apps only)."
+  ],
   "patterns": [],
   "internal": true
 }

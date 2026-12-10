@@ -137,8 +137,9 @@ export function matchesWhereValue(
  * values are compared as they would be stored. Reads decode a boolean to
  * `true`/`false`, but code written while they returned 1/0 still sends
  * those; both spellings store the same byte, so neither is a change for
- * `writableFields`, `immutable` or a `timestampTrigger`. Without a column
- * (a key the schema does not define) it is plain equality.
+ * `writableFields`, `immutable`, a `timestampTrigger` or an `ifMatch`. JSON
+ * values match regardless of key order. Without a column (a key the schema
+ * does not define) it is plain equality.
  */
 export function sameStoredValue(
   next: unknown,
@@ -147,10 +148,30 @@ export function sameStoredValue(
 ): boolean {
   if (next === current) return true
   if (!col) return false
-  return (
-    coerceValue(next, col.storage, col.interpretation) ===
-    coerceValue(current, col.storage, col.interpretation)
-  )
+  return storedForm(next, col) === storedForm(current, col)
+}
+
+function storedForm(value: unknown, col: ResolvedColumn): unknown {
+  const stored = coerceValue(value, col.storage, col.interpretation)
+  if (col.interpretation.kind !== 'json' || typeof stored !== 'string') return stored
+  try {
+    return canonicalJson(JSON.parse(stored))
+  } catch {
+    return stored
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const entries = Object.keys(value)
+      .sort()
+      .map(
+        (key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`,
+      )
+    return `{${entries.join(',')}}`
+  }
+  return JSON.stringify(value) ?? 'null'
 }
 
 export function dataToColumnValues(
@@ -176,62 +197,62 @@ export function coerceValue(
   interpretation: ColumnInterpretation,
 ): unknown {
   if (value === null || value === undefined) return null
-  // An empty string is a value on a text column, not an absence. Folding it
-  // into NULL destroyed it on the way in — `rowToData` then dropped the key on
-  // the way out — so a field written as `''` read back `undefined` and a
-  // `column.default = ''` never materialized at all (it is applied at create
-  // and was coerced away one line later). A `number` column has nothing to
-  // store for `''`, so there it stays NULL.
+  // An empty string is a value on a text column, not an absence (folding it
+  // into NULL lost a field written as `''` and a `column.default = ''`). A
+  // `number` column has nothing to store for it, so there it is NULL.
   if (value === '') return storage === 'text' ? '' : null
+  return storage === 'text' ? coerceText(value, interpretation) : coerceNumber(value, interpretation)
+}
 
-  if (storage === 'text') {
-    if (interpretation.kind === 'json') {
-      if (typeof value === 'string') return value
-      try {
-        return JSON.stringify(value)
-      } catch {
-        return null
-      }
-    }
-    return typeof value === 'string' ? value : String(value)
+function coerceText(value: unknown, interpretation: ColumnInterpretation): unknown {
+  if (typeof value === 'string') return value
+  if (interpretation.kind !== 'json') return String(value)
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return null
   }
+}
 
+/**
+ * A number column's value. Strings are read per interpretation (a boolean
+ * word, a percentage, a currency amount, a date); one that doesn't parse is
+ * stored as given, so nothing the caller sent is silently lost.
+ */
+function coerceNumber(value: unknown, interpretation: ColumnInterpretation): unknown {
   if (typeof value === 'number') return isFinite(value) ? value : null
   if (typeof value === 'boolean') return value ? 1 : 0
   if (typeof value !== 'string') return String(value)
+  const text = value.trim()
+  const parse = Object.hasOwn(NUMBER_PARSERS, interpretation.kind) ? NUMBER_PARSERS[interpretation.kind] : undefined
+  return parse?.(text) ?? parseLooseNumber(text) ?? text
+}
 
-  const s = value.trim()
+const BOOLEAN_WORDS: Record<string, 0 | 1> = { true: 1, '1': 1, yes: 1, false: 0, '0': 0, no: 0 }
 
-  if (interpretation.kind === 'boolean') {
-    const lower = s.toLowerCase()
-    if (lower === 'true' || lower === '1' || lower === 'yes') return 1
-    if (lower === 'false' || lower === '0' || lower === 'no') return 0
-    return s
-  }
+/** Per-interpretation readings of a string; undefined falls through to a plain number, then the string itself. */
+const NUMBER_PARSERS: Partial<Record<ColumnInterpretation['kind'], (text: string) => unknown>> = {
+  boolean: (text) => (Object.hasOwn(BOOLEAN_WORDS, text.toLowerCase()) ? BOOLEAN_WORDS[text.toLowerCase()] : text),
+  percent: (text) => {
+    const match = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(text)
+    return match ? parseFloat(match[1]) / 100 : undefined
+  },
+  currency: (text) => {
+    const amount = parseFloat(text.replace(/[^0-9.-]/g, ''))
+    return isNaN(amount) ? text : amount
+  },
+  date: parseDateSeconds,
+  datetime: parseDateSeconds,
+}
 
-  if (interpretation.kind === 'percent') {
-    const m = s.match(/^(-?\d+(?:\.\d+)?)\s*%$/)
-    if (m) return parseFloat(m[1]) / 100
-  }
+function parseDateSeconds(text: string): unknown {
+  const date = new Date(text)
+  return isNaN(date.getTime()) ? text : epochSeconds(date)
+}
 
-  if (interpretation.kind === 'currency') {
-    const cleaned = s.replace(/[^0-9.-]/g, '')
-    const n = parseFloat(cleaned)
-    if (!isNaN(n)) return n
-    return s
-  }
-
-  if (interpretation.kind === 'date' || interpretation.kind === 'datetime') {
-    const d = new Date(s)
-    if (!isNaN(d.getTime())) return epochSeconds(d)
-    return s
-  }
-
-  const cleaned = s.replace(/[$€£¥,\s]/g, '')
-  const n = parseFloat(cleaned)
-  if (!isNaN(n) && isFinite(n)) return n
-
-  return s
+function parseLooseNumber(text: string): number | undefined {
+  const n = parseFloat(text.replace(/[$€£¥,\s]/g, ''))
+  return !isNaN(n) && isFinite(n) ? n : undefined
 }
 
 /** Canonical numeric representation for date/datetime storage and triggers. */
@@ -330,46 +351,43 @@ function passesVisibilityCheck(
   return record.data[schema.visibilityField.field] === schema.visibilityField.value
 }
 
+type RecordForPermission = { data: Record<string, unknown>; createdBy: string; recordId?: string }
+type Grant = (schema: CollectionSchema, record: RecordForPermission, userId: string, ctx: PermissionContext) => boolean
+
+const owns: Grant = (schema, record, userId) => isOwner(schema, record, userId)
+const collaborates: Grant = (schema, record, userId) => isCollaborator(schema, record, userId)
+const isVisible: Grant = (schema, record) => passesVisibilityCheck(schema, record)
+const inTeam: Grant = (schema, record, userId, ctx) => {
+  const teamId = schema.teamField ? record.data[schema.teamField] : undefined
+  return Boolean(userId) && typeof teamId === 'string' && ctx.isTeamMember(teamId, userId)
+}
+const unclaimed: Grant = (schema, record) => Boolean(schema.ownerField) && !record.data[schema.ownerField!]
+const anyOf =
+  (...grants: Grant[]): Grant =>
+  (...args) =>
+    grants.some((grant) => grant(...args))
+
+/** Who each permission level admits, beyond plain `true` and `false`. */
+const LEVEL_GRANTS: Record<Exclude<PermissionLevel, boolean>, Grant> = {
+  own: owns,
+  'unclaimed-or-own': anyOf(unclaimed, owns),
+  collaborator: anyOf(owns, collaborates),
+  team: anyOf(owns, collaborates, inTeam),
+  access: anyOf(owns, collaborates, inTeam),
+  published: anyOf(owns, isVisible),
+  shared: anyOf(owns, collaborates, isVisible),
+}
+
 function checkPermissionLevel(
   level: PermissionLevel,
   schema: CollectionSchema,
-  record: { data: Record<string, unknown>; createdBy: string; recordId?: string },
+  record: RecordForPermission,
   userId: string,
   ctx: PermissionContext = noopPermissionContext,
 ): boolean {
-  if (level === true) return true
-  if (level === false) return false
-  if (level === 'own') return isOwner(schema, record, userId)
-  if (level === 'unclaimed-or-own') {
-    if (schema.ownerField) {
-      const ownerVal = record.data[schema.ownerField]
-      if (!ownerVal || ownerVal === '') return true
-    }
-    return isOwner(schema, record, userId)
-  }
-  if (level === 'collaborator') {
-    return isOwner(schema, record, userId) || isCollaborator(schema, record, userId)
-  }
-  if (level === 'team' || level === 'access') {
-    if (isOwner(schema, record, userId)) return true
-    if (isCollaborator(schema, record, userId)) return true
-    if (schema.teamField) {
-      const teamId = record.data[schema.teamField]
-      if (userId && typeof teamId === 'string' && ctx.isTeamMember(teamId, userId)) return true
-    }
-    return false
-  }
-  if (level === 'published') {
-    return isOwner(schema, record, userId) || passesVisibilityCheck(schema, record)
-  }
-  if (level === 'shared') {
-    return (
-      isOwner(schema, record, userId) ||
-      isCollaborator(schema, record, userId) ||
-      passesVisibilityCheck(schema, record)
-    )
-  }
-  return false
+  if (typeof level === 'boolean') return level
+  const grant = Object.hasOwn(LEVEL_GRANTS, level) ? LEVEL_GRANTS[level] : undefined
+  return grant ? grant(schema, record, userId, ctx) : false
 }
 
 export function canRead(
@@ -406,18 +424,33 @@ export function canDelete(
   return checkPermissionLevel(getRolePermissions(schema, role).delete, schema, record, userId, ctx)
 }
 
-/** Check if a caller-supplied field write violates writableFields restrictions. */
+/**
+ * Who writes a change, for `checkFieldPermissions`: the record it changes
+ * decides the writer's relationship (relationship-keyed `writableFields`),
+ * and a value resent as stored is not a modification, except for a `blind`
+ * writer, who may update the record but not read it: whether a guess matched
+ * the stored value must not decide the answer.
+ */
+export interface FieldWriter {
+  /** The stored record an update changes; absent for a create. */
+  existing?: { data: Record<string, unknown>; createdBy: string }
+  userId?: string
+  blind?: boolean
+}
+
+/**
+ * Check if a caller-supplied field write violates writableFields restrictions.
+ */
 export function checkFieldPermissions(
   schema: CollectionSchema,
   role: string,
   newData: Record<string, unknown>,
-  existing?: { data: Record<string, unknown>; createdBy: string },
-  userId = '',
+  { existing, userId = '', blind = false }: FieldWriter = {},
 ): string | null {
   const perms = getRolePermissions(schema, role)
   if (!perms.writableFields) return null // no restrictions
 
-  const existingData = existing?.data
+  const existingData = blind ? undefined : existing?.data
   const columns = existingData ? (schema.columns ?? []).map(resolveColumn) : []
   let allowedFields: Set<string>
   let as = ''

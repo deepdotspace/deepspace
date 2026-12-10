@@ -92,13 +92,14 @@ export async function verifyJwt(
       throw new Error('JWT verification succeeded but subject claim is missing')
     }
 
-    // Sessions carry no scope; a machine credential is accepted only where
-    // the caller opted in (see JwtVerifierConfig.acceptScope).
-    if (
-      claims.scope !== undefined &&
-      (typeof claims.scope !== 'string' || !config.acceptScope?.(claims.scope))
-    ) {
-      throw new Error(`Token scope ${JSON.stringify(claims.scope)} is not accepted here`)
+    // Machine credentials carry a scope; sessions don't (see acceptScope).
+    if (claims.scope !== undefined && (typeof claims.scope !== 'string' || !config.acceptScope?.(claims.scope))) {
+      return {
+        result: null,
+        reason: 'scope_not_accepted',
+        error: new Error(`Token scope ${JSON.stringify(claims.scope)} is not accepted here`),
+        debug: decodeJwtPayload(token),
+      }
     }
 
     // Check authorized parties if configured
@@ -128,9 +129,9 @@ export async function verifyJwt(
 }
 
 /**
- * `acceptScope` for app tokens (`app:<appId>`): an app's APP_OWNER_JWT and an
- * agent's app runtime token. Only routes that serve app server code (billed
- * integration calls, the AI proxy) should accept them.
+ * `acceptScope` for app tokens: `app:<appId>`, the APP_OWNER_JWT and agent
+ * accounts' runtime tokens. A route that accepts them must also check that
+ * the scope names the token's own `app_name`.
  */
 export function isAppTokenScope(scope: string): boolean {
   return scope.startsWith('app:')

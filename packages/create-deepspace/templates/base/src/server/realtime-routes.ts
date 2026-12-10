@@ -8,7 +8,7 @@
  */
 
 import type { Context, Hono } from 'hono'
-import { authenticatedRoomRequest, resolveAppRole, verifyJwt } from 'deepspace/worker'
+import { authenticatedRoomRequest, resolveAppRole, verifyJwt, yjsDocumentDeletedResponse } from 'deepspace/worker'
 import type { JwtVerifierConfig, VerifyResult } from 'deepspace/worker'
 import type { AppContext, Env } from '../../worker.js'
 
@@ -53,6 +53,7 @@ interface DocumentRecordForAccess {
 
 type DocumentAccessLookup =
   | { kind: 'found'; doc: DocumentRecordForAccess }
+  | { kind: 'missing' }
   | { kind: 'not-docs-room' }
   | { kind: 'error' }
 
@@ -85,15 +86,14 @@ async function getDocumentForAccess(env: Env, docId: string): Promise<DocumentAc
     )
     const json = (await res.json()) as {
       success?: boolean
-      error?: string
+      code?: string
       data?: { record?: { data?: DocumentRecordForAccess } }
     }
     if (json.success && json.data?.record?.data) {
       return { kind: 'found', doc: json.data.record.data }
     }
-    if (json.error?.startsWith('Schema not registered for collection: documents')) {
-      return { kind: 'not-docs-room' }
-    }
+    if (json.code === 'not_found') return { kind: 'missing' }
+    if (json.code === 'unknown_collection') return { kind: 'not-docs-room' }
     return { kind: 'error' }
   } catch {
     return { kind: 'error' }
@@ -104,9 +104,10 @@ async function resolveDocsYjsRole(
   env: Env,
   docId: string,
   userId: string,
-): Promise<DocsYjsRole | null> {
+): Promise<DocsYjsRole | 'missing' | null> {
   const lookup = await getDocumentForAccess(env, docId)
   if (lookup.kind === 'not-docs-room') return 'member'
+  if (lookup.kind === 'missing') return 'missing'
   if (lookup.kind === 'error') return null
   const { doc } = lookup
   if (doc.ownerId === userId || userId === env.OWNER_USER_ID) return 'admin'
@@ -134,6 +135,10 @@ export function registerRealtimeRoutes(app: Hono<AppContext>): void {
     if (!auth) return new Response('Unauthorized', { status: 401 })
 
     const role = await resolveDocsYjsRole(c.env, docId, auth.userId)
+    // No record: no document by this id (deleted, or never created). Say so in
+    // the way the client understands, so it stops reconnecting. This tells a
+    // signed-in caller who holds the id only whether it still names a document.
+    if (role === 'missing') return yjsDocumentDeletedResponse()
     if (!role) return new Response('Forbidden', { status: 403 })
 
     const roomRequest = authenticatedRoomRequest(c.req.raw, auth, { role })

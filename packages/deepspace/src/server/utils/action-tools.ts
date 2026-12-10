@@ -8,19 +8,13 @@
  * they could previously do only by copying the scaffold's private factory.
  */
 
-import { lookupOwn } from '../../shared/lookup-own'
-import { normalizeApiError } from '../../shared/api-error'
-import { apiWorkerFetch, type ApiWorkerEnv } from './proxies'
+import type { ActionResult, ActionTools, UpdateActionOptions } from './action-types'
+import { callIntegration, type AppIntegrations, type IntegrationCallEnv } from './integration-calls'
 import { splitIntegrationEndpoint } from './integration-path'
-import type { ActionResult, ActionTools } from './action-types'
 
-export interface ActionToolsEnv extends ApiWorkerEnv {
+export interface ActionToolsEnv extends IntegrationCallEnv {
   RECORD_ROOMS: DurableObjectNamespace
   DEEPSPACE_APP_ID: string
-  /** Bills developer-mode integrations. Injected at deploy; `.dev.vars` in dev. */
-  APP_OWNER_JWT?: string
-  /** Identifies the app to Composio's per-app connection namespace. */
-  APP_IDENTITY_TOKEN?: string
 }
 
 export interface CreateActionToolsOptions {
@@ -39,13 +33,13 @@ export interface CreateActionToolsOptions {
   callerJwt?: string
   /**
    * The app's integration billing config (`src/integrations.ts`). An
-   * integration not listed bills the app owner (`'developer'`). Required for
-   * `tools.integration`: without it the tools cannot tell an owner-billed
-   * integration from a user-billed one, so every integration call is refused
-   * (`code: 'integrations_config_required'`) rather than billed to the owner.
-   * Record tools do not need it.
+   * integration not listed bills as the `'*'` entry says, else the app owner
+   * (`'developer'`). Required for `tools.integration`: without it the tools
+   * cannot tell an owner-billed integration from a user-billed one, so every
+   * integration call is refused (`code: 'integrations_config_required'`)
+   * rather than billed to the owner. Record tools do not need it.
    */
-  integrations?: Record<string, { billing: 'developer' | 'user' }>
+  integrations?: AppIntegrations
   /**
    * Apply `userId`'s permissions — the schema's read, write and
    * `writableFields` rules for their role — to every record call, so a query
@@ -90,18 +84,9 @@ export function createActionTools(
     return res.json() as Promise<ActionResult<TData>>
   }
 
-  async function callIntegration<T>(endpoint: string, data?: unknown): Promise<ActionResult<T>> {
-    // "name/endpoint", both plain identifiers: anything else could reach
-    // another api-worker route carrying the owner's token.
-    const target = splitIntegrationEndpoint(endpoint)
-    if (!target) {
-      return {
-        success: false,
-        code: 'invalid_integration_endpoint',
-        error: `Integration endpoint ${JSON.stringify(endpoint)} must be "<integration>/<endpoint>"`,
-      }
-    }
-    if (!integrations) {
+  async function integration<T>(endpoint: string, data?: unknown): Promise<ActionResult<T>> {
+    // A malformed endpoint is refused as such (by callIntegration) first.
+    if (!integrations && splitIntegrationEndpoint(endpoint)) {
       return {
         success: false,
         code: 'integrations_config_required',
@@ -111,49 +96,8 @@ export function createActionTools(
           "`integrations` from 'src/integrations.ts'.",
       }
     }
-    const billing = lookupOwn(integrations, target.name)?.billing ?? 'developer'
-    // The api-worker bills the JWT subject: owner for developer mode, caller
-    // for user mode. It does not accept a client-supplied billing override.
-    const jwt = billing === 'developer' ? env.APP_OWNER_JWT : callerJwt
-    if (!jwt) {
-      return billing === 'developer'
-        ? {
-            success: false,
-            code: 'owner_token_missing',
-            error:
-              'env.APP_OWNER_JWT is not set, so a developer-billed integration has no one to bill. ' +
-              'Deployed apps receive it automatically; in dev, `deepspace dev start` writes it into .dev.vars.',
-          }
-        : {
-            success: false,
-            code: 'caller_token_required',
-            error:
-              `"${target.name}" is billed to the calling user, and these tools have no caller ` +
-              'token (callerJwt) — call it from the member\'s own request, or bill it to the owner.',
-          }
-    }
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${jwt}`,
-    }
-    // Composio files connections per app, so identify this app as the
-    // /api/integrations proxy does; otherwise a call looks for the user's
-    // connection in a different namespace. Pre-first-deploy there is no
-    // token: omit both and let the api-worker fail closed.
-    if (target.name === 'composio' && env.APP_IDENTITY_TOKEN) {
-      headers['x-app-identity-token'] = env.APP_IDENTITY_TOKEN
-      headers['x-app-id'] = env.DEEPSPACE_APP_ID
-    }
-    const res = await apiWorkerFetch(env, target.path, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(data ?? {}),
-    })
-    const payload = (await res.json()) as Record<string, unknown>
-    if (!res.ok || payload.success === false) {
-      return { success: false, ...normalizeApiError(res.status, payload) }
-    }
-    return payload as ActionResult<T>
+    // The same path checks, billing and app identity as the /api/integrations proxy.
+    return callIntegration<T>(env, endpoint, { integrations, callerJwt, body: data })
   }
 
   return {
@@ -168,19 +112,28 @@ export function createActionTools(
       })
     },
     update: (collection, recordId, data, updateOptions) =>
-      execTool('records.update', {
-        collection,
-        recordId,
-        data,
-        ...(updateOptions?.ifUpdatedAt === undefined ? {} : { ifUpdatedAt: updateOptions.ifUpdatedAt }),
-      }),
+      execTool('records.update', { collection, recordId, data, ...updatePreconditions(updateOptions) }),
     remove: (collection, recordId) => execTool('records.delete', { collection, recordId }),
     deleteWhere: (collection, where, limit) =>
       execTool('records.deleteWhere', { collection, where, limit }),
     get: (collection, recordId) => execTool('records.get', { collection, recordId }),
     query: (collection, queryOptions) => execTool('records.query', { collection, ...queryOptions }),
-    integration: callIntegration,
+    integration,
     registerUser: (registerOptions) => execTool('users.register', { ...registerOptions }),
     setRole: (targetUserId, role) => execTool('users.setRole', { userId: targetUserId, role }),
   }
+}
+
+/**
+ * The update's preconditions as sent to the room. A precondition the caller
+ * named is never dropped: `{ ifMatch: undefined }` (a field read from a
+ * missing record, say) goes as `null`, which the room refuses, instead of
+ * vanishing from the JSON and turning the write unconditional.
+ */
+export function updatePreconditions(options: UpdateActionOptions | undefined): Record<string, unknown> {
+  const sent: Record<string, unknown> = {}
+  if (!options) return sent
+  if (Object.hasOwn(options, 'ifUpdatedAt')) sent.ifUpdatedAt = options.ifUpdatedAt ?? null
+  if (Object.hasOwn(options, 'ifMatch')) sent.ifMatch = options.ifMatch ?? null
+  return sent
 }

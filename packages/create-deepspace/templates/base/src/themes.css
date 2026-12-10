@@ -10,6 +10,10 @@
  *   1. Add a `[data-theme="my-id"] { ... }` block overriding the shadcn
  *      tokens below. If the theme is light, include `color-scheme: light;`
  *      so native form controls (calendar icons, scrollbars) match.
+ *      Keep `--color-ring` at 3:1 or more against `--color-background`,
+ *      and `--color-background` at 3:1 or more against the fills
+ *      (`--color-primary`, `--color-destructive`): the focus ring is a ring
+ *      with a background-colored band inside it.
  *   2. Add an entry to `src/themes.ts` so it shows up in the typed catalog.
  *   3. Add the theme's --color-background to the first-paint <style> block
  *      in index.html so the pre-CSS frame matches (no white flash).

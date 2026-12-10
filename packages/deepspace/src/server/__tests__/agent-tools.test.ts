@@ -650,6 +650,33 @@ describe('agent tool routes', () => {
     }
   })
 
+  it('logs a thrown tool error with an id the caller can match', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const { env } = makeEnv()
+      const app = makeApp(env, {
+        buildTools: () => ({
+          run: tool({
+            inputSchema: z.object({}),
+            execute: (): { ok: true } => {
+              throw new Error('private detail')
+            },
+          }),
+        }),
+      })
+      const response = await app.request('https://app.test/_deepspace/agent/tools/run', { method: 'POST', body: JSON.stringify({ input: {} }) }, env)
+      const body = (await json(response)) as { error: string }
+      const id = /Error id ([0-9a-f]{8})/.exec(body.error)?.[1]
+      expect(id).toBeDefined()
+      expect(body.error).not.toContain('private detail')
+      const line = logged.mock.calls.map((c) => String(c[0])).find((l) => l.includes(id!))
+      expect(line).toContain('tool "run"')
+      expect(line).toContain('private detail')
+    } finally {
+      logged.mockRestore()
+    }
+  })
+
   it('rejects output that does not satisfy the output schema', async () => {
     const { env } = makeEnv()
     const app = makeApp(env, {

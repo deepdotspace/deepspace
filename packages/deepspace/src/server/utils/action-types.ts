@@ -61,7 +61,12 @@ export interface MutateActionData {
 
 /** Shape of the data field for `tools.create`/`update`: the record as written. */
 export interface WriteActionData<T = Record<string, unknown>> extends MutateActionData {
-  /** The stored record, including its new `updatedAt` for a later `ifUpdatedAt`. */
+  /**
+   * The stored record, including its new `updatedAt` for a later
+   * `ifUpdatedAt`. Tools created with `enforcePermissions` return it only to a
+   * member who may read the record: one who may update but not read it (the
+   * claim pattern) gets `recordId` alone.
+   */
   record: RecordResult & { data: T }
 }
 
@@ -87,6 +92,15 @@ export interface UpdateActionOptions {
    * that landed in between.
    */
   ifUpdatedAt?: string
+  /**
+   * Compare-and-set on fields: write only if every field in `ifMatch` still
+   * holds that value, checked and written in one step, so a job settles once
+   * or a balance read a moment ago is spent once. Values compare as stored
+   * (`false` matches 0, `null` matches an empty field, JSON ignores key
+   * order). A mismatch is refused with `code: 'conflict'` and
+   * `details.current`; `ifMatch` must name at least one schema field.
+   */
+  ifMatch?: Record<string, unknown>
 }
 
 export interface ActionTools {

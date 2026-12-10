@@ -32,7 +32,7 @@ import { ensureToken, loginAction } from '../auth'
 import { API_URL } from '../env'
 import { ApiError, fetchIntegrationCatalog, isTransientFailure } from '../lib/api'
 import { retryTransient } from '../lib/fetch-retry'
-import { cliAction, defineDeepspaceCommand, Refusal, type CommandResult } from '../lib/command'
+import { cliAction, defineDeepspaceCommand, oneSpelling, Refusal, type CommandResult } from '../lib/command'
 import { normalizeApiError } from '../../shared/api-error'
 import { readStreamText } from '../lib/stdio'
 
@@ -149,7 +149,10 @@ function parseTimeout(raw: unknown): number | undefined {
  */
 async function resolveBody(opts: { body?: string; bodyFile?: string }): Promise<string> {
   if (opts.body != null && opts.bodyFile != null) {
-    throw new Refusal('Pass either --body or --body-file, not both.', 'conflicting_body_args')
+    throw new Refusal(
+      'Pass the body inline (--body or --input) or from a file (--body-file or --input-file), not both.',
+      'conflicting_body_args',
+    )
   }
 
   let raw: string
@@ -517,59 +520,81 @@ async function runInfo(args: InfoArgs): Promise<CommandResult> {
 export async function runInvoke(args: InvokeArgs): Promise<CommandResult> {
   const { integration, endpoint } = parseTarget(args.target)
   const body = await resolveBody({ body: args.body, bodyFile: args.bodyFile })
-  const timeoutMs = args.timeout ?? DEFAULT_TIMEOUT_MS
+  const label = `${integration}/${endpoint}`
 
-  // FEAT-13: this fires a PAID call billed to the logged-in user. Without
-  // `--yes` the price is looked up first (an unknown endpoint is left to the
-  // POST, which reports it); a catalog that cannot be read is a refusal from
-  // fetchCatalog, never a silent spend. Interactive means BOTH streams are
-  // TTYs: p.confirm reads stdin and draws to stdout, so a piped stdin (e.g.
-  // `echo {} | … --body-file -`) must never reach the prompt — it would hang.
-  if (!args.yes) {
-    const info = requireEndpoint(await fetchCatalog({ summary: true }), integration, endpoint)
-    const gate = costGate({
-      json: !!args.json,
-      interactive: isInteractive(process.stdin, process.stdout),
-      baseCost: info.billing.baseCost,
-    })
-    if (gate !== 'proceed') {
-      const price = priceLabel(info.billing)
-      if (gate === 'refuse') {
-        throw new Refusal(
-          `${integration}/${endpoint} is billed to your account: ${price}. Pass --yes to confirm the spend (no call was made).`,
-          'cost_confirmation_required',
-        )
-      }
-      const ok = await p.confirm({
-        message: `${integration}/${endpoint} is billed to your account: ${price}. Continue?`,
-        initialValue: false,
-      })
-      if (p.isCancel(ok) || !ok) {
-        p.cancel('Cancelled — no call made.')
-        // Declining a paid call is a success, not a refusal: nothing was
-        // billed and there is nothing to retry.
-        return { data: { cancelled: true, integration, endpoint } }
-      }
-    }
+  // Declining a paid call is a success, not a refusal: nothing was billed
+  // and there is nothing to retry.
+  if (!args.yes && (await declinedSpend(args, integration, endpoint))) {
+    return { data: { cancelled: true, integration, endpoint } }
   }
 
   // Uncaught on purpose: ensureToken's refusal already carries the code and
   // login action, and re-tagging would mislabel a coded `network_error`
   // transport failure as a logout.
   const jwt = await ensureToken()
+  const startedAt = Date.now()
+  const res = await postIntegration(
+    `${API_URL}/api/integrations/${integration}/${endpoint}`,
+    jwt,
+    body,
+    args.timeout ?? DEFAULT_TIMEOUT_MS,
+  )
+  const elapsed = Date.now() - startedAt
+  const payload = await readPayload(res)
+  if (payload.success === false || !res.ok) {
+    throw invokeRefusal(`${label} (${res.status}, ${elapsed}ms)`, res.status, payload)
+  }
 
+  if (!args.json) {
+    console.log(JSON.stringify('data' in payload ? payload.data : payload, null, 2))
+    console.error(`\n✓ ${label} (${elapsed}ms)`)
+  }
+  // The server payload is the machine result, but it is NOT an envelope —
+  // hand it to the runtime as `data` so it goes out as `{ ok, …payload }`
+  // like every other command instead of passing through unnormalized.
+  return { data: payload }
+}
+
+/**
+ * FEAT-13: an invoke fires a PAID call billed to the logged-in user. Without
+ * `--yes` the price is looked up first (an unknown endpoint is left to the
+ * POST, which reports it); a catalog that cannot be read is a refusal from
+ * fetchCatalog, never a silent spend. Interactive means BOTH streams are
+ * TTYs: p.confirm reads stdin and draws to stdout, so a piped stdin (e.g.
+ * `echo {} | … --body-file -`) must never reach the prompt — it would hang.
+ * True when the user declined.
+ */
+async function declinedSpend(args: InvokeArgs, integration: string, endpoint: string): Promise<boolean> {
+  const info = requireEndpoint(await fetchCatalog({ summary: true }), integration, endpoint)
+  const gate = costGate({
+    json: !!args.json,
+    interactive: isInteractive(process.stdin, process.stdout),
+    baseCost: info.billing.baseCost,
+  })
+  if (gate === 'proceed') return false
+  const price = priceLabel(info.billing)
+  if (gate === 'refuse') {
+    throw new Refusal(
+      `${integration}/${endpoint} is billed to your account: ${price}. Pass --yes to confirm the spend (no call was made).`,
+      'cost_confirmation_required',
+    )
+  }
+  const ok = await p.confirm({
+    message: `${integration}/${endpoint} is billed to your account: ${price}. Continue?`,
+    initialValue: false,
+  })
+  if (!p.isCancel(ok) && ok) return false
+  p.cancel('Cancelled — no call made.')
+  return true
+}
+
+async function postIntegration(url: string, jwt: string, body: string, timeoutMs: number): Promise<Response> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  const startedAt = Date.now()
-
-  let res: Response
   try {
-    res = await fetch(`${API_URL}/api/integrations/${integration}/${endpoint}`, {
+    return await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${jwt}`,
-      },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt}` },
       body,
       signal: controller.signal,
     })
@@ -584,54 +609,55 @@ export async function runInvoke(args: InvokeArgs): Promise<CommandResult> {
   } finally {
     clearTimeout(timer)
   }
+}
 
-  const elapsed = Date.now() - startedAt
-  let payload: Record<string, unknown>
-  try {
-    payload = (await res.json()) as Record<string, unknown>
-  } catch {
+const NOT_JSON = Symbol('not JSON')
+
+/**
+ * The response's JSON object. A refusal (non-2xx) whose JSON body is not an
+ * object reads as an empty envelope, so its status still maps to a code and
+ * an action (a 401 still says to log in). Non-JSON, or a 2xx whose body is
+ * `null` or an array, is an invalid response.
+ */
+async function readPayload(res: Response): Promise<Record<string, unknown>> {
+  const payload: unknown = await res.json().catch(() => NOT_JSON)
+  if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
+    return payload as Record<string, unknown>
+  }
+  if (payload === NOT_JSON) {
     throw new Refusal(`Request failed (${res.status}) with non-JSON response`, 'invalid_response')
   }
+  if (!res.ok) return {}
+  const shape = Array.isArray(payload) ? 'an array' : JSON.stringify(payload)
+  throw new Refusal(
+    `Request returned ${res.status} with ${shape} instead of a result object; it may still have been billed.`,
+    'invalid_response',
+  )
+}
 
-  const ok = payload?.success !== false && res.ok
-  if (ok) {
-    if (!args.json) {
-      const data = 'data' in payload ? payload.data : payload
-      console.log(JSON.stringify(data, null, 2))
-      console.error(`\n✓ ${integration}/${endpoint} (${elapsed}ms)`)
-    }
-    // The server payload is the machine result, but it is NOT an envelope —
-    // hand it to the runtime as `data` so it goes out as `{ ok, …payload }`
-    // like every other command instead of passing through unnormalized.
-    return { data: payload }
-  }
-
-  // Error path. The api-worker's envelope is { error: <machine slug>, message:
-  // <human>, ...details } — normalize it once so the human line carries the
-  // message (or a humanized slug), never the raw slug. The issue list is part
-  // of the message (the human line must carry every fact --json does) and
-  // rides along in the envelope via `extra`.
-  const norm = normalizeApiError(res.status, payload)
-  // No `✗` prefix: the runtime renders the failure marker, and it would read
-  // as `■ ✗ …` (and land in the `--json` `error` string) if we kept ours.
-  const lines = [`${integration}/${endpoint} (${res.status}, ${elapsed}ms): ${norm.error}`]
-  if (norm.issues) {
-    for (const issue of norm.issues) {
-      const path = issue.path?.length ? issue.path.join('.') : '(root)'
-      lines.push(`  - ${path}: ${issue.message}`)
-    }
-  }
-  // The server's own slug (the envelope's `error` field) so an agent branches
-  // on the same code the API returns; fall back to a stable generic one.
-  const code = norm.code ?? 'integration_call_failed'
-  // `error`/`message` would only restate the code + human line the runtime
-  // already renders.
+/**
+ * The api-worker's error envelope is { error: <machine slug>, message:
+ * <human>, ...details }, normalized once so the human line carries the
+ * message (or a humanized slug), never the raw slug. The issue list is part
+ * of the message (the human line must carry every fact --json does) and the
+ * rest of the envelope rides along in `extra`. No `✗` prefix: the runtime
+ * renders the failure marker, and it would read as `■ ✗ …` (and land in the
+ * `--json` `error` string) if we kept ours.
+ */
+function invokeRefusal(head: string, status: number, payload: Record<string, unknown>): Refusal {
+  const norm = normalizeApiError(status, payload)
+  const issues = (norm.issues ?? []).map(
+    (issue) => `  - ${issue.path?.length ? issue.path.join('.') : '(root)'}: ${issue.message}`,
+  )
+  // `error`/`message`/`code` would only restate what the runtime renders.
   const rest = { ...payload }
   delete rest.error
   delete rest.message
   delete rest.code
-  throw new Refusal(lines.join('\n'), code, {
-    ...(res.status === 401 ? { action: loginAction() } : {}),
+  // The server's own slug, so an agent branches on the same code the API
+  // returns; else a stable generic one.
+  return new Refusal([`${head}: ${norm.error}`, ...issues].join('\n'), norm.code ?? 'integration_call_failed', {
+    ...(status === 401 ? { action: loginAction() } : {}),
     extra: rest,
   })
 }
@@ -674,18 +700,16 @@ const invoke = defineDeepspaceCommand({
       description: "<integration>/<endpoint> (e.g. 'openai/chat-completion')",
       required: true,
     },
-    body: {
-      type: 'string',
-      alias: 'd',
-      description: 'Inline JSON body',
-      required: false,
-    },
+    body: { type: 'string', alias: 'd', description: 'Inline JSON body', required: false },
     'body-file': {
       type: 'string',
       alias: 'f',
       description: 'Read JSON body from file (use - for stdin)',
       required: false,
     },
+    // `agent invoke` spells these --input and --input-file; accept them too.
+    input: { type: 'string', description: 'Same as --body', required: false },
+    'input-file': { type: 'string', description: 'Same as --body-file', required: false },
     timeout: {
       type: 'string',
       description: 'Request timeout in milliseconds (default: 120000)',
@@ -702,8 +726,8 @@ const invoke = defineDeepspaceCommand({
   async run({ args }) {
     return runInvoke({
       target: args.target as string,
-      body: args.body as string | undefined,
-      bodyFile: args['body-file'] as string | undefined,
+      body: oneSpelling(args, 'body', 'input'),
+      bodyFile: oneSpelling(args, 'body-file', 'input-file'),
       json: args.json,
       timeout: parseTimeout(args.timeout),
       yes: Boolean(args.yes),

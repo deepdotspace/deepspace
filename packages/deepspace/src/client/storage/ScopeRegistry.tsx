@@ -24,6 +24,7 @@ export interface ScopeEntry {
   sendConfirmed: (
     msg: { type: string; payload: Record<string, unknown> },
     timeoutMs?: number,
+    waitForReadyMs?: number,
   ) => Promise<unknown>
   registerSubscription: (subscriptionId: string, queryKey: string) => void
   unregisterSubscription: (subscriptionId: string) => void

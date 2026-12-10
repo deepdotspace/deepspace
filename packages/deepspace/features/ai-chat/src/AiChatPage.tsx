@@ -571,7 +571,7 @@ function ChatHistoryRow({
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect() }
       }}
-      className={`group relative flex w-full shrink-0 cursor-pointer flex-col rounded-lg border border-transparent px-3 py-2 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-foreground/20 ${
+      className={`group relative flex w-full shrink-0 cursor-pointer flex-col rounded-lg border border-transparent px-3 py-2 transition-colors ${
         active
           ? 'border-border/60 bg-muted'
           : 'hover:border-border hover:bg-muted/60'
@@ -681,7 +681,7 @@ function ChatTitleBar({
             if (e.key === 'Enter') { e.preventDefault(); commit() }
             if (e.key === 'Escape') { setDraft(title); setEditing(false) }
           }}
-          className="block w-full bg-transparent text-[13px] font-medium text-foreground outline-none"
+          className="block w-full bg-transparent text-[13px] font-medium text-foreground outline-none focus-ring-none"
         />
       </div>
     )

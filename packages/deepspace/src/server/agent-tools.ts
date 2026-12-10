@@ -15,12 +15,14 @@ import {
   mcpResult,
   objectValue,
   parseRequest,
+  type JsonRpcId,
   CURRENT_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from '../shared/mcp-protocol'
 import type { VerifyResult } from './auth/types'
 import { DEFAULT_CONTEXT_CONFIG, boundToolResult, utf8ByteLength } from './utils/chat-context'
 import { BodyTooLargeError, readBoundedBodyText } from '../shared/bounded-body'
+import { loggableError } from '../shared/log-events'
 import {
   AGENT_TOOL_REQUEST_BODY_CAP,
   AGENT_TOOL_RESPONSE_BODY_CAP,
@@ -444,84 +446,113 @@ function findTool(tools: ToolSet, name: string): ServerExecutableTool | Response
   return tool
 }
 
+/** A step's value, or the response that ends the invocation. */
+type Step<T> = { value: T } | Response
+
 /** All transports invoke the same validator, implementation, and result budget. */
 async function invokeTool(
   tool: ServerExecutableTool,
   value: unknown,
   request: Request,
   resultCap = DEFAULT_CONTEXT_CONFIG.toolResultCap,
+  toolName = 'unknown',
 ): Promise<Response> {
-  let input = value
+  const input = await validateToolInput(tool, value)
+  if (input instanceof Response) return input
+  const output = await executeTool(tool, input.value, request.signal, toolName)
+  if (output instanceof Response) return output
+  const checked = await validateToolOutput(tool, output.value)
+  if (checked instanceof Response) return checked
+  return boundedToolResponse(tool, checked.value, resultCap)
+}
+
+async function validateToolInput(tool: ServerExecutableTool, input: unknown): Promise<Step<unknown>> {
   let schema: ReturnType<typeof asSchema>
   try {
     schema = asSchema(tool.inputSchema)
   } catch {
     return errorResponse(500, 'tool_configuration_error')
   }
+  const validation = schema.validate ?? publishedSchemaValidation(schema)
+  if (!validation) return { value: input }
   try {
-    const validation = schema.validate ?? publishedSchemaValidation(schema)
-    if (validation) {
-      const result = await validation(input)
-      if (!result.success) {
-        return errorResponse(400, 'invalid_tool_input', validationDetail(result.error))
-      }
-      // The PUBLISHED contract says `additionalProperties: false`, but
-      // zod's runtime default STRIPS unknown keys — so a typo'd argument
-      // validated and reported success under the defaults (2026-08-28
-      // agent-tools AX F2: `{"limitt":99}` succeeded silently). Refuse a
-      // key the validator DROPPED, named — runtime truth, so deliberately
-      // open schemas (`.passthrough()`, `.catchall()`) whose converted
-      // jsonSchema falsely reads closed keep their extra keys and pass.
-      // Gated on the published closed-ness so reshaping schemas
-      // (transforms) are exempt; the helper contains the lazy jsonSchema
-      // getter's possible throw (unrepresentable schemas enforce nothing).
-      const dropped = droppedTopLevelKeys(schema, input, result.value)
-      if (dropped.length > 0) {
-        return errorResponse(
-          400,
-          'invalid_tool_input',
-          `Unknown input field(s): ${dropped.join(', ')} — the tool's inputSchema lists the accepted fields.`,
-        )
-      }
-      input = result.value
+    const result = await validation(input)
+    if (!result.success) {
+      return errorResponse(400, 'invalid_tool_input', validationDetail(result.error))
     }
+    // The PUBLISHED contract says `additionalProperties: false`, but
+    // zod's runtime default STRIPS unknown keys — so a typo'd argument
+    // validated and reported success under the defaults (2026-08-28
+    // agent-tools AX F2: `{"limitt":99}` succeeded silently). Refuse a
+    // key the validator DROPPED, named — runtime truth, so deliberately
+    // open schemas (`.passthrough()`, `.catchall()`) whose converted
+    // jsonSchema falsely reads closed keep their extra keys and pass.
+    // Gated on the published closed-ness so reshaping schemas
+    // (transforms) are exempt; the helper contains the lazy jsonSchema
+    // getter's possible throw (unrepresentable schemas enforce nothing).
+    const dropped = droppedTopLevelKeys(schema, input, result.value)
+    if (dropped.length > 0) {
+      return errorResponse(
+        400,
+        'invalid_tool_input',
+        `Unknown input field(s): ${dropped.join(', ')} — the tool's inputSchema lists the accepted fields.`,
+      )
+    }
+    return { value: result.value }
   } catch (error) {
     return errorResponse(400, 'invalid_tool_input', validationDetail(error))
   }
+}
 
+async function executeTool(
+  tool: ServerExecutableTool,
+  input: unknown,
+  abortSignal: AbortSignal,
+  toolName: string,
+): Promise<Step<unknown>> {
   let output: unknown
   try {
     output = await tool.execute(input, {
       toolCallId: crypto.randomUUID(),
       messages: [],
-      abortSignal: request.signal,
+      abortSignal,
       context: undefined,
     })
   } catch (error) {
     if (error instanceof AgentToolError)
       return jsonResponse({ ok: false, code: error.code, error: error.message }, error.status)
-    return errorResponse(500, 'tool_execution_failed')
+    // The caller sees only an id (the message may carry internals); the
+    // worker log has the cause under the same id (`deepspace logs`, or the
+    // `deepspace dev` terminal). Throw `AgentToolError` to show a message.
+    const errorId = crypto.randomUUID().slice(0, 8)
+    console.error(`[agent-tools] tool "${toolName}" threw (error ${errorId}): ${loggableError(error)}`)
+    return errorResponse(
+      500,
+      'tool_execution_failed',
+      `Error id ${errorId} (the app's worker log has the cause; throw AgentToolError to return a message).`,
+    )
   }
   if (isAsyncIterable(output)) return errorResponse(500, 'invalid_tool_result')
-
   // Returned as an `ok: true` result, a refused write read as success to HTTP
   // callers, `agent invoke`, WebMCP and MCP (`isError: false`).
   const failure = failedToolResult(output)
   if (failure !== undefined) return errorResponse(422, 'tool_failed', failure)
+  return { value: output }
+}
 
+async function validateToolOutput(tool: ServerExecutableTool, output: unknown): Promise<Step<unknown>> {
+  if (!tool.outputSchema) return { value: output }
   try {
-    if (tool.outputSchema) {
-      const validation = asSchema(tool.outputSchema).validate
-      if (validation) {
-        const result = await validation(output)
-        if (!result.success) return errorResponse(500, 'invalid_tool_result')
-        output = result.value
-      }
-    }
+    const validate = asSchema(tool.outputSchema).validate
+    if (!validate) return { value: output }
+    const result = await validate(output)
+    return result.success ? { value: result.value } : errorResponse(500, 'invalid_tool_result')
   } catch {
     return errorResponse(500, 'invalid_tool_result')
   }
+}
 
+function boundedToolResponse(tool: ServerExecutableTool, output: unknown, resultCap: number): Response {
   // A side-effect-only tool legitimately returns undefined; its REST result
   // is null. Functions/symbols/cyclic values still refuse below.
   const result = output === undefined ? null : output
@@ -637,8 +668,57 @@ export function registerAgentToolTransports<AppEnv extends { Bindings: object }>
     const body = parseToolRequestBody(text)
     if (body === undefined) return errorResponse(400, 'invalid_json')
     if (body === null) return errorResponse(400, 'invalid_tool_input')
-    return invokeTool(tool, body.input, c.req.raw, options.resultCap)
+    return invokeTool(tool, body.input, c.req.raw, options.resultCap, c.req.param('name'))
   })
+  type McpCall = { id: JsonRpcId; params: Record<string, unknown>; tools: ToolSet; env: AppEnv['Bindings']; request: Request }
+  /** The MCP methods this server answers; anything else is "Method not found". */
+  const mcpMethods: Record<string, (call: McpCall) => Response | Promise<Response>> = {
+    initialize: ({ id, params, env }) => {
+      const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : ''
+      return mcpResult(id, {
+        protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : CURRENT_PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: { name: options.describe(env).name, version: '1.0.0' },
+      })
+    },
+    ping: ({ id }) => mcpResult(id, {}),
+    'tools/list': ({ id, params, tools }) => {
+      if (params.cursor !== undefined) return mcpError(id, -32602, 'This tool list has no cursor')
+      try {
+        // MCP output schemas must have an object root. Other AI SDK output
+        // shapes keep their HTTP schema and are returned as MCP text content.
+        const entries = metadata(tools)
+          .filter((entry) => objectValue(entry.inputSchema)?.type === 'object')
+          .map(({ outputSchema, ...entry }) => ({
+            ...entry,
+            ...(objectValue(outputSchema)?.type === 'object' ? { outputSchema } : {}),
+          }))
+        return mcpResult(id, { tools: entries })
+      } catch {
+        return mcpError(id, -32603, 'Tools are not configured correctly')
+      }
+    },
+    'tools/call': async ({ id, params, tools, request }) => {
+      if (typeof params.name !== 'string') return mcpError(id, -32602, 'A tool name is required')
+      if (params.arguments !== undefined && !objectValue(params.arguments)) {
+        return mcpError(id, -32602, 'MCP arguments must be an object')
+      }
+      const tool = findTool(tools, params.name)
+      const response =
+        tool instanceof Response
+          ? tool
+          : await invokeTool(tool, params.arguments ?? {}, request, options.resultCap, params.name)
+      const body = (await response.json()) as { ok: boolean; result?: unknown }
+      const value = body.ok ? body.result : body
+      // MCP structuredContent must be an object. Preserve the tool's own shape
+      // when it is one; primitive/array results remain exact in text content.
+      return mcpResult(id, {
+        content: [{ type: 'text', text: JSON.stringify(value) }],
+        ...(body.ok && objectValue(value) ? { structuredContent: value } : {}),
+        isError: !body.ok,
+      })
+    },
+  }
   // Stateless Streamable HTTP: JSON responses, no sessions, SSE or replay.
   app.post(`${base}/mcp`, async (c) => {
     const tools = await resolve(c.req.raw, c.env)
@@ -665,58 +745,10 @@ export function registerAgentToolTransports<AppEnv extends { Bindings: object }>
     if (id === undefined)
       return new Response(null, { status: 202, headers: { 'Cache-Control': 'no-store' } })
     const params = objectValue(request.params)
-    if (request.params !== undefined && !params)
-      return mcpError(id, -32602, 'MCP params must be an object')
-    if (request.method === 'initialize') {
-      const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : ''
-      return mcpResult(id, {
-        protocolVersion: SUPPORTED_PROTOCOL_VERSIONS.has(requested)
-          ? requested
-          : CURRENT_PROTOCOL_VERSION,
-        capabilities: { tools: {} },
-        serverInfo: { name: options.describe(c.env).name, version: '1.0.0' },
-      })
-    }
-    if (request.method === 'ping') return mcpResult(id, {})
-    if (request.method === 'tools/list') {
-      if (params?.cursor !== undefined) return mcpError(id, -32602, 'This tool list has no cursor')
-      try {
-        // MCP output schemas must have an object root. Other AI SDK output
-        // shapes keep their HTTP schema and are returned as MCP text content.
-        const entries = metadata(tools)
-          .filter((entry) => objectValue(entry.inputSchema)?.type === 'object')
-          .map(({ outputSchema, ...entry }) => ({
-            ...entry,
-            ...(objectValue(outputSchema)?.type === 'object' ? { outputSchema } : {}),
-          }))
-        return mcpResult(id, { tools: entries })
-      } catch {
-        return mcpError(id, -32603, 'Tools are not configured correctly')
-      }
-    }
-    if (request.method !== 'tools/call') return mcpError(id, -32601, 'Method not found')
-    if (typeof params?.name !== 'string') return mcpError(id, -32602, 'A tool name is required')
-    if (params.arguments !== undefined && !objectValue(params.arguments))
-      return mcpError(id, -32602, 'MCP arguments must be an object')
-    const tool = findTool(tools, params.name)
-    const response =
-      tool instanceof Response
-        ? tool
-        : await invokeTool(
-            tool,
-            params.arguments === undefined ? {} : params.arguments,
-            c.req.raw,
-            options.resultCap,
-          )
-    const body = (await response.json()) as { ok: boolean; result?: unknown }
-    const value = body.ok ? body.result : body
-    // MCP structuredContent must be an object. Preserve the tool's own shape
-    // when it is one; primitive/array results remain exact in text content.
-    return mcpResult(id, {
-      content: [{ type: 'text', text: JSON.stringify(value) }],
-      ...(body.ok && objectValue(value) ? { structuredContent: value } : {}),
-      isError: !body.ok,
-    })
+    if (request.params !== undefined && !params) return mcpError(id, -32602, 'MCP params must be an object')
+    const method = Object.hasOwn(mcpMethods, request.method) ? mcpMethods[request.method] : undefined
+    if (!method) return mcpError(id, -32601, 'Method not found')
+    return await method({ id, params: params ?? {}, tools, env: c.env, request: c.req.raw })
   })
   app.all(
     `${base}/mcp`,

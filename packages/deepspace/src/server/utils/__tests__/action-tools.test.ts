@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { createActionTools, type ActionToolsEnv } from '../action-tools'
+import { callIntegration, integrationConfig } from '../integration-calls'
 
 interface Captured {
   room: string
@@ -103,6 +104,20 @@ describe('createActionTools', () => {
     ])
   })
 
+  it('sends ifMatch, and never drops a precondition the caller named', async () => {
+    const { env, roomCalls } = makeEnv()
+    const tools = createActionTools(env, { userId: 'u' })
+    await tools.update('jobs', 'j1', { status: 'failed' }, { ifMatch: { status: 'running' } })
+    // A precondition read from a missing record must not become a plain update.
+    await tools.update('jobs', 'j1', { status: 'failed' }, { ifMatch: undefined })
+    await tools.update('jobs', 'j1', { status: 'failed' }, { ifUpdatedAt: undefined })
+    expect(roomCalls.map((c) => c.body.params)).toEqual([
+      { collection: 'jobs', recordId: 'j1', data: { status: 'failed' }, ifMatch: { status: 'running' } },
+      { collection: 'jobs', recordId: 'j1', data: { status: 'failed' }, ifMatch: null },
+      { collection: 'jobs', recordId: 'j1', data: { status: 'failed' }, ifUpdatedAt: null },
+    ])
+  })
+
   it('bills developer integrations to the owner and user integrations to the caller', async () => {
     const { env, apiCalls } = makeEnv()
     const integrations = { google: { billing: 'user' as const } }
@@ -114,6 +129,20 @@ describe('createActionTools', () => {
       'Bearer owner.jwt',
       'Bearer caller.jwt',
     ])
+  })
+
+  it("bills unlisted integrations the way the app's '*' entry says, with the app's identity", async () => {
+    const { env, apiCalls } = makeEnv({ APP_IDENTITY_TOKEN: 'identity' })
+    const tools = createActionTools(env, {
+      userId: 'u',
+      callerJwt: 'caller.jwt',
+      integrations: { '*': { billing: 'user' } },
+    })
+    await tools.integration('nasa/apod', { q: 1 })
+    expect(apiCalls[0].url).toBe('https://api-worker/api/integrations/nasa/apod')
+    expect(apiCalls[0].headers.authorization).toBe('Bearer caller.jwt')
+    expect(apiCalls[0].headers['x-app-identity-token']).toBe('identity')
+    expect(apiCalls[0].headers['x-app-id']).toBe('app_TEST')
   })
 
   it('refuses a user-billed integration without a caller token instead of billing the owner', async () => {
@@ -148,6 +177,30 @@ describe('createActionTools', () => {
     const { env, apiCalls } = makeEnv()
     const result = await createActionTools(env, { userId: 'u' }).integration('../api/users/me')
     expect(result).toMatchObject({ success: false, code: 'invalid_integration_endpoint' })
+    expect(apiCalls).toEqual([])
+  })
+})
+
+describe('callIntegration', () => {
+  it('resolves config from own keys, then the catch-all', () => {
+    const integrations = { google: { billing: 'user' as const }, '*': { billing: 'developer' as const } }
+    expect(integrationConfig(integrations, 'google')?.billing).toBe('user')
+    expect(integrationConfig(integrations, 'nasa')?.billing).toBe('developer')
+    expect(integrationConfig({}, 'constructor')).toBeUndefined()
+  })
+
+  it('returns a non-JSON upstream error as a failed result', async () => {
+    const { env } = makeEnv({
+      API_WORKER: { fetch: async () => new Response('Bad gateway', { status: 502 }) } as unknown as Fetcher,
+    })
+    const result = await callIntegration(env, 'fal/run-model')
+    expect(result).toMatchObject({ success: false, status: 502 })
+  })
+
+  it('names the missing owner token instead of sending "Bearer undefined"', async () => {
+    const { env, apiCalls } = makeEnv({ APP_OWNER_JWT: undefined })
+    const result = await callIntegration(env, 'fal/run-model')
+    expect(result).toMatchObject({ success: false, code: 'owner_token_missing' })
     expect(apiCalls).toEqual([])
   })
 })

@@ -32,7 +32,11 @@ export function setPlainProgress(enabled: boolean): void {
 // pipes, `tee`-ed output) `\r` does nothing and every frame becomes a new
 // line — a single long phase floods the log with thousands of repeats.
 // When stdout is not a TTY we fall back to one static line per phase.
-export function createSpinner(): Spinner {
+/** Shows nothing: progress for a run whose stdout is a JSON envelope. */
+const QUIET_SPINNER: Spinner = { start: () => {}, stop: () => {}, message: () => {} }
+
+export function createSpinner(options: { quiet?: boolean } = {}): Spinner {
+  if (options.quiet) return QUIET_SPINNER
   const impl: Spinner =
     !plainProgress && process.stdout.isTTY
       ? p.spinner()

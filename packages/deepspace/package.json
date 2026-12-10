@@ -1,6 +1,6 @@
 {
   "name": "deepspace",
-  "version": "0.45.0",
+  "version": "0.46.0",
   "engines": {
     "node": ">=22.15.0 <23 || >=24 <25 || >=26 <27"
   },
@@ -58,12 +58,19 @@
     "./documentation/react": {
       "types": "./dist/documentation-react.d.ts",
       "import": "./dist/documentation-react.js"
-    }
+    },
+    "./focus": {
+      "types": "./dist/focus.d.ts",
+      "import": "./dist/focus.js"
+    },
+    "./focus.css": "./focus.css"
   },
   "files": [
     "dist",
     "features",
     "CHANGELOG.md",
+    "PITFALLS.md",
+    "focus.css",
     "ios",
     "expo-module.config.json"
   ],
@@ -85,7 +92,7 @@
     "ai": "7.0.107",
     "better-auth": "1.7.14",
     "citty": "^0.2.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "^7.1.2",
     "esbuild": "^0.27.0",
     "highlight.js": "^11.11.1",
     "hono": "^4.13.7",
@@ -157,6 +164,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20241205.0",
     "@playwright/test": "^1.64.1",
+    "@tailwindcss/postcss": "4.2.2",
     "@types/better-sqlite3": "^7.6.12",
     "@types/cross-spawn": "^6.0.6",
     "@types/react": "^19.0.0",
@@ -167,8 +175,10 @@
     "framer-motion": "^12.38.0",
     "jsdom": "^29.1.1",
     "lucide-react": "^1.7.0",
+    "postcss": "8.5.26",
     "react-router-dom": "^7.1.0",
     "tailwind-merge": "^3.5.0",
+    "tailwindcss": "4.2.2",
     "tsup": "^8.3.0",
     "typescript": "^5.7.0",
     "vitest": "^4.1.0"

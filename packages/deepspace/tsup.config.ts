@@ -105,6 +105,14 @@ export default defineConfig([
     sourcemap: true,
   },
   {
+    // Its own entry: main.tsx calls it before any route loads, and importing
+    // it from the client index would put that index on the first page load.
+    entry: { focus: 'src/client/input/focus-source.ts' },
+    format: ['esm'],
+    dts: true,
+    sourcemap: true,
+  },
+  {
     // Public React primitives used by an app-owned documentation.tsx. These resolve
     // React from the target app and never enter the CLI bundle.
     entry: {

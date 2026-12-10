@@ -172,7 +172,7 @@ function UsersPanel({ users, currentUserId, onSetRole }: UsersPanelProps) {
                       value={user.role}
                       onChange={(e) => onSetRole(user.id, e.target.value)}
                       disabled={isCurrentUser}
-                      className="px-3 py-1.5 bg-transparent border border-border rounded-lg text-sm text-foreground focus:outline-none focus:ring-ring disabled:opacity-50"
+                      className="px-3 py-1.5 bg-transparent border border-border rounded-lg text-sm text-foreground disabled:opacity-50"
                     >
                       {Object.entries(ROLE_CONFIG).map(([role, config]) => (
                         <option key={role} value={role}>
@@ -238,14 +238,14 @@ function SettingsPanel({ toast }: SettingsPanelProps) {
             value={newKey}
             onChange={(e) => setNewKey(e.target.value)}
             placeholder="Key"
-            className="flex-1 px-3 py-2 bg-transparent border border-border rounded-lg text-sm text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring"
+            className="flex-1 px-3 py-2 bg-transparent border border-border rounded-lg text-sm text-foreground placeholder-muted-foreground"
           />
           <input
             type="text"
             value={newValue}
             onChange={(e) => setNewValue(e.target.value)}
             placeholder="Value"
-            className="flex-1 px-3 py-2 bg-transparent border border-border rounded-lg text-sm text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring"
+            className="flex-1 px-3 py-2 bg-transparent border border-border rounded-lg text-sm text-foreground placeholder-muted-foreground"
           />
           <Button onClick={handleCreate} disabled={!newKey.trim() || !newValue.trim()}>
             Add

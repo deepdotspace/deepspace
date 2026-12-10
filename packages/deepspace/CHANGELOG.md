@@ -1,5 +1,87 @@
 # deepspace
 
+## 0.46.0
+
+### Minor Changes
+
+- `deepspace app resume`, and `app usage`/`app list` show owed credits and paused apps
+- CLI and agents.
+  - `deepspace integrations invoke` and `deepspace agent invoke` accept each other's spelling of the JSON body (`--body`/`--body-file` and `--input`/`--input-file`); giving both spellings at once is refused as `conflicting_option` instead of one being dropped.
+  - `deepspace integrations invoke` reports a 2xx answer whose body is `null` or an array as `invalid_response` (the call may still have been billed) instead of crashing with a TypeError.
+  - `deepSpaceAgentErrorSummary` adds `hint=provider_region_blocked` or `hint=provider_refused` when a provider refuses by region or policy.
+  - `ResolvedDeepSpaceAgentModel` has `id`, the same catalog id `listDeepSpaceAgentModels` returns (`modelId` stays for existing callers).
+
+- Machine credentials: scoped tokens are refused as sessions, and an app's credentials can be rotated.
+  - A scope `verifyJwt` refuses now comes back as `reason: 'scope_not_accepted'` on the outcome, so a route can answer a named 403 instead of treating the token as invalid. The platform answers an app token on a route that doesn't take one with 403 `app_token_not_accepted`, and refuses it on integrations that act on a connected account (Google, Composio tool runs) unless the call is a Composio act-as (`callComposio(env, ..., { asUser })`).
+  - `deepspace app rotate-credentials` (owner or admin) revokes an app's machine credentials after a leak by starting a new credentials generation, an integer per app that starts at 0. Owner tokens carry the generation they were minted in and the identity token is derived from it (`<n>.<hmac>` after the first rotation), and both are accepted only in the current generation. The live app's integration and file calls fail until the owner's next `deepspace deploy` or `deepspace rollback`; a collaborator's deploy or rollback installs the new identity token but keeps the revoked owner token, and answers with an `owner_redeploy_required` warning. Accepting an ownership transfer starts a new generation too. `verifyAppIdentityToken` from `deepspace/worker` checks the MAC before reading the registry, so forged tokens never reach it.
+
+- Sockets wait on a paused app instead of retrying, and reconnect within about a minute of Resume; sockets to an undeployed app stop. New `useAppAvailability()` hook
+- Records: field compare-and-set, blind updates, and confirmed writes on page load.
+  - `records.update` takes `ifMatch` beside `ifUpdatedAt`: the update applies only if those fields still hold those values (compared as stored: `false` matches `0`, `null` an empty field, JSON ignores key order), checked and written in one step. A mismatch is refused with `code: 'conflict'`, as a stale `ifUpdatedAt` is, plus `details.current` for a caller who may read the record. Server actions and cron pass it as an update option (`tools.update(collection, id, data, { ifMatch })`), agent tools as a `records.update` parameter. A precondition named but undefined (`{ ifMatch: undefined }`) is refused instead of dropped, so it can't turn into an unconditional write. Failed `ToolResult`s may carry `details`, and `ToolErrorCode` names every refusal code; a failed cron record tool throws `CronToolError` with its `code` and `details`.
+  - A role that may update a record but not read it (the claim pattern) still can, blind: the answer carries only the record id, `ifMatch` and `ifUpdatedAt` need read access, and any refusal after the permission check is one constant `UPDATE REFUSED` message, so no answer depends on a stored value the caller can't see (a duplicate under `uniqueOn` used to print the stored values). An update of a missing record and of one the caller may neither update nor read get the same `not_found` answer. Resending a field's stored value is not a change, compared as stored.
+  - `createConfirmed`, `putConfirmed` and `removeConfirmed` take `{ waitForReady }` (`true` for 10 seconds, or milliseconds) to wait for the room's first connection instead of rejecting with `not_ready`. A waiting write belongs to the user and room it was made for: it moves to a new connection for the same pair, and is cancelled (`WriteCancelledError`) when either changes or the scope unmounts. `ConfirmedWriteOptions` is exported.
+  - Record sockets reconnect with jittered backoff that resets only once a connection has stayed up for 10 seconds, so a room that accepts and drops a socket is not retried every second; write request ids come from `crypto.randomUUID()`.
+  - A RecordRoom Yjs field whose change can't be stored is dropped and reloaded instead of relayed, and `yjs.setText` reports the failure.
+
+- Room handler signatures, refusal codes, and agent tool errors.
+  - Breaking for code that calls the room handlers from `deepspace/server` directly (apps built on `RecordRoom` are unaffected): the positional caller arguments are one object. `putRecord(ctx, caller, write)` takes a `RecordCaller` (`{ userId, role, rbac }`) and a `RecordWrite` (`{ collection, recordId, data, mode?, ifMatch?, ifUpdatedAt?, system? }`, where `mode: 'create'` is `ifAbsent`) instead of nine arguments ending in two booleans and an options object; `readRecord` and `deleteRecord` take `(ctx, caller, collection, recordId)`; `executeQuery(ctx, query, reader, options?)` takes the caller instead of `userId, userRole, skipUserRbac`; `recordMatchesSubscription({ collection, record }, query, reader, schema, permissions)`; `broadcastChange(ctx, { collection, record, changeType, previous? })`.
+  - `registerUser(sql, { userId, name, email, imageUrl?, isAdmin, defaultRole? }, registry?)` takes one registration object and is synchronous. Without `defaultRole` a new user gets the users schema's `defaultRole`, else `member`; the tools API's `users.register` used to hardcode `member` whatever the schema said.
+  - Every record refusal carries a code (`unknown_collection`, `not_found`, `denied`, `invalid`, `duplicate`, `conflict`, `refused`; `ToolErrorCode`), and the tools API maps status from the code alone (`not_found` 404, `conflict` 409) instead of matching the sentence.
+  - An agent tool that throws a plain `Error` is logged as `[agent-tools] tool "<name>" threw (error <id>)` and the caller's `tool_execution_failed` carries the same id. `BUILT_IN_TOOLS` documents each tool's result shape, and `toolDescriptionForModel(tool)` adds it to the description the model reads; new scaffolds' `src/ai/tools.ts` uses it.
+  - `getOrCreateYjsDoc` (from `deepspace/server`) no longer saves changes made on the document it returns: RecordRoom Yjs fields save through `changeYjsDoc(ctx, docKey, (doc) => ...)`, now exported, which stores the change and returns the update to relay. Code that edited the returned document directly must switch to `changeYjsDoc`, or its edits are lost when the room unloads.
+
+- Scaffold security: the integration allowlist and a hardened sign-in return cookie.
+  - The browser integration proxy reaches only integrations listed in `src/integrations.ts` (others answer 404 instead of running on the owner's credits; `'*': { billing: 'user' }` allows the rest on each caller's credits). The OAuth disconnect route takes only a plain-identifier provider (`SAFE_PATH_SEGMENT`). The proxy, server actions and cron share `callIntegration`, `integrationConfig` and `integrationHeaders` from `deepspace/worker`.
+  - The social sign-in return page rides in a `__Host-` cookie (`SIGN_IN_RETURN_COOKIE` is now `__Host-ds_sign_in_return`, `Path=/`), so another app on the shared `app.space` domain can't plant it, and `signInReturnPath` refuses a value with control characters instead of letting URL parsing drop them. A sign-in already under way when an app updates lands on its home page instead of its starting page.
+  - Existing apps keep their copied routes: `deepspace app update` lists `2026-12-integration-allowlist` (security, apply promptly; it includes when to run `deepspace app rotate-credentials`); new scaffolds have it recorded. The Composio migration's cleanup now runs with the owner's own session token, since the platform refuses the app's token on connected accounts.
+  - Cron's `integrations.call` goes through the same `callIntegration` path and throws a `CronToolError` carrying the integration's `code`, `status` and `details`.
+
+- Scaffold UI: the focus ring from the SDK, popups that keep their clicks, and sign-in without email by default.
+  - The theme focus ring ships with the SDK, so later fixes arrive with an upgrade: `deepspace/focus.css` (the `focus-ring:` variant, `focus-ring-none`, and the base rules) and `installFocusSource` from `deepspace/focus`. It draws one ring inside every control (a `--color-ring` outline with a `--color-background` band inside it), so overflow-hidden parents can't clip it and it shows on any fill; click controls show it only when focus moved by keyboard, so a click and a shortcut no longer leave a ring behind. `focus-ring-none` opts an element out; the scaffold's Checkbox and Switch, too small for the band, draw it 2px outside. SDK features no longer draw their own rings.
+  - Menus, popovers, selects and dialogs stop click and double-click from bubbling through the portal to the trigger's ancestors (`containClick`). Dialog content no longer widens with long unbroken text, and `public/_headers` drops the `document-domain` permissions policy Chrome warns about.
+  - `AuthOverlay` offers GitHub and Google only by default; email/password sign-in, for accounts provisioned through the CLI or API, is opt-in (`emailSignIn`, or `?auth=email`). The default title is "Sign in", `poweredBy={false}` hides the attribution line, and `returnTo` sets the page social sign-in lands on (the current page by default).
+  - New scaffolds pre-bundle every client component's dependencies (`optimizeDeps.entries`), so `deepspace dev` doesn't reload the page the first time a route imports a new package.
+
+- YjsRoom: storage that scales, a server API, and deletion.
+  - `YjsRoom` stores a snapshot plus an append-only update log, compacted every 200 updates or 512 KB, instead of rewriting the whole document on every keystroke. A snapshot that fits in one SQLite value is the `yjs_state` row older SDKs read, so a rollback still opens the document; a larger one is split into 1 MB `yjs_snapshot` rows. Every change takes one path (apply, store, relay), and a failed write closes the room's sockets with 1011 and reloads from storage.
+  - Server code reaches a document through `readYjsState`, `readYjsDocument`, `applyYjsUpdate`, `editYjsDocument` and `clearYjsDocument` from `deepspace/worker`. Edits reach every connected client; an update built on changes the room doesn't have is refused whole (`YjsUpdateMissingDependenciesError`, 409). `refreshYjsDocumentAccess(env.YJS_ROOMS, docId)` reconnects every client so a removed editor's role check runs again.
+  - `clearYjsDocument` deletes a document for good: the room keeps a tombstone and refuses sockets (close code `YJS_DOCUMENT_DELETED_CLOSE_CODE`, 4410) and writes (`YjsDocumentDeletedError`, 410) for that id, so a tab holding a copy can't push it back. `useYjsRoom` returns `deleted` and stops reconnecting. New scaffolds' `/ws/yjs/:docId` route answers an id with no documents record the same way (`yjsDocumentDeletedResponse()`), instead of a 403 the client retried forever. The close code, both errors and their status mapping live in the shared protocol, exported from `deepspace` and `deepspace/worker`.
+  - Yjs awareness drops a peer that sends nothing for 30 seconds and re-sends the local state every 15 seconds (`new Awareness(doc, { outdatedTimeoutMs })`). Each client's awareness clock survives leaving, hibernation and StrictMode remounts, and the room hooks broadcast only local changes.
+
+### Patch Changes
+
+- CLI deploy and rollback report what actually happened, and the long CLI commands are split into named steps.
+  - `deepspace deploy` no longer reports an edge confirmation for a release the platform returned without a URL (it says the platform returned no URL), and `deepspace rollback` no longer prints an unverified rollback as live.
+  - `status`, `push`, `pull`, `activity`, `undeploy` and the `workspace` commands (`attach`, `drop`, `land`, `new`, `status`, `sync`) are restructured into named steps. Every message, code and action is unchanged; `land` and `drop` share one `cleanup_incomplete` refusal.
+
+- Raise the `cross-spawn` floor to ^7.1.2 in the CLI and the scaffolder (GHSA-ghv9-86vm-4v8m). On Windows, the CLI runs `npx`, `npm` and other `.cmd` shims through `cross-spawn`, and versions before 7.1.0 could let an argument inject a command when the target is a batch file. macOS and Linux behave as before.
+- Fixes in the shipped features, found while splitting their largest components.
+  - Documents feature: the library sorts and dates by last modification ("Last modified", from `updatedAt`) instead of creation; Enter or Space typed in a card's rename field no longer opens the document; a failed rename, move, delete, folder change or title save shows a toast instead of being dropped; a query error reads "Documents could not load" instead of "No documents yet".
+  - Tasks feature: Claim is offered to members only (a viewer's claim was a refused write), an empty filter names itself ("No claimed challenges", not "No mine challenges"), and failed writes show a toast.
+  - Topbar feature: the user menu closes when an item is chosen or on Escape, and only listens for outside clicks while open. Messaging: the message toolbar also shows on keyboard focus, and its emoji buttons are named for screen readers.
+  - AI chat (feature and copilot template, still identical): the chat panel is split into model, kept-chat-id, messages, stick-to-bottom and autosize hooks with composer, turn and error components; behavior unchanged.
+  - `PITFALLS.md` ships with the `deepspace` package, matching the installed version, and every scaffold's AGENTS.md links it.
+
+- The default active-app limits are now 3 on the free plan (was 1) and 5 on Starter (was 4). `DEPLOYED_APPS_DEFAULTS` carries the new numbers; the platform's `DEPLOYED_APPS_*_LIMIT` vars still override them.
+- `openai/generate-image` and `gemini/generate-image` bill each kind of token at the model's own price. They used to bill every token at the image-output price.
+  - Prompt tokens: $5 per 1M on the GPT Image models (was $30), and $0.30, $1.50 and $2.00 per 1M on `gemini-2.5-flash-image`, `gemini-nano-banana-2.1` and `gemini-3-pro-image` (was $30, $30 and $120).
+  - Gemini thinking tokens, and output tokens Google labels as text: $2.50, $7.50 and $12 per 1M on those models (was $30, $30 and $120).
+  - Image output, and any Gemini output token without a label, keeps the image-output price. All prices are before markup.
+
+  Responses now include `costUsd`, what the provider charged for the call before markup; `usage` is unchanged. The integration catalog lists both endpoints as metered at the provider's actual cost.
+
+- `RegistryClientError` carries `activeApps` on an active-app `quota_exceeded` refusal: the count the registry decided on. It is `undefined` on every other registry error.
+- `speech/text-to-speech` moves to Google Gemini 3.8 TTS, because OpenAI retires `tts-1`, `tts-1-hd` and `gpt-4o-mini-tts` on 2027-01-06.
+  - New models `gemini-3.8-flash-tts` (the default, which reads long text completely) and `gemini-3.8-flash-lite-tts` (two-thirds of the audio price, but it can skip lines in long, repetitive text such as lists). Both take any of Google's prebuilt voices: the 30 studio voices (such as `Kore`, `Puck` and `Zephyr`), or a voice from Google's larger library by its id (such as `en-us-advisor-1`). Google checks the name; an unknown one is a 400 with no charge. `instructions` becomes Gemini's style prompt.
+  - Gemini returns WAV (the default), `mp3` or raw PCM, at any length. A request for `opus`, `aac` or `flac` returns WAV, labelled `response_format: "wav"`, with a `warning`. Gemini has no speed setting, so a `speed` other than 1 is sent as a style hint to speak slowly or quickly, with a `warning`.
+  - Long text is spoken in pieces split at sentence ends and returned as one clip. One response carries at most 10 minutes of audio; longer audio stops early, at a sentence end where the text has one, and a `warning` says which character to continue from.
+  - Until 2027-01-06, requests that name an OpenAI model or voice, or name neither a model nor a voice, still use OpenAI, at the same price, and the response carries a `warning` saying what changes. From then:
+    - An OpenAI model is refused with HTTP 410 `model_retired`, naming `gemini-3.8-flash-tts` as its replacement.
+    - An OpenAI voice is refused with HTTP 410 `voice_retired`, which points to Google's voices.
+    - A request naming neither a model nor a voice uses `gemini-3.8-flash-tts` with voice `Kore`.
+    - Refusals happen before any charge.
+  - Billing follows the provider's reported usage. Responses add `costUsd`, and `warning` when there is one. The endpoint's input fields and response fields are otherwise unchanged.
+
 ## 0.45.0
 
 ### Minor Changes

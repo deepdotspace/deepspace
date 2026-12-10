@@ -13,7 +13,21 @@ import { MAX_UNANSWERED_SENDS, RecordSocket, type RecordStoreLike } from '../rec
 import { WriteUnconfirmedError } from '../errors'
 import { CONFIRMED_WRITE_RETRY_MS, MSG } from '../../../shared/protocol/constants'
 import { RecordStore } from '../store'
+import { reconnectDelay, STABLE_CONNECTION_MS } from '../record-matching'
 import type { Query } from '../types'
+import {
+  APP_PAUSED_FRAME,
+  CLOSE_APP_NOT_FOUND,
+  CLOSE_APP_NOT_FOUND_REASON,
+  CLOSE_APP_RESUMED,
+} from '../../../shared/protocol/app-availability'
+import {
+  HELD_LONG_ENOUGH_MS,
+  RECHECK_FIRST_DELAYS_MS,
+  getAppAvailability,
+  markAppAvailable,
+  resetAppAvailabilityForTests,
+} from '../../platform/app-availability'
 
 // ── fakes ────────────────────────────────────────────────────────────────────
 
@@ -174,10 +188,13 @@ describe('access removal with an ID-only delete', () => {
 
 beforeEach(() => {
   vi.useFakeTimers()
+  // The reconnect jitter's midpoint, so backoff delays are exact (1s, 2s, 4s...).
+  vi.spyOn(Math, 'random').mockReturnValue(0.5)
   FakeWebSocket.instances = []
 })
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
 })
 
 // ── connect / token race ─────────────────────────────────────────────────────
@@ -186,7 +203,7 @@ describe('connect', () => {
   it('builds the URL from wsUrl + path prefix + token', async () => {
     const h = makeSocket()
     await h.socket.connect()
-    expect(h.ws().url).toBe('wss://example.test/ws/app:test?token=jwt-token')
+    expect(h.ws().url).toBe('wss://example.test/ws/app:test?token=jwt-token&ds_wait=1')
   })
 
   it('connects tokenless when the token fetch fails (server decides)', async () => {
@@ -429,7 +446,7 @@ describe('close', () => {
     expect(FakeWebSocket.instances).toHaveLength(2)
   })
 
-  it('backs off exponentially to the 30s ceiling and resets on USER_INFO', async () => {
+  it('backs off exponentially, and resets only after a connection stayed up', async () => {
     const h = makeSocket()
     await h.socket.connect()
     h.ws().serverOpen()
@@ -447,12 +464,29 @@ describe('close', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(FakeWebSocket.instances).toHaveLength(3)
 
-    // A completed handshake resets the attempt counter → next delay is 1s.
+    // A room that accepts the socket and drops it at once is still failing:
+    // the next delay keeps doubling (4s), so it isn't retried every second.
     h.ws().serverOpen()
     h.ws().serverMessage(MSG.USER_INFO, { role: 'member' })
     h.ws().serverDrop()
-    await vi.advanceTimersByTimeAsync(1000)
+    await vi.advanceTimersByTimeAsync(3999)
+    expect(FakeWebSocket.instances).toHaveLength(3)
+    await vi.advanceTimersByTimeAsync(1)
     expect(FakeWebSocket.instances).toHaveLength(4)
+
+    // A connection that stayed up resets the counter → next delay is 1s.
+    h.ws().serverOpen()
+    h.ws().serverMessage(MSG.USER_INFO, { role: 'member' })
+    await vi.advanceTimersByTimeAsync(STABLE_CONNECTION_MS)
+    h.ws().serverDrop()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(FakeWebSocket.instances).toHaveLength(5)
+  })
+
+  it('jitters the delay so a room that drops every tab is not hit in one instant', () => {
+    expect(reconnectDelay(0, () => 0)).toBe(800)
+    expect(reconnectDelay(0, () => 1)).toBe(1200)
+    expect(reconnectDelay(10, () => 0.5)).toBe(30_000)
   })
 
   it('server-initiated 1012 close reconnects and fully resubscribes (state-refresh)', async () => {
@@ -563,6 +597,25 @@ describe('sendConfirmed', () => {
       name: 'RecordRoomNotReadyError',
       code: 'not_ready',
     })
+  })
+
+  it('with waitForReadyMs, holds a write made before the first connection and sends it once ready', async () => {
+    const h = makeSocket()
+    const write = h.socket.sendConfirmed({ type: 'mutate', payload: { n: 1 } }, 10000, 5000)
+    await h.socket.connect()
+    h.ws().serverOpen()
+    expect(writes(h)).toHaveLength(0)
+    h.ws().serverMessage(MSG.USER_INFO, { role: 'member' })
+    ack(h, lastWrite(h).payload.requestId, true)
+    await expect(write).resolves.toEqual({})
+  })
+
+  it('with waitForReadyMs, rejects not_ready when the room is not ready in time', async () => {
+    const h = makeSocket()
+    const write = h.socket.sendConfirmed({ type: 'mutate', payload: {} }, 10000, 2000)
+    const assertion = expect(write).rejects.toMatchObject({ code: 'not_ready' })
+    await vi.advanceTimersByTimeAsync(2001)
+    await assertion
   })
 
   it('holds writes through a dropped connection and resends them in order after the handshake', async () => {
@@ -897,4 +950,147 @@ it.each([
     expect(await pending).toMatchObject({ code: 'unconfirmed' })
   }
   h.socket.destroy()
+})
+
+// ── paused or missing app (platform/app-availability.ts) ────────────────────
+
+describe('an app that cannot run', () => {
+  const pausedAnswer = async () => Response.json({ error: 'paused', code: 'app_paused' }, { status: 503 })
+  const fetchMock = vi.fn(pausedAnswer)
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock)
+    fetchMock.mockClear().mockImplementation(pausedAnswer)
+  })
+  afterEach(() => {
+    resetAppAvailabilityForTests()
+    vi.unstubAllGlobals()
+  })
+
+  async function heldSocket() {
+    const h = makeSocket()
+    await h.socket.connect()
+    h.ws().serverOpen()
+    h.ws().onmessage?.({ data: APP_PAUSED_FRAME })
+    return h
+  }
+
+  /** Let `ms` pass the way the dispatcher holds a socket: the paused frame
+   *  again every 20 s, which also answers the heartbeat. */
+  async function hold(h: Harness, ms: number) {
+    for (let t = 0; t < ms; t += 20_000) {
+      await vi.advanceTimersByTimeAsync(Math.min(20_000, ms - t))
+      h.ws().onmessage?.({ data: APP_PAUSED_FRAME })
+    }
+  }
+
+  it('reports a held socket not connected and schedules no retries', async () => {
+    const h = await heldSocket()
+
+    expect(h.listeners.onStatus).toHaveBeenLastCalledWith('disconnected')
+    expect(getAppAvailability()).toBe('paused')
+    await hold(h, 10 * 60_000)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(fetchMock).not.toHaveBeenCalled()
+    h.socket.destroy()
+  })
+
+  it('reconnects at once when the dispatcher says the app runs again', async () => {
+    const h = await heldSocket()
+
+    h.ws().serverClose(CLOSE_APP_RESUMED)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(getAppAvailability()).toBe('available')
+    h.socket.destroy()
+  })
+
+  it('stops on the not-found code until the app is reachable again', async () => {
+    fetchMock.mockImplementation(async () => new Response('No app configured', { status: 404 }))
+    const h = makeSocket()
+    await h.socket.connect()
+    h.ws().serverOpen()
+    h.ws().serverClose(CLOSE_APP_NOT_FOUND, CLOSE_APP_NOT_FOUND_REASON)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    markAppAvailable()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    h.socket.destroy()
+  })
+
+  it('reconnects the usual way after a long hold drops, and waits after a short one', async () => {
+    const long = await heldSocket()
+    await hold(long, HELD_LONG_ENOUGH_MS)
+    long.ws().serverDrop()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    long.socket.destroy()
+
+    FakeWebSocket.instances = []
+    const short = await heldSocket()
+    await hold(short, 20_000)
+    short.ws().serverDrop()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    markAppAvailable()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    short.socket.destroy()
+  })
+
+  it('keeps writes made while paused and sends them once the app is back', async () => {
+    const h = makeSocket()
+    await h.socket.connect()
+    h.ws().serverOpen()
+    h.ws().serverMessage(MSG.USER_INFO, { role: 'member' })
+    // The pause closes the room's sockets; the reconnect is held.
+    h.ws().serverClose(1013)
+    await vi.advanceTimersByTimeAsync(1000)
+    h.ws().serverOpen()
+    h.ws().onmessage?.({ data: APP_PAUSED_FRAME })
+
+    const write = h.socket.sendConfirmed({ type: 'mutate', payload: { n: 1 } })
+    expect(h.ws().sentOfType('mutate')).toHaveLength(0)
+
+    h.ws().serverClose(CLOSE_APP_RESUMED)
+    await vi.advanceTimersByTimeAsync(0)
+    h.ws().serverOpen()
+    h.ws().serverMessage(MSG.USER_INFO, { role: 'member' })
+    const sent = h.ws().sentOfType('mutate') as unknown as Array<{ payload: { requestId: string } }>
+    expect(sent).toHaveLength(1)
+    h.ws().serverMessage(MSG.ACK, { requestId: sent[0]!.payload.requestId, success: true })
+    await expect(write).resolves.toBeDefined()
+    h.socket.destroy()
+  })
+
+  it("treats the dispatcher's codes from the app itself as ordinary closes", async () => {
+    const h = makeSocket()
+    await h.socket.connect()
+    h.ws().serverOpen()
+    h.ws().serverClose(CLOSE_APP_NOT_FOUND, 'no such record')
+    expect(getAppAvailability()).toBe('available')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+
+    h.ws().serverOpen()
+    h.ws().serverClose(CLOSE_APP_RESUMED)
+    expect(getAppAvailability()).toBe('available')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    h.socket.destroy()
+  })
+
+  it('lets go of the hold on teardown, so the fallback re-check takes over', async () => {
+    const h = await heldSocket()
+    h.socket.destroy()
+
+    await vi.advanceTimersByTimeAsync(RECHECK_FIRST_DELAYS_MS[0] * 1.1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })

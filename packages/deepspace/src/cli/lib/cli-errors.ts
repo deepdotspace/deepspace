@@ -13,7 +13,7 @@
 import type { CommandDef } from 'citty'
 import { stopActiveSpinner } from './spinner'
 import { executableAction, printAction, withSlug, type CliAction } from './output'
-import { displayLines } from './cli-format'
+import { displayLines, formatOwedCredits } from './cli-format'
 import { ApiError } from './api'
 
 /**
@@ -247,6 +247,41 @@ const API_ERROR_HINTS: Record<string, string> = {
     '(`deepspace app collaborators cancel <email>`) and invite again.',
 }
 
+/**
+ * Billing-pause refusals (docs/platform/app-pausing.md), worded for the CLI.
+ * Unlike a hint, the guidance REPLACES the server sentence; null means a
+ * field it needs is missing, and the server's `error` stands.
+ */
+export function pauseGuidance(
+  code: string | undefined,
+  details: Record<string, unknown> | undefined,
+): string | null {
+  const owed = details?.owed
+  const credits = typeof owed === 'number' && Number.isFinite(owed) && owed > 0 ? owed : null
+  switch (code) {
+    case 'app_paused':
+      return credits === null
+        ? null
+        : // Collaborators and admins deploying for the owner get this refusal
+          // too, so it names the owner's account, never "yours".
+          `This app is paused because its owner's account owes ${formatOwedCredits(credits)} credits. ` +
+            'Once the owner adds credits, the owner can run `deepspace app resume`, or anyone ' +
+            'who can deploy it can deploy again.'
+    case 'owner_in_debt':
+      return credits === null
+        ? null
+        : `The app owner's account owes ${formatOwedCredits(credits)} credits. ` +
+            'Once the owner adds credits, try again.'
+    case 'resume_needs_deploy':
+      return (
+        "This app's stored release can't be re-activated, so it needs a deploy instead: " +
+        'run `deepspace deploy` from its directory. A deploy resumes the app once your account owes nothing.'
+      )
+    default:
+      return null
+  }
+}
+
 /** Exported for tests. One clean message for an escaped error. */
 export function formatCliError(err: unknown): string {
   // `ENOENT: no such file or directory, uv_cwd` names neither the directory
@@ -266,10 +301,12 @@ export function formatCliError(err: unknown): string {
       'removed, `deepspace workspace attach <ws_…>` re-materializes it there.'
     )
   }
+  const slug = errorCode(err)
+  const guidance = err instanceof ApiError ? pauseGuidance(slug, err.details) : null
+  if (guidance) return guidance
   const message = err instanceof Error ? err.message : String(err)
   // The platform returns { error: <sentence>, code: <slug> }, and apiFetch
   // preserves that code on a typed error. Never infer machine state from prose.
-  const slug = errorCode(err)
   const hint = slug ? API_ERROR_HINTS[slug] : undefined
   // The server sentence and the hint can say the same thing — don't stutter.
   return hint && !message.includes(hint) ? `${message}\n${hint}` : message

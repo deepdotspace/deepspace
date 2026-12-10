@@ -186,7 +186,7 @@ describe('records.update with ifUpdatedAt', () => {
 
   it('answers a stale write with a conflict before judging its fields', async () => {
     const ctx = setup()
-    await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
     await call(
       ctx,
       'records.create',
@@ -222,7 +222,7 @@ describe('records.update with ifUpdatedAt', () => {
     // the member: a stale precondition must not reveal when another
     // member's private record last changed.
     const ctx = setup()
-    await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
     const theirs = await call(
       ctx,
       'records.create',
@@ -237,11 +237,11 @@ describe('records.update with ifUpdatedAt', () => {
       { collection: 'profiles', recordId: 'theirs', data: { title: 'x' }, ifUpdatedAt: 'stale' },
       { userId: 'member-1', appAction: false },
     )
-    expect(probe.status).toBe(400)
-    expect(probe.body).toMatchObject({ success: false })
-    expect(probe.body).not.toHaveProperty('code', 'conflict')
+    // A record the writer may neither update nor read answers as a missing
+    // one does, so an update can't probe which ids exist either.
+    expect(probe.status).toBe(404)
+    expect(probe.body).toMatchObject({ success: false, code: 'not_found' })
     expect(JSON.stringify(probe.body)).not.toContain(updatedAt)
-    expect(JSON.stringify(probe.body)).toContain('UPDATE DENIED')
   })
 })
 
@@ -256,8 +256,8 @@ describe('users.setRole', () => {
     vi.setSystemTime(new Date('2026-11-25T00:00:00.000Z'))
     try {
       const ctx = setup()
-      await registerUser(ctx.sql, 'admin-1', 'A', 'a@example.com', undefined, true, 'member', ctx.schemaRegistry)
-      await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
+      await registerUser(ctx.sql, { userId: 'admin-1', name: 'A', email: 'a@example.com', isAdmin: true }, ctx.schemaRegistry)
+      await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
       const updatedAt = async () =>
         (await call(ctx, 'records.get', { collection: 'users', recordId: 'member-1' })).body.data
           .record.updatedAt
@@ -268,7 +268,7 @@ describe('users.setRole', () => {
       expect(Date.parse(afterRole)).toBeGreaterThan(Date.parse(registered))
 
       // Reconnecting re-registers the user; that write must move it too.
-      await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
+      await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
       expect(Date.parse(await updatedAt())).toBeGreaterThan(Date.parse(afterRole))
     } finally {
       vi.useRealTimers()
@@ -283,8 +283,8 @@ describe('users.setRole', () => {
       close: () => closed.push('member-1'),
     } as unknown as WebSocket
     const ctx = setup([memberSocket])
-    await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
-    await registerUser(ctx.sql, 'admin-1', 'A', 'a@example.com', undefined, true, 'member', ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'admin-1', name: 'A', email: 'a@example.com', isAdmin: true }, ctx.schemaRegistry)
 
     const demote = await call(ctx, 'users.setRole', { userId: 'member-1', role: 'viewer' })
     expect(demote.body).toMatchObject({ success: true, data: { user: { role: 'viewer' } } })
@@ -301,8 +301,8 @@ describe('users.setRole', () => {
 
   it('is refused for a non-admin caller without app-action authority, and for bad input', async () => {
     const ctx = setup()
-    await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
-    await registerUser(ctx.sql, 'admin-1', 'A', 'a@example.com', undefined, true, 'member', ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'admin-1', name: 'A', email: 'a@example.com', isAdmin: true }, ctx.schemaRegistry)
 
     const asMember = await call(
       ctx,
@@ -333,8 +333,8 @@ describe('users.register', () => {
     // another user's identity columns) through registration, the side door
     // around users.setRole's admin check.
     const ctx = setup()
-    await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
-    await registerUser(ctx.sql, 'admin-1', 'A', 'a@example.com', undefined, true, 'member', ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'admin-1', name: 'A', email: 'a@example.com', isAdmin: true }, ctx.schemaRegistry)
     const asMember = { userId: 'member-1', appAction: false }
 
     const selfPromote = await call(ctx, 'users.register', { isAdmin: true }, asMember)
@@ -383,7 +383,7 @@ describe('acting as a member from server code', () => {
 
   it("applies the member's read rules when the tools enforce permissions", async () => {
     const ctx = setup()
-    await registerUser(ctx.sql, 'member-1', 'M', 'm@example.com', undefined, false, 'member', ctx.schemaRegistry)
+    await registerUser(ctx.sql, { userId: 'member-1', name: 'M', email: 'm@example.com', isAdmin: false }, ctx.schemaRegistry)
     await call(ctx, 'records.create', { collection: 'profiles', data: { title: 'mine' } }, { userId: 'member-1' })
     await call(ctx, 'records.create', { collection: 'profiles', data: { title: 'theirs' } }, { userId: 'member-2' })
 

@@ -4,8 +4,13 @@
  * round trip, so both sides apply the same check.
  */
 
-/** Cookie that carries the return page between the start and completion routes. */
-export const SIGN_IN_RETURN_COOKIE = 'ds_sign_in_return'
+/**
+ * Cookie that carries the return page between the start and completion
+ * routes. `__Host-` (host-only, `Path=/`): `app.space` is not a public
+ * suffix, so another app could otherwise set a same-named cookie for this one
+ * and choose the page its visitors land on after signing in.
+ */
+export const SIGN_IN_RETURN_COOKIE = '__Host-ds_sign_in_return'
 
 /**
  * `value` as a path on `origin` (path, query and fragment), or null.
@@ -19,6 +24,8 @@ export const SIGN_IN_RETURN_COOKIE = 'ds_sign_in_return'
  */
 export function signInReturnPath(value: string | null | undefined, origin: string): string | null {
   if (!value) return null
+  // URL parsing would silently drop tabs and newlines and keep the rest.
+  if (/\p{Cc}/u.test(value)) return null
   let url: URL
   let base: URL
   try {

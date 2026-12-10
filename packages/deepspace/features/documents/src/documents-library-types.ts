@@ -22,6 +22,44 @@ export interface InviteAclDiff {
   promotedUserIds: string[]
 }
 
+/** A document's sharing lists, as stored: every editor is also a collaborator. */
+export interface DocumentAccess {
+  collaborators: string[]
+  editors: string[]
+}
+
+/** The lists as they will be stored: no blanks or repeats, and editors only among collaborators. */
+export function normalizeAccess({ collaborators, editors }: DocumentAccess): DocumentAccess {
+  const unique = (ids: string[]) => [...new Set(ids.filter(Boolean))]
+  const nextCollaborators = unique(collaborators)
+  const members = new Set(nextCollaborators)
+  return {
+    collaborators: nextCollaborators,
+    editors: unique(editors).filter((id) => members.has(id)),
+  }
+}
+
+/** Who lost access, lost edit rights, or gained them between two stored access lists. */
+export function diffInviteAcl(prev: DocumentAccess, next: DocumentAccess): InviteAclDiff {
+  const nextMembers = new Set(next.collaborators)
+  const nextEditors = new Set(next.editors)
+  return {
+    removedUserIds: prev.collaborators.filter((id) => !nextMembers.has(id)),
+    demotedUserIds: prev.editors.filter((id) => nextMembers.has(id) && !nextEditors.has(id)),
+    promotedUserIds: next.editors.filter(
+      (id) => prev.collaborators.includes(id) && !prev.editors.includes(id),
+    ),
+  }
+}
+
+export function hasAclChange(diff: InviteAclDiff): boolean {
+  return (
+    diff.removedUserIds.length > 0 ||
+    diff.demotedUserIds.length > 0 ||
+    diff.promotedUserIds.length > 0
+  )
+}
+
 export type LibraryNavSelection =
   | { kind: 'all' }
   | { kind: 'shared' }

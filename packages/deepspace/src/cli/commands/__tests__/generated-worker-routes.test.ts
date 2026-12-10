@@ -82,6 +82,10 @@ let buildGeneratedTools: (
   executor: (toolName: string, params: Record<string, unknown>) => Promise<unknown>,
 ) => ToolSet
 let registerAuthAndIntegrationRoutes: RegisterRoutes
+let resolveTemplateAuth: (
+  req: Request,
+  env: Record<string, unknown>,
+) => Promise<TestVerifyResult | null>
 let templateIntegrations: Record<string, { billing: 'developer' | 'user'; anonymous?: boolean }>
 let registerPlatformProxyRoutes: RegisterRoutes
 let registerRealtimeRoutes: RegisterRoutes
@@ -119,6 +123,7 @@ beforeAll(async () => {
   registerAgent = agentRoutes.registerAgent as typeof registerAgent
   buildGeneratedTools = generatedTools.buildTools as typeof buildGeneratedTools
   registerAuthAndIntegrationRoutes = httpRoutes.registerAuthAndIntegrationRoutes as RegisterRoutes
+  resolveTemplateAuth = httpRoutes.resolveAuth as typeof resolveTemplateAuth
   templateIntegrations = integrationConfig.integrations as typeof templateIntegrations
   registerPlatformProxyRoutes = httpRoutes.registerPlatformProxyRoutes as RegisterRoutes
   registerStaticRoutes = httpRoutes.registerStaticRoutes as RegisterRoutes
@@ -675,8 +680,17 @@ describe('generated worker route owners', () => {
         routeEnv,
       )
 
-    expect((await call('livekit')).status).toBe(401)
+    // Unlisted integrations are not proxied at all.
+    expect((await call('livekit')).status).toBe(404)
     expect(apiFetch).not.toHaveBeenCalled()
+
+    templateIntegrations.livekit = { billing: 'developer' }
+    try {
+      expect((await call('livekit')).status).toBe(401)
+      expect(apiFetch).not.toHaveBeenCalled()
+    } finally {
+      delete templateIntegrations.livekit
+    }
 
     templateIntegrations.livekit = { billing: 'developer', anonymous: true }
     templateIntegrations.userbilled = { billing: 'user', anonymous: true }
@@ -693,6 +707,152 @@ describe('generated worker route owners', () => {
     } finally {
       delete templateIntegrations.livekit
       delete templateIntegrations.userbilled
+    }
+  })
+
+  it('refuses prototype names and path traversal in integration routes', async () => {
+    const app = new Hono<TestContext>()
+    registerAuthAndIntegrationRoutes(app)
+    const apiFetch = vi.fn(async () => Response.json({ success: true, data: {} }))
+    const routeEnv = env({
+      API_WORKER: { fetch: apiFetch } as unknown as Fetcher,
+      APP_OWNER_JWT: 'owner-jwt',
+    })
+    templateIntegrations.livekit = { billing: 'developer', anonymous: true }
+    try {
+      for (const path of [
+        '/api/integrations/constructor/x',
+        '/api/integrations/__proto__/x',
+        '/api/integrations/toString/x',
+        '/api/integrations/livekit/..%2F..%2Fusers%2Fme',
+        '/api/integrations/livekit/%2E%2E',
+        '/api/integrations/..%2Fusers/me',
+      ]) {
+        const res = await app.request(`https://app.test${path}`, { method: 'POST' }, routeEnv)
+        expect([403, 404], path).toContain(res.status)
+      }
+      expect(apiFetch).not.toHaveBeenCalled()
+      const disconnect = await app.request(
+        'https://app.test/api/integrations/oauth/%2E%2E/disconnect',
+        { method: 'DELETE' },
+        routeEnv,
+      )
+      expect([401, 404]).toContain(disconnect.status)
+      expect(apiFetch).not.toHaveBeenCalled()
+    } finally {
+      delete templateIntegrations.livekit
+    }
+  })
+
+  it("applies an app's '*' catch-all to unlisted integrations", async () => {
+    const app = new Hono<TestContext>()
+    registerAuthAndIntegrationRoutes(app)
+    const apiFetch = vi.fn(async () => Response.json({ success: true, data: {} }))
+    const routeEnv = env({
+      API_WORKER: { fetch: apiFetch } as unknown as Fetcher,
+      APP_OWNER_JWT: 'owner-jwt',
+    })
+    templateIntegrations['*'] = { billing: 'developer', anonymous: true }
+    try {
+      const res = await app.request(
+        'https://app.test/api/integrations/nasa/apod',
+        { method: 'POST' },
+        routeEnv,
+      )
+      expect(res.status).toBe(200)
+      expect(apiFetch).toHaveBeenCalledOnce()
+    } finally {
+      delete templateIntegrations['*']
+    }
+  })
+
+  it('returns social sign-in to a same-origin next path only', async () => {
+    const app = new Hono<TestContext>()
+    registerAuthAndIntegrationRoutes(app)
+    const authEnv = env({ AUTH_WORKER_URL: 'https://auth.example.test' })
+
+    const start = await app.request(
+      'https://example.app.space/api/auth/social-redirect?provider=github&next=%2Fprojects%2Fp1%3Ftab%3Dpages',
+      undefined,
+      authEnv,
+    )
+    expect(start.status).toBe(302)
+    const cookie = start.headers.get('set-cookie')!
+    expect(cookie).toContain('__Host-ds_sign_in_return=%2Fprojects%2Fp1%3Ftab%3Dpages')
+    expect(cookie).toContain('Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600')
+
+    for (const bad of [
+      'https://evil.example',
+      '//evil.example',
+      '/\\evil.example',
+      '/api/auth/sign-out',
+      '/x\r\nSet-Cookie: a=b',
+    ]) {
+      const res = await app.request(
+        `https://example.app.space/api/auth/social-redirect?provider=github&next=${encodeURIComponent(bad)}`,
+        undefined,
+        authEnv,
+      )
+      // No usable next: any earlier one is cleared.
+      expect(res.headers.get('set-cookie')).toMatch(/^__Host-ds_sign_in_return=;.*Max-Age=0/)
+    }
+
+    // An encoded slash stays part of the path (no second decode).
+    const encoded = await app.request(
+      `https://example.app.space/api/auth/social-redirect?provider=github&next=${encodeURIComponent('/projects/a%2Fb')}`,
+      undefined,
+      authEnv,
+    )
+    expect(encoded.headers.get('set-cookie')).toContain(
+      `__Host-ds_sign_in_return=${encodeURIComponent('/projects/a%2Fb')}`,
+    )
+
+    // A non-ASCII path is stored in its encoded form, so the Location header
+    // built after the code exchange is always valid.
+    const unicode = await app.request(
+      `https://example.app.space/api/auth/social-redirect?provider=github&next=${encodeURIComponent('/p/日')}`,
+      undefined,
+      authEnv,
+    )
+    expect(unicode.headers.get('set-cookie')).toContain(
+      `__Host-ds_sign_in_return=${encodeURIComponent('/p/%E6%97%A5')}`,
+    )
+
+    const exchange = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => Response.json({ sessionToken: 'session-1' }))
+    try {
+      const complete = await app.request(
+        'https://example.app.space/api/auth/oauth-complete?code=one-time',
+        { headers: { Cookie: '__Host-ds_sign_in_return=%2Fprojects%2Fp1%3Ftab%3Dpages' } },
+        authEnv,
+      )
+      expect(complete.status).toBe(302)
+      expect(complete.headers.get('location')).toBe(
+        'https://example.app.space/projects/p1?tab=pages',
+      )
+      const cookies = complete.headers.getSetCookie()
+      expect(
+        cookies.some((c) => c.startsWith('__Host-ds_sign_in_return=;') && c.includes('Max-Age=0')),
+      ).toBe(true)
+
+      const unicodeComplete = await app.request(
+        'https://example.app.space/api/auth/oauth-complete?code=one-time',
+        { headers: { Cookie: `__Host-ds_sign_in_return=${encodeURIComponent('/p/日')}` } },
+        authEnv,
+      )
+      expect(unicodeComplete.status).toBe(302)
+      expect(unicodeComplete.headers.get('location')).toBe('https://example.app.space/p/%E6%97%A5')
+
+      const tampered = await app.request(
+        'https://example.app.space/api/auth/oauth-complete?code=one-time',
+        { headers: { Cookie: '__Host-ds_sign_in_return=%2F%2Fevil.example' } },
+        authEnv,
+      )
+      expect(tampered.headers.get('location')).toBe('https://example.app.space/home')
+      expect(exchange).toHaveBeenCalledTimes(3)
+    } finally {
+      exchange.mockRestore()
     }
   })
 
@@ -771,19 +931,11 @@ describe('generated worker route owners', () => {
         { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
         routeEnv,
       )
-      if (path.startsWith('constructor')) {
-        // A plain identifier reaches the api-worker's own 2-segment route,
-        // billed as an unlisted name rather than as Object's config.
-        expect(res.status).toBe(200)
-        expect(apiFetch).toHaveBeenLastCalledWith(
-          'https://api-worker/api/integrations/constructor/x',
-          expect.anything(),
-        )
-        continue
-      }
+      // `constructor` is a plain identifier, but never an own key of the
+      // app's integrations: unlisted, so refused like the traversals.
       expect(res.status, path).toBe(404)
     }
-    expect(apiFetch).toHaveBeenCalledTimes(1)
+    expect(apiFetch).not.toHaveBeenCalled()
   })
 
   it('requires owner/admin auth after production debug routes are enabled', async () => {
@@ -889,6 +1041,7 @@ describe('generated worker route owners', () => {
           Promise.resolve(
             Response.json({
               success: false,
+              code: 'unknown_collection',
               error: 'Schema not registered for collection: documents',
             }),
           ),
@@ -988,20 +1141,12 @@ describe('generated worker route owners', () => {
     expect(decodeRoomIdentityHeader(forwardedHeaders.get('x-user-role'))).toBe('viewer')
   })
 
-  it('fails closed when a Yjs document has no authorization record', async () => {
+  async function openYjs(lookup: unknown) {
     const token = await signTestJwt()
     let yjsRequests = 0
     const recordRooms = {
       idFromName: (name: string) => name,
-      get: () => ({
-        fetch: () =>
-          Promise.resolve(
-            Response.json({
-              success: false,
-              error: 'Record not found',
-            }),
-          ),
-      }),
+      get: () => ({ fetch: () => Promise.resolve(Response.json(lookup)) }),
     } as unknown as DurableObjectNamespace
     const yjsRooms = {
       idFromName: (name: string) => name,
@@ -1014,22 +1159,53 @@ describe('generated worker route owners', () => {
     } as unknown as DurableObjectNamespace
     const app = new Hono<TestContext>()
     registerRealtimeRoutes(app)
+    const closes: number[] = []
+    const previous = (globalThis as { WebSocketPair?: unknown }).WebSocketPair
+    ;(globalThis as { WebSocketPair?: unknown }).WebSocketPair = class {
+      0 = { accept() {} }
+      1 = { accept() {}, close: (code: number) => closes.push(code) }
+    }
+    let status: number | undefined
+    try {
+      const response = await Promise.resolve(
+        app.request(
+          `https://app.test/ws/yjs/doc-1?token=${encodeURIComponent(token)}`,
+          undefined,
+          env({
+            AUTH_JWT_ISSUER: TEST_JWT_ISSUER,
+            AUTH_JWT_PUBLIC_KEY: TEST_JWT_PUBLIC_KEY,
+            DEEPSPACE_APP_ID: 'app_test',
+            OWNER_USER_ID: 'owner-user',
+            RECORD_ROOMS: recordRooms,
+            YJS_ROOMS: yjsRooms,
+          }),
+        ),
+      )
+        // Node's Response refuses status 101; the close code is what the browser sees.
+        .catch(() => undefined)
+      status = response?.status
+    } finally {
+      ;(globalThis as { WebSocketPair?: unknown }).WebSocketPair = previous
+    }
+    return { status, closes, yjsRequests }
+  }
 
-    const response = await app.request(
-      `https://app.test/ws/yjs/doc-1?token=${encodeURIComponent(token)}`,
-      undefined,
-      env({
-        AUTH_JWT_ISSUER: TEST_JWT_ISSUER,
-        AUTH_JWT_PUBLIC_KEY: TEST_JWT_PUBLIC_KEY,
-        DEEPSPACE_APP_ID: 'app_test',
-        OWNER_USER_ID: 'owner-user',
-        RECORD_ROOMS: recordRooms,
-        YJS_ROOMS: yjsRooms,
-      }),
-    )
+  it('answers a document with no record as deleted, so the client stops reconnecting', async () => {
+    const opened = await openYjs({ success: false, code: 'not_found', error: 'Record not found' })
+    expect(opened.closes).toEqual([4410])
+    expect(opened.yjsRequests).toBe(0)
+  })
 
-    expect(response.status).toBe(403)
-    expect(yjsRequests).toBe(0)
+  it('fails closed when the document lookup fails or grants no role', async () => {
+    for (const lookup of [
+      { success: false, error: 'boom' },
+      { success: true, data: { record: { data: { ownerId: 'someone-else' } } } },
+    ]) {
+      const opened = await openYjs(lookup)
+      expect(opened.status).toBe(403)
+      expect(opened.closes).toEqual([])
+      expect(opened.yjsRequests).toBe(0)
+    }
   })
 
   it('requires authentication before documents and server actions touch state', async () => {
@@ -1068,6 +1244,27 @@ describe('generated worker route owners', () => {
 
     expect(action.status).toBe(401)
     expect(await action.json()).toEqual({ error: 'Unauthorized' })
+  })
+
+  it('never resolves prototype names as actions (no env echo)', async () => {
+    const actions = new Hono<TestContext>()
+    registerActionRoutes(actions, async () => ({
+      userId: 'verified-user',
+      claims: { sub: 'verified-user' },
+    }))
+    for (const name of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'valueOf']) {
+      const response = await actions.request(
+        `https://app.test/api/actions/${name}`,
+        {
+          method: 'POST',
+          headers: { Authorization: 'Bearer caller-jwt', 'Content-Type': 'application/json' },
+          body: '{}',
+        },
+        env({ APP_OWNER_JWT: 'owner-secret' }),
+      )
+      expect(response.status, name).toBe(404)
+      expect(await response.text()).not.toContain('owner-secret')
+    }
   })
 
   it('returns the provider message, machine code, and metadata from tools.integration', async () => {
@@ -1135,6 +1332,27 @@ describe('generated worker route owners', () => {
     } finally {
       delete templateActions[actionName]
     }
+  })
+
+  it("does not take an app token (APP_OWNER_JWT) as its owner's session", async () => {
+    // Every deployed app holds its owner's ten-year app token. As a session
+    // it would sign the owner in to every other app on the same issuer.
+    const privateKey = await importPKCS8(TEST_JWT_PRIVATE_KEY, 'ES256')
+    const appToken = await new SignJWT({ scope: 'app:app_other', app_name: 'app_other' })
+      .setProtectedHeader({ alg: 'ES256' })
+      .setSubject('owner-user')
+      .setIssuer(TEST_JWT_ISSUER)
+      .setExpirationTime('5m')
+      .sign(privateKey)
+    const authEnv = { AUTH_JWT_PUBLIC_KEY: TEST_JWT_PUBLIC_KEY, AUTH_JWT_ISSUER: TEST_JWT_ISSUER }
+    const request = (token: string) =>
+      new Request('https://app.test/api/actions/x', {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    expect(await resolveTemplateAuth(request(appToken), authEnv)).toBeNull()
+    expect(
+      (await resolveTemplateAuth(request(await signTestJwt('member-user')), authEnv))?.userId,
+    ).toBe('member-user')
   })
 
   it('calls Composio from an action as the caller, with the app identity', async () => {

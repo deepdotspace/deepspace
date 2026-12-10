@@ -32,7 +32,7 @@ export const APP_ARG = {
   required: false,
 }
 
-interface Target {
+export interface Target {
   appDir: string
   appId: string
   token: string
@@ -123,6 +123,37 @@ export function workspaceNotActiveRefusal(
 }
 
 /** Mutating verbs must run from the selected workspace's own checkout. */
+/** Cleanup for a checkout whose workspace has already finished. */
+export function dropWorkspaceAction({ appDir, appId }: Pick<Target, 'appDir' | 'appId'>, id: string): CliAction {
+  return { cwd: appDir, argv: ['deepspace', 'workspace', 'drop', id, '--app', appId] }
+}
+
+/**
+ * The checkout must hold this workspace — unless the workspace has FINISHED,
+ * which outranks the mismatch: the mismatch's attach action refuses on a
+ * finished workspace, so it would be a dead end. Guarded read: the mismatch
+ * is a purely LOCAL determination, and a network blip must surface it, not
+ * replace it with a lookup error.
+ */
+export async function assertCheckoutUnlessFinished(
+  target: Target,
+  id: string,
+  resumeArgv: string[],
+  onFinished: () => void,
+): Promise<void> {
+  try {
+    assertSelectedWorkspaceCheckout(target.appDir, id, resumeArgv)
+  } catch (mismatch) {
+    const current = await target.api
+      .getWorkspace(id)
+      .then((r) => r.view)
+      .catch(() => null)
+    if (!current || current.workspace.status === 'active') throw mismatch
+    onFinished()
+    throw workspaceNotActiveRefusal(id, current.workspace.status, dropWorkspaceAction(target, id))
+  }
+}
+
 export function assertSelectedWorkspaceCheckout(
   appDir: string,
   id: string,

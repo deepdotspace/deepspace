@@ -40,10 +40,16 @@ async function render(element: ReactElement): Promise<HTMLElement> {
 }
 
 describe('AuthOverlay branding', () => {
-  it('renders the DeepSpace defaults when no branding props are given', async () => {
+  it('renders neutral defaults when no branding props are given', async () => {
     const overlay = await render(<AuthOverlay />)
-    expect(overlay.textContent).toContain('Sign in to DeepSpace')
+    expect(overlay.querySelector('h2')?.textContent).toBe('Sign in')
     expect(overlay.textContent).toContain('Sync your data across devices')
+    expect(overlay.textContent).toContain('Powered by DeepSpace')
+  })
+
+  it('can hide the DeepSpace attribution line', async () => {
+    const overlay = await render(<AuthOverlay poweredBy={false} />)
+    expect(overlay.textContent).not.toContain('Powered by DeepSpace')
   })
 
   it('renders a custom title, description, and logo', async () => {
@@ -62,6 +68,36 @@ describe('AuthOverlay branding', () => {
     // even on a host-branded card.
     expect(overlay.textContent).toContain('Terms of Service')
     expect(overlay.textContent).toContain('Privacy Policy')
+  })
+})
+
+describe('AuthOverlay email sign-in', () => {
+  afterEach(() => window.history.replaceState(null, '', '/'))
+
+  it('offers only OAuth by default', async () => {
+    const overlay = await render(<AuthOverlay />)
+    expect(overlay.textContent).toContain('Continue with GitHub')
+    expect(overlay.textContent).toContain('Continue with Google')
+    expect(overlay.querySelector('[data-testid="auth-email-toggle"]')).toBeNull()
+    expect(overlay.querySelector('input[type="email"]')).toBeNull()
+    expect(overlay.textContent).not.toMatch(/\bor\b/)
+  })
+
+  it('shows the email form when the host opts in', async () => {
+    const overlay = await render(<AuthOverlay emailSignIn />)
+    expect(overlay.querySelector('[data-testid="auth-email-toggle"]')).not.toBeNull()
+  })
+
+  it('shows the email form for ?auth=email', async () => {
+    window.history.replaceState(null, '', '/home?auth=email')
+    const overlay = await render(<AuthOverlay />)
+    expect(overlay.querySelector('[data-testid="auth-email-toggle"]')).not.toBeNull()
+  })
+
+  it('lets an explicit emailSignIn={false} win over the URL', async () => {
+    window.history.replaceState(null, '', '/home?auth=email')
+    const overlay = await render(<AuthOverlay emailSignIn={false} />)
+    expect(overlay.querySelector('[data-testid="auth-email-toggle"]')).toBeNull()
   })
 })
 

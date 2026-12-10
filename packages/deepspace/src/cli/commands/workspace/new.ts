@@ -6,8 +6,8 @@ import { defineDeepspaceCommand, Refusal } from '../../lib/command'
 import { resolveCommit } from '../../lib/git/repository'
 import { workspaceBranchName } from '../../lib/workspace-id'
 import { ensureSpaceRemote } from '../../lib/vc-remote'
-import { mintIdempotencyKey } from '../../lib/repo-api'
-import { createSpinner } from '../../lib/spinner'
+import { mintIdempotencyKey, type RepoApi } from '../../lib/repo-api'
+import { createSpinner, type Spinner } from '../../lib/spinner'
 import { detectPackageManager } from '../../lib/package-manager'
 import type { CliAction } from '../../lib/output'
 import { fetchTrunk } from './analysis'
@@ -56,60 +56,27 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
       const baseDir = findAppDir()
       if (baseDir && !resolveCommit(baseDir, baseArg)) {
         throw new Refusal(
-          `--base ${String(args.base)} does not resolve to a local commit.`,
+          `--base ${baseArg} does not resolve to a local commit.`,
           'invalid_base',
         )
       }
     }
-    const spinner = args.json ? null : createSpinner()
-    spinner?.start('Preparing workspace…')
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
+    spinner.start('Preparing workspace…')
     const { appDir, appId, token, api } = await resolveTarget(
       typeof args.app === 'string' ? args.app : undefined,
     )
-    spinner?.message('Creating workspace…')
+    spinner.message('Creating workspace…')
 
     // A GitHub-source app is refused by the SERVER at this read
     // (`source_managed_by_github` — a registry field check; source latches
     // permanently at the first release), before ensureSpaceRemote below, so
     // the refusal mutates nothing.
-    // Prefer the requested revision, then cloud trunk, then local HEAD for an empty cloud repo.
-    let baseOid: string | null = null
     const refs = await api.getRefs()
     // The new worktree exists to be committed in ("Then: commit as usual"),
     // so the token goes in: ensureSpaceRemote gives it an identity too.
     ensureSpaceRemote(appDir, appId, undefined, token)
-    if (baseArg) {
-      baseOid = resolveCommit(appDir, baseArg)
-      if (!baseOid) {
-        spinner?.stop('Base not found.')
-        throw new Refusal(
-          `--base ${String(args.base)} does not resolve to a local commit.`,
-          'invalid_base',
-        )
-      }
-    } else {
-      const trunk = refs?.head ? refs.refs.find((ref) => ref.name === refs.head) : undefined
-      if (trunk) {
-        baseOid = trunk.oid
-        if (!resolveCommit(appDir, baseOid)) fetchTrunk(appDir, token, refs!.head)
-        if (!resolveCommit(appDir, baseOid)) {
-          spinner?.stop('Base not fetchable.')
-          throw new Refusal(
-            `Could not fetch the trunk tip ${baseOid.slice(0, 10)} from the cloud repo. Retry; if it persists, report it with \`deepspace feedback\`.`,
-            'fetch_failed',
-          )
-        }
-      } else {
-        baseOid = resolveCommit(appDir, 'HEAD')
-        if (!baseOid) {
-          spinner?.stop('No base.')
-          throw new Refusal(
-            'The repo has no commits yet — commit first, then create a workspace.',
-            'no_commits',
-          )
-        }
-      }
-    }
+    const baseOid = workspaceBase({ appDir, token }, { baseArg, refs }, spinner)
 
     const id = `ws_${mintUlid()}`
     const branch = workspaceBranchName(id)
@@ -128,9 +95,9 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
       : defaultWorkspaceRoot(appDir, id)
     const dir = appDirInWorktree(appDir, worktreeRoot)
     try {
-      materializeWorkspaceWorktree(appDir, worktreeRoot, branch, baseOid, id)
+      materializeWorkspaceWorktree(appDir, { root: worktreeRoot, branch, workspaceId: id }, baseOid)
     } catch (error) {
-      spinner?.stop('Worktree failed.')
+      spinner.stop('Worktree failed.')
       const reason = error instanceof Error ? error.message : String(error)
       throw new Refusal(
         `Workspace ${id} was created in the cloud, but the local worktree could not be set up: ${reason} — attach it with \`deepspace workspace attach ${id} <dir>\` (or drop it: \`deepspace workspace drop ${id}\`).`,
@@ -139,7 +106,7 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
       )
     }
 
-    spinner?.stop(`Workspace ${id} created.`)
+    spinner.stop(`Workspace ${id} created.`)
     if (!args.json) {
       p.log.info(`Work in: cd ${dir}`)
       p.log.info(
@@ -161,3 +128,34 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
     }
   },
 })
+
+/**
+ * Where the workspace starts: the requested revision, then the cloud trunk
+ * (fetched when it isn't local), then local HEAD for an empty cloud repo.
+ */
+function workspaceBase(
+  { appDir, token }: { appDir: string; token: string },
+  { baseArg, refs }: { baseArg: string; refs: Awaited<ReturnType<RepoApi['getRefs']>> },
+  spinner: Spinner,
+): string {
+  if (baseArg) {
+    const requested = resolveCommit(appDir, baseArg)
+    if (requested) return requested
+    spinner.stop('Base not found.')
+    throw new Refusal(`--base ${baseArg} does not resolve to a local commit.`, 'invalid_base')
+  }
+  const trunk = refs?.head ? refs.refs.find((ref) => ref.name === refs.head) : undefined
+  if (trunk) {
+    if (!resolveCommit(appDir, trunk.oid)) fetchTrunk(appDir, token, refs!.head)
+    if (resolveCommit(appDir, trunk.oid)) return trunk.oid
+    spinner.stop('Base not fetchable.')
+    throw new Refusal(
+      `Could not fetch the trunk tip ${trunk.oid.slice(0, 10)} from the cloud repo. Retry; if it persists, report it with \`deepspace feedback\`.`,
+      'fetch_failed',
+    )
+  }
+  const head = resolveCommit(appDir, 'HEAD')
+  if (head) return head
+  spinner.stop('No base.')
+  throw new Refusal('The repo has no commits yet — commit first, then create a workspace.', 'no_commits')
+}

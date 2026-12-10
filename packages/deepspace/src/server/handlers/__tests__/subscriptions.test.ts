@@ -139,43 +139,37 @@ describe("executeQuery with read: 'own'", () => {
   })
 
   it('default behavior: caller sees only their own row', () => {
-    const records = executeQuery(ctx, { collection: 'roles' }, 'alice', 'member')
+    const records = executeQuery(ctx, { collection: 'roles' }, { userId: 'alice', role: 'member', rbac: true })
     expect(records.map(r => r.recordId)).toEqual(['r1'])
   })
 
   it('a caller with no identity sees no rows, including other identity-less rows', () => {
     insert(db, 'c_roles', { recordId: 'r3', createdBy: '', cols: { gameId: 'g1', role: 'seer' } })
-    expect(executeQuery(ctx, { collection: 'roles' }, '', 'member')).toEqual([])
+    expect(executeQuery(ctx, { collection: 'roles' }, { userId: '', role: 'member', rbac: true })).toEqual([])
   })
 
   it('omitting skipUserRbac matches passing false (backward compat)', () => {
-    const omitted = executeQuery(ctx, { collection: 'roles' }, 'alice', 'member')
-    const explicit = executeQuery(ctx, { collection: 'roles' }, 'alice', 'member', false)
+    const omitted = executeQuery(ctx, { collection: 'roles' }, { userId: 'alice', role: 'member', rbac: true })
+    const explicit = executeQuery(ctx, { collection: 'roles' }, { userId: 'alice', role: 'member', rbac: true })
     expect(omitted.map(r => r.recordId)).toEqual(explicit.map(r => r.recordId))
   })
 
   it('skipUserRbac=true: caller sees all rows regardless of owner', () => {
-    const records = executeQuery(ctx, { collection: 'roles' }, 'alice', 'member', true)
+    const records = executeQuery(ctx, { collection: 'roles' }, { userId: 'alice', role: 'member', rbac: false })
     expect(records.map(r => r.recordId).sort()).toEqual(['r1', 'r2'])
   })
 
   it('user-supplied where filters still apply alongside skipUserRbac', () => {
     insert(db, 'c_roles', { recordId: 'r3', createdBy: 'carol', cols: { gameId: 'g2', role: 'seer' } })
 
-    const records = executeQuery(
-      ctx,
-      { collection: 'roles', where: { gameId: 'g1' } },
-      'alice', 'member', true,
+    const records = executeQuery(ctx, { collection: 'roles', where: { gameId: 'g1' } }, { userId: 'alice', role: 'member', rbac: false }
     )
     expect(records.map(r => r.recordId).sort()).toEqual(['r1', 'r2'])
   })
 
   it('where: { recordId } filters to the single row (envelope-field lookup)', () => {
     // Bob owns r2 — make sure RBAC is bypassed for this check.
-    const records = executeQuery(
-      ctx,
-      { collection: 'roles', where: { recordId: 'r2' } },
-      'alice', 'member', true,
+    const records = executeQuery(ctx, { collection: 'roles', where: { recordId: 'r2' } }, { userId: 'alice', role: 'member', rbac: false }
     )
     expect(records.map(r => r.recordId)).toEqual(['r2'])
   })
@@ -238,16 +232,16 @@ describe("executeQuery with read: 'team'", () => {
       cols: { userId: '', teamId: 'team_x', status: 'active' },
     })
     insert(db, 'c_docs', { recordId: 'd3', createdBy: '', cols: { teamId: 'team_y', title: 'Anon' } })
-    expect(executeQuery(ctx, { collection: 'docs' }, '', 'member')).toEqual([])
+    expect(executeQuery(ctx, { collection: 'docs' }, { userId: '', role: 'member', rbac: true })).toEqual([])
   })
 
   it('default behavior: SQL pushdown filters to caller\'s teams', () => {
-    const records = executeQuery(ctx, { collection: 'docs' }, 'alice', 'member')
+    const records = executeQuery(ctx, { collection: 'docs' }, { userId: 'alice', role: 'member', rbac: true })
     expect(records.map(r => r.recordId)).toEqual(['d1'])
   })
 
   it('skipUserRbac=true: pushdown is skipped, all teams returned', () => {
-    const records = executeQuery(ctx, { collection: 'docs' }, 'alice', 'member', true)
+    const records = executeQuery(ctx, { collection: 'docs' }, { userId: 'alice', role: 'member', rbac: false })
     expect(records.map(r => r.recordId).sort()).toEqual(['d1', 'd2'])
   })
 
@@ -260,7 +254,7 @@ describe("executeQuery with read: 'team'", () => {
     const spy = makeSqlSpy(db)
     const spiedCtx = makeContext(db, [teamMembersSchema, docsSchema], spy)
 
-    executeQuery(spiedCtx, { collection: 'docs' }, 'alice', 'member')
+    executeQuery(spiedCtx, { collection: 'docs' }, { userId: 'alice', role: 'member', rbac: true })
 
     const docsSelect = findSelectFor(spy, 'c_docs')
     // Team filter present in the WHERE
@@ -277,7 +271,7 @@ describe("executeQuery with read: 'team'", () => {
     const spy = makeSqlSpy(db)
     const spiedCtx = makeContext(db, [teamMembersSchema, docsSchema], spy)
 
-    executeQuery(spiedCtx, { collection: 'docs' }, 'alice', 'member', true)
+    executeQuery(spiedCtx, { collection: 'docs' }, { userId: 'alice', role: 'member', rbac: false })
 
     const docsSelect = findSelectFor(spy, 'c_docs')
     // No team IN filter, no created_by sentinel
@@ -312,12 +306,12 @@ describe("executeQuery with read: false", () => {
   })
 
   it('default behavior: viewer reads nothing', () => {
-    const records = executeQuery(ctx, { collection: 'secrets' }, 'alice', 'viewer')
+    const records = executeQuery(ctx, { collection: 'secrets' }, { userId: 'alice', role: 'viewer', rbac: true })
     expect(records).toEqual([])
   })
 
   it('skipUserRbac=true: action sees the row even with read: false', () => {
-    const records = executeQuery(ctx, { collection: 'secrets' }, 'alice', 'viewer', true)
+    const records = executeQuery(ctx, { collection: 'secrets' }, { userId: 'alice', role: 'viewer', rbac: false })
     expect(records.map(r => r.recordId)).toEqual(['s1'])
   })
 })
@@ -347,12 +341,12 @@ describe("executeQuery with read: true (regression)", () => {
   })
 
   it('returns all rows under default RBAC', () => {
-    const records = executeQuery(ctx, { collection: 'public_announcements' }, 'carol', 'member')
+    const records = executeQuery(ctx, { collection: 'public_announcements' }, { userId: 'carol', role: 'member', rbac: true })
     expect(records.map(r => r.recordId).sort()).toEqual(['a1', 'a2'])
   })
 
   it('returns identical rows with skipUserRbac=true (no regression)', () => {
-    const records = executeQuery(ctx, { collection: 'public_announcements' }, 'carol', 'member', true)
+    const records = executeQuery(ctx, { collection: 'public_announcements' }, { userId: 'carol', role: 'member', rbac: false })
     expect(records.map(r => r.recordId).sort()).toEqual(['a1', 'a2'])
   })
 })
@@ -398,12 +392,12 @@ describe('executeQuery limit', () => {
       })
     }
 
-    const records = executeQuery(ctx, { collection: 'notes', limit: 2 }, 'alice', 'member')
+    const records = executeQuery(ctx, { collection: 'notes', limit: 2 }, { userId: 'alice', role: 'member', rbac: true })
     expect(records).toHaveLength(2)
     expect(records.every(r => r.recordId.startsWith('shared-'))).toBe(true)
 
     // And the limit still caps the result: 3 readable rows, limit 2.
-    const all = executeQuery(ctx, { collection: 'notes' }, 'alice', 'member')
+    const all = executeQuery(ctx, { collection: 'notes' }, { userId: 'alice', role: 'member', rbac: true })
     expect(all).toHaveLength(3)
   })
 
@@ -423,7 +417,7 @@ describe('executeQuery limit', () => {
       })
     }
 
-    const records = executeQuery(ctx, { collection: 'notes', limit: 5 }, 'alice', 'member')
+    const records = executeQuery(ctx, { collection: 'notes', limit: 5 }, { userId: 'alice', role: 'member', rbac: true })
     expect(records.map(r => r.recordId).sort()).toEqual(['shared-0', 'shared-1', 'shared-2'])
   })
 
@@ -441,14 +435,14 @@ describe('executeQuery limit', () => {
 
     const seen: string[] = []
     for (let offset = 0; offset < 100; offset += 30) {
-      const page = executeQuery(ctx, { collection: 'notes', limit: 30 }, 'alice', 'member', false, { offset })
+      const page = executeQuery(ctx, { collection: 'notes', limit: 30 }, { userId: 'alice', role: 'member', rbac: true }, { offset })
       seen.push(...page.map(r => r.recordId))
     }
     expect(seen).toHaveLength(100)
     expect(new Set(seen).size).toBe(100)
     expect(seen.every(id => id.startsWith('shared-'))).toBe(true)
     // Without a limit, offset still counts readable records.
-    expect(executeQuery(ctx, { collection: 'notes' }, 'alice', 'member', false, { offset: 95 })).toHaveLength(5)
+    expect(executeQuery(ctx, { collection: 'notes' }, { userId: 'alice', role: 'member', rbac: true }, { offset: 95 })).toHaveLength(5)
   })
 
   it('stops at the scan cap and reports it instead of scanning forever', () => {
@@ -468,7 +462,7 @@ describe('executeQuery limit', () => {
     })
 
     const scan = { capped: false }
-    const records = executeQuery(ctx, { collection: 'notes', limit: 1 }, 'alice', 'member', false, { scan })
+    const records = executeQuery(ctx, { collection: 'notes', limit: 1 }, { userId: 'alice', role: 'member', rbac: true }, { scan })
     expect(records).toEqual([])
     expect(scan.capped).toBe(true)
   })
@@ -483,7 +477,7 @@ describe('executeQuery limit', () => {
     // Exactly MAX rows, all unreadable: exhausted, not capped — a spurious
     // `capped` here would make deleteWhere refuse a table that simply ended.
     const scan = { capped: false }
-    const records = executeQuery(ctx, { collection: 'notes', limit: 1 }, 'alice', 'member', false, { scan })
+    const records = executeQuery(ctx, { collection: 'notes', limit: 1 }, { userId: 'alice', role: 'member', rbac: true }, { scan })
     expect(records).toEqual([])
     expect(scan.capped).toBe(false)
   })
@@ -503,7 +497,7 @@ describe('executeQuery limit', () => {
       insert(db, 'c_own_notes', { recordId: `b-${i}`, createdBy: 'bob', cols: { body: 'x' } })
     }
 
-    const records = executeQuery(ctx, { collection: 'own_notes', limit: 3 }, 'alice', 'member')
+    const records = executeQuery(ctx, { collection: 'own_notes', limit: 3 }, { userId: 'alice', role: 'member', rbac: true })
     expect(records).toHaveLength(3)
     expect(records.every(r => r.createdBy === 'alice')).toBe(true)
     const select = findSelectFor(spy, 'c_own_notes')
@@ -528,7 +522,7 @@ it('offset=1 must not remove the filtered scan budget', () => {
     insert(db, 'c_notes', { recordId: String(i), createdBy: 'bob' })
   spy.queries.length = 0
   const scan = { capped: false }
-  executeQuery(ctx, { collection: 'notes', limit: 1 }, 'alice', 'member', false, {
+  executeQuery(ctx, { collection: 'notes', limit: 1 }, { userId: 'alice', role: 'member', rbac: true }, {
     offset: 1,
     scan,
   })

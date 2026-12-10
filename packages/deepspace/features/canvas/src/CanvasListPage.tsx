@@ -59,7 +59,7 @@ function CreateCanvasModal({ isOpen, onClose, onCreate }: CreateCanvasModalProps
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="e.g., Wireframe Draft"
-            className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring"
+            className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground"
             autoFocus
             onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
           />

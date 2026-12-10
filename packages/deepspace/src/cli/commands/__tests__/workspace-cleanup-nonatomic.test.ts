@@ -103,7 +103,7 @@ function mkdtemp(): string {
 /** A managed linked worktree on BRANCH at HEAD, at .deepspace/ws/<id>. */
 function addWorktree(main: string): string {
   const dir = join(main, '.deepspace', 'ws', ID.slice(3).toLowerCase())
-  materializeWorkspaceWorktree(main, dir, BRANCH, 'HEAD', ID)
+  materializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, 'HEAD')
   return dir
 }
 

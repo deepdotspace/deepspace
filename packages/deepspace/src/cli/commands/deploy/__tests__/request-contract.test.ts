@@ -7,10 +7,8 @@
  * Cloudflare incident).
  */
 
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatDeployWorkerError, requireDeployCapabilities } from '../request'
+import { commitRefusal, deployForm, formatDeployWorkerError, requireDeployCapabilities, type DeployCommitOptions } from '../request'
 import { secretsConfigCreateAction } from '../secrets'
 import { unavailableDoGuardRefusal } from '../../rollback'
 import type { DeployOutput } from '../output'
@@ -34,33 +32,85 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('deploy wire field names (source pin)', () => {
-  it('the form names the secrets config with the field the server dispatches on', () => {
-    // input.ts dispatches on the literal 'secretsConfig'; renaming the CLI
-    // side would pass every unit suite and only surface as a runtime 410.
-    const source = readFileSync(fileURLToPath(new URL('../request.ts', import.meta.url)), 'utf8')
-    expect(source).toContain("form.append('secretsConfig', secretsConfig)")
+function commitOptions(overrides: Partial<DeployCommitOptions> = {}): DeployCommitOptions {
+  return {
+    deployUrl: 'https://deploy.test',
+    appDir: '/app',
+    appId: 'app_0000000000000000000000TEST',
+    appName: 'my-app',
+    token: 't',
+    rename: false,
+    claimReleased: false,
+    ignoreStale: false,
+    bundle: {
+      worker: { main: 'index.js', modules: [{ name: 'index.js', content: 'export default {}' }] },
+      assets: [],
+      assetConfig: {},
+      doManifest: [],
+      customBindings: [],
+      appMigrations: [],
+      extraRoutes: [],
+      compatibilityDate: null,
+      compatibilityFlags: [],
+      notFoundHandling: null,
+    } as unknown as DeployCommitOptions['bundle'],
+    secretsConfig: 'prd',
+    envName: 'staging',
+    repository: {
+      commitOid: null,
+      recoverable: false,
+      deployKey: 'dk',
+      source: null,
+      sourceRevision: 0,
+      branch: null,
+      dirty: null,
+      observedRepository: null,
+    } as DeployCommitOptions['repository'],
+    output: fakeOutput(),
+    spinner: {} as DeployCommitOptions['spinner'],
+    ...overrides,
+  }
+}
+
+describe('deploy wire field names', () => {
+  it('names the secrets config with the field the server dispatches on', () => {
+    // input.ts dispatches on 'secretsConfig'; a rename on the CLI side would
+    // pass every unit suite and only surface as a runtime 410.
+    const form = deployForm(commitOptions(), false)
+    expect(form.get('secretsConfig')).toBe('prd')
+    expect(form.get('deployKey')).toBe('dk')
+    expect(form.get('confirmRename')).toBeNull()
+    expect(deployForm(commitOptions(), true).get('confirmRename')).toBe('true')
   })
 })
 
-describe('commit-race secrets_config_missing backstop (source pin)', () => {
-  // The backstop lives mid-deployBuiltBundle where a unit drive is heavy, so
-  // pin its two load-bearing properties at the source level: the CLI renders
-  // its OWN sentence (the server's body.error prose cannot know the wrangler
-  // env), and the executable action carries --env.
-  it('renders its own sentence and an env-aware action', () => {
-    const source = readFileSync(fileURLToPath(new URL('../request.ts', import.meta.url)), 'utf8')
-    const start = source.indexOf("body.code === 'secrets_config_missing'")
-    expect(start).toBeGreaterThan(-1)
-    const block = source.slice(start, start + 1200)
-    // Positive half: the bail message is OUR template literal. Negative
-    // half: no fallback chain hands the server's env-blind prose through
-    // (the rationale comment itself names body.error, so match usage).
-    expect(block).toMatch(/bail\(\s*`Secrets config "/)
-    expect(block).not.toMatch(/body\.error\s*(\?\?|\|\|)/)
-    // The action comes from the ONE shared builder (deploy/secrets.ts) so
-    // the backstop and the pre-deploy check cannot drift.
-    expect(block).toMatch(/secretsConfigCreateAction\(appDir,\s*secretsConfig,\s*envName\)/)
+describe('commit-time refusals', () => {
+  const conflict = (body: Record<string, unknown>) => new Response(JSON.stringify(body), { status: 409 })
+
+  it('answers a secrets config deleted after the pre-deploy check with its own sentence and an env-aware action', () => {
+    // The server's prose can't know the wrangler env; following it would
+    // create the config on the wrong app.
+    const refusal = commitRefusal(
+      conflict({}),
+      { code: 'secrets_config_missing', error: 'Run `deepspace secrets configs create prd`' },
+      commitOptions(),
+    )
+    expect(refusal).toMatchObject({ code: 'secrets_config_missing', actionRequired: true })
+    expect(refusal!.message).toMatch(/^Secrets config "prd" does not exist on the platform/)
+    expect(refusal!.message).not.toContain('Run `deepspace')
+    expect(refusal!.action).toEqual(secretsConfigCreateAction('/app', 'prd', 'staging'))
+  })
+
+  it('keeps exit 2 for a stale base and a release in progress, and a code on every other failure', () => {
+    expect(commitRefusal(conflict({}), { code: 'stale_base' }, commitOptions())).toMatchObject({ code: 'stale_base', actionRequired: true })
+    expect(commitRefusal(conflict({}), { code: 'release_in_progress' }, commitOptions())).toMatchObject({
+      code: 'release_in_progress',
+      actionRequired: true,
+    })
+    expect(commitRefusal(new Response('', { status: 502 }), { error: 'boom' }, commitOptions())).toMatchObject({ code: 'deploy_failed' })
+    // A conflict code named after an inherited property is not a known refusal.
+    expect(commitRefusal(conflict({}), { code: 'constructor' }, commitOptions())).toMatchObject({ code: 'constructor' })
+    expect(commitRefusal(new Response('{}', { status: 200 }), { success: true }, commitOptions())).toBeNull()
   })
 })
 

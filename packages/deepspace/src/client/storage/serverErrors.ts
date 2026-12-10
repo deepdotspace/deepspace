@@ -47,6 +47,16 @@ export function parseServerError(error: string): ServerErrorInfo {
     }
   }
 
+  // A caller who may update a record but not read it gets no reason.
+  const refusedMatch = error.match(/^UPDATE REFUSED: .* record in (\S+), /)
+  if (refusedMatch) {
+    return {
+      title: `This change to ${humanizeCollection(refusedMatch[1])} wasn't saved`,
+      detail: '',
+      isPermissionError: true,
+    }
+  }
+
   const createMatch = error.match(/^CREATE DENIED: role=(\w+), collection=(.+)/)
   if (createMatch) {
     return {

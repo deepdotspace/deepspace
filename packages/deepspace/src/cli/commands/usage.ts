@@ -24,6 +24,7 @@
 import { ensureToken } from '../auth'
 import { API_URL, DASHBOARD_URL } from '../env'
 import { apiFetch } from '../lib/api'
+import { formatCredits, formatOwedCredits } from '../lib/cli-format'
 import { defineDeepspaceCommand } from '../lib/command'
 
 interface CreditBucket {
@@ -44,17 +45,16 @@ export interface UsageSummary {
   usageByIntegration: { name: string; totalCost: number; count: number }[]
   /** Passed through on --json; not rendered in human output. */
   recentUsage: unknown[]
+  // Optional: an older api-worker sends none of the three.
+  /** Signed credit balance; below zero while the account owes. */
+  balance?: number
+  /** Credits owed, zero or more. */
+  owed?: number
+  /** When the owner's apps pause unless they add credits; null outside the grace period. */
+  pausesAt?: string | null
 }
 
-/**
- * Credits accrue in fractions (a small call can be 0.65 credits). Mirrors
- * the dashboard's CreditsMeter formatting so both surfaces read the same.
- */
-export function formatCredits(value: number): string {
-  if (value > 0 && value < 1) return '<1'
-  if (value < 10) return value.toFixed(1).replace(/\.0$/, '')
-  return Math.round(value).toLocaleString('en-US')
-}
+export { formatCredits }
 
 /** Integration costs are often sub-cent; show 4 decimals below $0.01. */
 export function formatUsd(value: number): string {
@@ -72,6 +72,20 @@ function formatDate(iso: string): string {
   })
 }
 
+// UTC with the zone named, like formatDate: a pause time must not shift with
+// the machine's timezone.
+function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZone: 'UTC',
+    timeZoneName: 'short',
+  })
+}
+
 export function renderSummary(summary: UsageSummary): string {
   const { credits, usageByIntegration } = summary
   const lines: string[] = []
@@ -86,6 +100,14 @@ export function renderSummary(summary: UsageSummary): string {
   lines.push(
     `Credits:  ${formatCredits(credits.credits)} of ${formatCredits(credits.totalAllocation)} remaining (100 credits = $1)`,
   )
+  if (summary.owed !== undefined && summary.owed > 0) {
+    lines.push(`Owed:     ${formatOwedCredits(summary.owed)} credits`)
+  }
+  if (summary.pausesAt) {
+    lines.push(
+      `Pauses:   your apps will pause at ${formatDateTime(summary.pausesAt)} unless you add credits`,
+    )
+  }
 
   // A bucket breakdown only earns space when a pool beyond the subscription
   // is in play — otherwise it would just repeat the Credits line.

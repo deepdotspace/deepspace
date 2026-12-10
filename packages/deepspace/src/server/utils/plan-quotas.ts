@@ -10,8 +10,8 @@
  * fallbacks live here.
  */
 export const DEPLOYED_APPS_DEFAULTS = {
-  free: 1,
-  starter: 4,
+  free: 3,
+  starter: 5,
   premium: 10,
   admin: 100,
 } as const

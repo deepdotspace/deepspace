@@ -176,17 +176,62 @@ export interface AwarenessStates {
 /**
  * Simple awareness implementation for presence/cursors
  */
+type AwarenessChanges = { added: number[]; updated: number[]; removed: number[] }
+/** Why awareness changed: `'timeout'` when a silent peer expired locally. */
+export type AwarenessOrigin = 'local' | 'remote' | 'timeout'
+type AwarenessListener = (changes: AwarenessChanges, origin?: AwarenessOrigin) => void
+
+/** Peers that send nothing for this long are dropped (y-protocols' default). */
+export const AWARENESS_OUTDATED_TIMEOUT_MS = 30_000
+
 export class Awareness {
   doc: Y.Doc
   clientID: number
   states: Map<number, AwarenessState> = new Map()
   private meta: Map<number, { clock: number; lastUpdated: number }> = new Map()
-  private updateListeners: Set<(changes: { added: number[]; updated: number[]; removed: number[] }) => void> = new Set()
-  private changeListeners: Set<(changes: { added: number[]; updated: number[]; removed: number[] }) => void> = new Set()
+  private updateListeners: Set<AwarenessListener> = new Set()
+  private changeListeners: Set<AwarenessListener> = new Set()
+  private readonly outdatedTimeoutMs: number
+  private checkTimer: ReturnType<typeof setInterval> | null = null
 
-  constructor(doc: Y.Doc) {
+  /**
+   * Like y-protocols, a remote state that is not renewed within
+   * `outdatedTimeoutMs` is removed (a tab that crashed or slept without a
+   * clean disconnect stops showing up), and the local state is re-sent every
+   * half timeout so idle collaborators stay visible. Pass 0 to disable.
+   */
+  constructor(doc: Y.Doc, options: { outdatedTimeoutMs?: number } = {}) {
     this.doc = doc
     this.clientID = doc.clientID
+    this.outdatedTimeoutMs = options.outdatedTimeoutMs ?? AWARENESS_OUTDATED_TIMEOUT_MS
+    // The timer starts with the first state, not here: an instance that is
+    // created and discarded (React StrictMode runs useMemo twice) never
+    // gets a destroy() call, and would keep its interval forever.
+  }
+
+  /** Starts the expiry timer if it isn't running; an instance reused after
+   *  `destroy()` (StrictMode re-runs effects on the same object) keeps working. */
+  private ensureTimer(): void {
+    if (this.checkTimer || this.outdatedTimeoutMs <= 0) return
+    this.checkTimer = setInterval(() => this.checkOutdated(), Math.max(1000, Math.floor(this.outdatedTimeoutMs / 10)))
+    ;(this.checkTimer as { unref?: () => void }).unref?.()
+  }
+
+  /** Renews the local state and drops remote states older than the timeout. */
+  checkOutdated(now = Date.now()): void {
+    const local = this.states.get(this.clientID)
+    const localMeta = this.meta.get(this.clientID)
+    if (local && localMeta && now - localMeta.lastUpdated >= this.outdatedTimeoutMs / 2) this.setLocalState(local)
+    const removed: number[] = []
+    for (const [clientId, meta] of this.meta) {
+      if (clientId === this.clientID || !this.states.has(clientId)) continue
+      if (now - meta.lastUpdated >= this.outdatedTimeoutMs) {
+        // Keep the clock so a late copy of the same update can't revive it.
+        this.states.delete(clientId)
+        removed.push(clientId)
+      }
+    }
+    if (removed.length > 0) this.emit({ added: [], updated: [], removed }, 'timeout')
   }
   
   getStates(): Map<number, AwarenessState> {
@@ -202,12 +247,20 @@ export class Awareness {
     const prevState = this.states.get(clientID)
     
     if (state === null) {
+      // Keep the clock and advance it, as y-protocols does: the "left"
+      // update must be newer than the last state peers saw, and a state set
+      // later must be newer still, or peers ignore both.
+      const meta = this.meta.get(clientID)
+      if (meta) {
+        meta.clock++
+        meta.lastUpdated = Date.now()
+      }
       this.states.delete(clientID)
-      this.meta.delete(clientID)
       if (prevState) {
         this.emit({ added: [], updated: [], removed: [clientID] })
       }
     } else {
+      this.ensureTimer()
       const meta = this.meta.get(clientID) || { clock: 0, lastUpdated: Date.now() }
       meta.clock++
       meta.lastUpdated = Date.now()
@@ -227,7 +280,7 @@ export class Awareness {
     this.setLocalState(state)
   }
   
-  on(event: 'update' | 'change', handler: (changes: { added: number[]; updated: number[]; removed: number[] }) => void): void {
+  on(event: 'update' | 'change', handler: AwarenessListener): void {
     if (event === 'update') {
       this.updateListeners.add(handler)
     } else if (event === 'change') {
@@ -235,7 +288,7 @@ export class Awareness {
     }
   }
 
-  off(event: 'update' | 'change', handler: (changes: { added: number[]; updated: number[]; removed: number[] }) => void): void {
+  off(event: 'update' | 'change', handler: AwarenessListener): void {
     if (event === 'update') {
       this.updateListeners.delete(handler)
     } else if (event === 'change') {
@@ -243,13 +296,13 @@ export class Awareness {
     }
   }
 
-  private emit(changes: { added: number[]; updated: number[]; removed: number[] }): void {
+  private emit(changes: AwarenessChanges, origin: AwarenessOrigin = 'local'): void {
     for (const handler of this.updateListeners) {
-      handler(changes)
+      handler(changes, origin)
     }
     if (changes.added.length > 0 || changes.updated.length > 0 || changes.removed.length > 0) {
       for (const handler of this.changeListeners) {
-        handler(changes)
+        handler(changes, origin)
       }
     }
   }
@@ -281,6 +334,7 @@ export class Awareness {
    * Apply awareness update from another client
    */
   applyUpdate(data: Uint8Array): { added: number[]; updated: number[]; removed: number[] } {
+    this.ensureTimer()
     const decoder = createDecoder(data)
     const len = readVarUint(decoder)
     
@@ -319,7 +373,7 @@ export class Awareness {
     }
     
     if (added.length > 0 || updated.length > 0 || removed.length > 0) {
-      this.emit({ added, updated, removed })
+      this.emit({ added, updated, removed }, 'remote')
     }
     
     return { added, updated, removed }
@@ -332,21 +386,27 @@ export class Awareness {
     const removed: number[] = []
     for (const clientId of clientIds) {
       if (this.states.has(clientId)) {
+        // The clock stays, so a delayed copy of the old state can't revive it.
         this.states.delete(clientId)
-        this.meta.delete(clientId)
         removed.push(clientId)
       }
     }
     if (removed.length > 0) {
-      this.emit({ added: [], updated: [], removed })
+      this.emit({ added: [], updated: [], removed }, 'remote')
     }
   }
 
   /** Release all state and listeners owned by this awareness instance. */
   destroy(): void {
+    if (this.checkTimer) clearInterval(this.checkTimer)
+    this.checkTimer = null
     this.setLocalState(null)
+    // Keep our own clock: an instance reused after destroy (StrictMode)
+    // must send states newer than the ones peers already saw.
+    const local = this.meta.get(this.clientID)
     this.states.clear()
     this.meta.clear()
+    if (local) this.meta.set(this.clientID, local)
     this.updateListeners.clear()
     this.changeListeners.clear()
   }
@@ -386,4 +446,44 @@ export function handleAwarenessMessage(
 export function getMessageType(data: Uint8Array): number {
   const decoder = createDecoder(data)
   return readVarUint(decoder)
+}
+
+// ============================================================================
+// YjsRoom document lifecycle, shared by the room, its worker helpers and useYjsRoom
+// ============================================================================
+
+/** Close code a YjsRoom sends when its document is deleted (`clearDocument`). */
+export const YJS_DOCUMENT_DELETED_CLOSE_CODE = 4410
+
+/** A deleted document: its id stays retired. */
+export class YjsDocumentDeletedError extends Error {
+  readonly code = 'document_deleted'
+  static readonly status = 410
+  constructor() {
+    super('This Yjs document was deleted. Deleted ids stay deleted; start a new document under a new id.')
+    this.name = 'YjsDocumentDeletedError'
+  }
+}
+
+/** An update built on changes the document doesn't have; it was not saved. */
+export class YjsUpdateMissingDependenciesError extends Error {
+  readonly code = 'missing_dependencies'
+  static readonly status = 409
+  constructor() {
+    super('This Yjs update depends on changes the document does not have; it was not saved. Build updates from readYjsDocument.')
+    this.name = 'YjsUpdateMissingDependenciesError'
+  }
+}
+
+const YJS_ROOM_ERRORS = [YjsDocumentDeletedError, YjsUpdateMissingDependenciesError]
+
+/** The HTTP status a YjsRoom answers one of its errors with, or undefined for any other error. */
+export function yjsRoomErrorStatus(error: unknown): number | undefined {
+  return YJS_ROOM_ERRORS.find((type) => error instanceof type)?.status
+}
+
+/** The error a YjsRoom answer stands for, or undefined for any other status. */
+export function yjsRoomErrorFromStatus(status: number): Error | undefined {
+  const type = YJS_ROOM_ERRORS.find((candidate) => candidate.status === status)
+  return type ? new type() : undefined
 }

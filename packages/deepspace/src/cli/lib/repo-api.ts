@@ -54,6 +54,20 @@ export interface RemoteRelease {
   sourceDirty?: boolean | null
 }
 
+/** A resume re-activates the release live before a billing pause; it is
+ *  recorded as a rollback whose config says `resumed: true`. A deploy that
+ *  resumed a paused app carries `resumed: true` too, but shipped new code, so
+ *  it is an ordinary deploy here. */
+export function isResumedRelease(release: { kind?: string; config?: unknown }): boolean {
+  const config = release.config
+  return (
+    release.kind === 'rollback' &&
+    typeof config === 'object' &&
+    config !== null &&
+    (config as { resumed?: unknown }).resumed === true
+  )
+}
+
 /**
  * How a release names the code it shipped, on the HUMAN surfaces —
  * `releases`, `status`'s Live line, and `activity`. A GitHub-source release

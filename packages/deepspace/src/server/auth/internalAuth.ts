@@ -82,3 +82,53 @@ export async function timingSafeEqualStrings(a: string, b: string): Promise<bool
   for (let i = 0; i < aBytes.length; i++) diff |= aBytes[i] ^ bBytes[i]
   return diff === 0
 }
+
+/**
+ * The token an app presents as `x-app-identity-token`, under the platform
+ * identity secret. In generation 0 (never rotated or transferred) it is
+ * exactly the original `HMAC(appId)`, 64 hex characters; in generation n it
+ * is `<n>.<HMAC(appId@n)>`. The generation travels in the token so a
+ * verifier checks the MAC before reading anything; the registry then only
+ * confirms that the generation is the app's current one.
+ */
+export async function appIdentityToken(secret: string, appId: string, credentialsGeneration: number): Promise<string> {
+  if (credentialsGeneration === 0) return computeHmacHex(secret, appId)
+  return `${credentialsGeneration}.${await computeHmacHex(secret, `${appId}@${credentialsGeneration}`)}`
+}
+
+const APP_IDENTITY_TOKEN_RE = /^(?:([1-9]\d{0,15})\.)?[0-9a-f]{64}$/
+
+export type AppIdentityVerification<App> =
+  | { ok: true; app: App }
+  /** `invalid`: not a token for this app id, or not the app's current generation.
+   *  `unknown_app`: an authentic token for an app the registry no longer has. */
+  | { ok: false; reason: 'invalid' | 'unknown_app' }
+
+/**
+ * Verify an app identity token: the MAC first, locally, then the generation
+ * against the app's registry row. `lookup` runs only for an authentic token,
+ * so a forged one never reaches the registry, and a wrong token reads the
+ * same whether or not the app exists. When the token is newer than the
+ * looked-up generation, `lookup` runs once more with `{ fresh: true }`, so a
+ * caching lookup accepts a just-rotated token at once. An older token is
+ * refused from the cache: generations only go up, so it is revoked, and a
+ * live app still sending it must not cost a registry read per call.
+ */
+export async function verifyAppIdentityToken<App extends { credentialsGeneration: number }>(
+  secret: string,
+  appId: string,
+  token: string,
+  lookup: (appId: string, options?: { fresh?: boolean }) => Promise<App | null>,
+): Promise<AppIdentityVerification<App>> {
+  const match = APP_IDENTITY_TOKEN_RE.exec(token)
+  if (!match) return { ok: false, reason: 'invalid' }
+  const generation = match[1] ? Number(match[1]) : 0
+  if (!(await timingSafeEqualStrings(token, await appIdentityToken(secret, appId, generation)))) {
+    return { ok: false, reason: 'invalid' }
+  }
+  let app = await lookup(appId)
+  if (app && generation > app.credentialsGeneration) app = await lookup(appId, { fresh: true })
+  if (!app) return { ok: false, reason: 'unknown_app' }
+  if (app.credentialsGeneration !== generation) return { ok: false, reason: 'invalid' }
+  return { ok: true, app }
+}

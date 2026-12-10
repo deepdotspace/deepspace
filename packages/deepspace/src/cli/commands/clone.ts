@@ -106,8 +106,8 @@ export default defineDeepspaceCommand({
     // one is ours to tidy on failure.
     const dirPreexisted = validateCloneTarget(dir)
 
-    const spinner = args.json ? null : createSpinner()
-    spinner?.start(`Resolving ${selector}…`)
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
+    spinner.start(`Resolving ${selector}…`)
     const token = await ensureToken()
     const deployUrl = deployBaseUrl()
     const appId = await resolveAppSelector(deployUrl, token, selector)
@@ -117,11 +117,11 @@ export default defineDeepspaceCommand({
     // A GitHub-source app is refused by the SERVER at this read
     // (`source_managed_by_github` — a registry field check; source latches
     // permanently at the app's first release, so no ledger consult exists).
-    spinner?.message(`Checking ${selector}'s cloud repo…`)
+    spinner.message(`Checking ${selector}'s cloud repo…`)
     const remote = await repoApi(deployUrl, token, appId).getRefs()
     const branches = (remote?.refs ?? []).filter((r) => r.name.startsWith('refs/heads/'))
     if (!remote || branches.length === 0) {
-      spinner?.stop('Nothing to clone.')
+      spinner.stop('Nothing to clone.')
       throw new Refusal(
         `${selector} has no cloud repo history yet. Its owner (or their agent) needs to run \`deepspace push\` from the app's repo first.`,
         'no_cloud_repo',
@@ -129,7 +129,7 @@ export default defineDeepspaceCommand({
     }
 
     // Real git does the transfer; auth rides in env, never argv.
-    spinner?.message(`Cloning ${selector}…`)
+    spinner.message(`Cloning ${selector}…`)
     try {
       runGitRemote(process.cwd(), token, [
         'clone',
@@ -163,7 +163,7 @@ export default defineDeepspaceCommand({
 
     const head = resolveCommit(dir, 'HEAD')
     const branch = currentBranch(dir)
-    spinner?.stop(
+    spinner.stop(
       `Cloned ${selector} (${branches.length} ${branches.length === 1 ? 'branch' : 'branches'}) into ${basename(dir)}/ at ${head?.slice(0, 10) ?? '(unborn)'}.`,
     )
 

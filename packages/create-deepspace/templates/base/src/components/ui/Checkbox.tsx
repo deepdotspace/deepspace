@@ -42,7 +42,8 @@ function Checkbox({ className, checked, defaultChecked, onCheckedChange, ...prop
       }}
       className={cn(
         'peer grid h-4 w-4 shrink-0 place-content-center rounded-[5px] border border-input shadow-sm transition-colors',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background',
+        // Too small for the inset ring and its band: the ring goes just outside.
+        'focus-ring:inset-ring-0 focus-ring:outline-offset-2',
         'disabled:cursor-not-allowed disabled:opacity-50',
         'data-[checked]:border-primary data-[checked]:bg-primary data-[checked]:text-primary-foreground',
         'data-[indeterminate]:border-primary data-[indeterminate]:bg-primary data-[indeterminate]:text-primary-foreground',

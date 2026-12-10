@@ -90,35 +90,28 @@ describe('claimable record ownership', () => {
       },
     }
     const ctx = makeContext(projects)
-    const created = putRecord(
-      ctx,
-      'projects',
-      'p1',
-      { name: 'Launch', settings: { model: 'fast' }, editorIds: ['user-2'], body: 'v1' },
-      'user-1',
-      'member',
-    )
+    const created = putRecord(ctx, { userId: 'user-1', role: 'member', rbac: true }, { collection: 'projects', recordId: 'p1', data: { name: 'Launch', settings: { model: 'fast' }, editorIds: ['user-2'], body: 'v1' } })
     expect(created).toMatchObject({ success: true })
 
-    expect(putRecord(ctx, 'projects', 'p1', { body: 'v2' }, 'user-2', 'member')).toMatchObject({
+    expect(putRecord(ctx, { userId: 'user-2', role: 'member', rbac: true }, { collection: 'projects', recordId: 'p1', data: { body: 'v2' } })).toMatchObject({
       success: true,
     })
     expect(
-      putRecord(ctx, 'projects', 'p1', { settings: { model: 'slow' } }, 'user-2', 'member'),
+      putRecord(ctx, { userId: 'user-2', role: 'member', rbac: true }, { collection: 'projects', recordId: 'p1', data: { settings: { model: 'slow' } } }),
     ).toMatchObject({
       success: false,
       error: "FIELD ERROR: Role 'member' cannot modify field 'settings' as a collaborator",
     })
     // Echoing an unchanged owner-only field is still not a change.
     expect(
-      putRecord(ctx, 'projects', 'p1', { name: 'Launch', body: 'v3' }, 'user-2', 'member'),
+      putRecord(ctx, { userId: 'user-2', role: 'member', rbac: true }, { collection: 'projects', recordId: 'p1', data: { name: 'Launch', body: 'v3' } }),
     ).toMatchObject({ success: true })
     expect(
-      putRecord(ctx, 'projects', 'p1', { settings: { model: 'slow' } }, 'user-1', 'member'),
+      putRecord(ctx, { userId: 'user-1', role: 'member', rbac: true }, { collection: 'projects', recordId: 'p1', data: { settings: { model: 'slow' } } }),
     ).toMatchObject({ success: true })
 
     // A relationship the object does not list may write nothing.
-    expect(putRecord(ctx, 'projects', 'p1', { body: 'v4' }, 'user-3', 'reviewer')).toMatchObject({
+    expect(putRecord(ctx, { userId: 'user-3', role: 'reviewer', rbac: true }, { collection: 'projects', recordId: 'p1', data: { body: 'v4' } })).toMatchObject({
       success: false,
       error: "FIELD ERROR: Role 'reviewer' cannot modify field 'body' as neither owner nor collaborator",
     })
@@ -133,18 +126,25 @@ describe('claimable record ownership', () => {
     expect(
       putRecord(
         ctx,
-        'tasks',
-        'forged-state',
-        { title: 'Forged', internalState: 'approved' },
-        'user-1',
-        'member',
+        { userId: 'user-1', role: 'member', rbac: true },
+        {
+          collection: 'tasks',
+          recordId: 'forged-state',
+          data: { title: 'Forged', internalState: 'approved' },
+        },
       ),
     ).toMatchObject({
       success: false,
       error: "FIELD ERROR: Role 'member' cannot modify field 'internalState'",
     })
 
-    expect(putRecord(ctx, 'tasks', 'safe', { title: 'Safe' }, 'user-1', 'member')).toMatchObject({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'safe', data: { title: 'Safe' } },
+      ),
+    ).toMatchObject({
       success: true,
     })
     expect(getRecord(ctx.sql, 'tasks', 'safe', schema)?.data.internalState).toBe('pending')
@@ -154,24 +154,24 @@ describe('claimable record ownership', () => {
     const ctx = makeContext()
     const forgedCreate = putRecord(
       ctx,
-      'tasks',
-      'forged',
-      { title: 'Forged', claimedById: 'user-2' },
-      'user-1',
-      'member',
+      { userId: 'user-1', role: 'member', rbac: true },
+      { collection: 'tasks', recordId: 'forged', data: { title: 'Forged', claimedById: 'user-2' } },
     )
     expect(forgedCreate).toMatchObject({ success: false })
 
-    expect(putRecord(ctx, 'tasks', 'task-1', { title: 'Open' }, 'user-1', 'member')).toMatchObject({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'task-1', data: { title: 'Open' } },
+      ),
+    ).toMatchObject({
       success: true,
     })
     const forgedClaim = putRecord(
       ctx,
-      'tasks',
-      'task-1',
-      { claimedById: 'user-2' },
-      'user-1',
-      'member',
+      { userId: 'user-1', role: 'member', rbac: true },
+      { collection: 'tasks', recordId: 'task-1', data: { claimedById: 'user-2' } },
     )
     expect(forgedClaim).toMatchObject({ success: false })
   })
@@ -181,53 +181,80 @@ describe('claimable record ownership', () => {
     expect(
       putRecord(
         ctx,
-        'tasks',
-        'alias-only',
-        { title: 'Forged', col_claimedbyid: 'user-2' },
-        'user-1',
-        'member',
+        { userId: 'user-1', role: 'member', rbac: true },
+        {
+          collection: 'tasks',
+          recordId: 'alias-only',
+          data: { title: 'Forged', col_claimedbyid: 'user-2' },
+        },
       ),
     ).toMatchObject({ success: false })
     expect(
       putRecord(
         ctx,
-        'tasks',
-        'collision',
-        { title: 'Forged', claimedById: 'user-1', col_claimedbyid: 'user-2' },
-        'user-1',
-        'member',
+        { userId: 'user-1', role: 'member', rbac: true },
+        {
+          collection: 'tasks',
+          recordId: 'collision',
+          data: { title: 'Forged', claimedById: 'user-1', col_claimedbyid: 'user-2' },
+        },
       ),
     ).toMatchObject({ success: false })
 
-    expect(putRecord(ctx, 'tasks', 'task-1', { title: 'Open' }, 'user-1', 'member')).toMatchObject({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'task-1', data: { title: 'Open' } },
+      ),
+    ).toMatchObject({
       success: true,
     })
     expect(
-      putRecord(ctx, 'tasks', 'task-1', { col_claimedbyid: 'user-2' }, 'user-1', 'member'),
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'task-1', data: { col_claimedbyid: 'user-2' } },
+      ),
     ).toMatchObject({ success: false })
     expect(getRecord(ctx.sql, 'tasks', 'task-1', schema)?.data.claimedById).toBeUndefined()
   })
 
   it('allows self-claim, self-unclaim, and trusted admin assignment', () => {
     const ctx = makeContext()
-    expect(putRecord(ctx, 'tasks', 'task-1', { title: 'Open' }, 'user-1', 'member')).toMatchObject({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'task-1', data: { title: 'Open' } },
+      ),
+    ).toMatchObject({
       success: true,
     })
     expect(
-      putRecord(ctx, 'tasks', 'task-1', { claimedById: 'user-1' }, 'user-1', 'member'),
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'task-1', data: { claimedById: 'user-1' } },
+      ),
     ).toMatchObject({ success: true })
     expect(
-      putRecord(ctx, 'tasks', 'task-1', { claimedById: null }, 'user-1', 'member'),
+      putRecord(
+        ctx,
+        { userId: 'user-1', role: 'member', rbac: true },
+        { collection: 'tasks', recordId: 'task-1', data: { claimedById: null } },
+      ),
     ).toMatchObject({ success: true })
     expect(getRecord(ctx.sql, 'tasks', 'task-1', schema)?.data.claimedById).toBeUndefined()
     expect(
       putRecord(
         ctx,
-        'tasks',
-        'admin-task',
-        { title: 'Assigned', claimedById: 'user-2' },
-        'admin-1',
-        'admin',
+        { userId: 'admin-1', role: 'admin', rbac: true },
+        {
+          collection: 'tasks',
+          recordId: 'admin-task',
+          data: { title: 'Assigned', claimedById: 'user-2' },
+        },
       ),
     ).toMatchObject({ success: true })
   })
@@ -266,7 +293,13 @@ describe('live read access', () => {
     const messagesFor = (userId: string) =>
       send.mock.calls.filter(([ws]) => ws === sockets[userId]).map(([, message]) => message)
     const save = (data: Record<string, unknown>) => {
-      expect(putRecord(ctx, 'documents', 'doc-1', data, 'owner', 'admin').success).toBe(true)
+      expect(
+        putRecord(
+          ctx,
+          { userId: 'owner', role: 'admin', rbac: true },
+          { collection: 'documents', recordId: 'doc-1', data: data },
+        ).success,
+      ).toBe(true)
     }
     return { ctx, send, messagesFor, save }
   }
@@ -372,7 +405,10 @@ describe('live read access', () => {
     const h = setup()
     h.save({ collaborators: ['reader'] })
     h.send.mockClear()
-    expect(deleteRecord(h.ctx, 'documents', 'doc-1', 'owner', 'admin').success).toBe(true)
+    expect(
+      deleteRecord(h.ctx, { userId: 'owner', role: 'admin', rbac: true }, 'documents', 'doc-1')
+        .success,
+    ).toBe(true)
     expect(h.messagesFor('reader')).toMatchObject([{ payload: { changeType: 'delete' } }])
     expect(h.messagesFor('unrelated')).toEqual([])
   })

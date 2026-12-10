@@ -81,7 +81,7 @@ describe('usePresenceRoom auth', () => {
 
     expect(providerToken).toHaveBeenCalledOnce()
     expect(defaultToken).not.toHaveBeenCalled()
-    expect(openedUrls).toEqual(['ws://localhost:3000/ws/presence/minimal-presence-repro'])
+    expect(openedUrls).toEqual(['ws://localhost:3000/ws/presence/minimal-presence-repro?ds_wait=1'])
   })
 
   it('keeps the standalone global-token fallback outside RecordProvider', async () => {
@@ -96,7 +96,7 @@ describe('usePresenceRoom auth', () => {
     expect(defaultToken).toHaveBeenCalledOnce()
     expect(providerToken).not.toHaveBeenCalled()
     expect(openedUrls).toEqual([
-      'ws://localhost:3000/ws/presence/minimal-presence-repro?token=standalone-token',
+      'ws://localhost:3000/ws/presence/minimal-presence-repro?token=standalone-token&ds_wait=1',
     ])
   })
 
@@ -119,13 +119,13 @@ describe('usePresenceRoom auth', () => {
       root.render(<Probe />)
       await Promise.resolve()
     })
-    expect(openedUrls).toEqual(['ws://localhost:3000/ws/presence/minimal-presence-repro'])
+    expect(openedUrls).toEqual(['ws://localhost:3000/ws/presence/minimal-presence-repro?ds_wait=1'])
 
     await act(async () => {
       resolveFirst?.('stale-token')
       await Promise.resolve()
     })
-    expect(openedUrls).toEqual(['ws://localhost:3000/ws/presence/minimal-presence-repro'])
+    expect(openedUrls).toEqual(['ws://localhost:3000/ws/presence/minimal-presence-repro?ds_wait=1'])
   })
 
   it('clears the prior connection and peers while replacement auth is pending', async () => {

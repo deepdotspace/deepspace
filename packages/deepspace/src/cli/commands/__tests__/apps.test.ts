@@ -112,6 +112,39 @@ describe('app list', () => {
     expect(lines.join('\n')).toContain('—')
   })
 
+  it('shows a paused app as paused in STATUS, keeping the columns aligned', async () => {
+    const row = (appId: string, name: string, extra: Record<string, unknown>) => ({
+      appId,
+      status: 'active',
+      createdAt: '2026-08-01T00:00:00.000Z',
+      deployedAt: '2026-08-02T00:00:00.000Z',
+      name,
+      url: `https://${name}.app.space`,
+      role: 'owner',
+      ...extra,
+    })
+    const lines = stubList({
+      apps: [
+        row(APP, 'pulseboard', { pauseState: 'paused', pausedAt: '2026-12-04T20:44:00.000Z' }),
+        row(OFFERED, 'atlas', { pauseState: 'pausing', pausedAt: null }),
+        // An older deploy worker sends no pauseState.
+        row('app_01HZXYABCDEFGHJKMNPQRSTVWZ', 'live-one', {}),
+      ],
+      pendingTransfers: [],
+    })
+
+    await command.run({ args: { json: false } })
+
+    const [header, ...rows] = lines
+    const statusAt = header!.indexOf('STATUS')
+    const roleAt = header!.indexOf('ROLE')
+    expect(rows[0]!.slice(statusAt, roleAt).trim()).toBe('paused')
+    expect(rows[1]!.slice(statusAt, roleAt).trim()).toBe('pausing')
+    expect(rows[2]!.slice(statusAt, roleAt).trim()).toBe('active')
+    for (const line of rows.slice(0, 3)) expect(line.slice(roleAt, roleAt + 5)).toBe('owner')
+    expect(lines.join('\n')).toContain('run `deepspace app resume <APP ID>`')
+  })
+
   it('surfaces a transfer offer addressed to the caller, with how to accept it', async () => {
     const lines = stubList({
       apps: [],

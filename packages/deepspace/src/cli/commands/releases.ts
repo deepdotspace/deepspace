@@ -13,7 +13,7 @@ import * as p from '@clack/prompts'
 import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { resolveAppTarget, assertAppTargetResolvable, parseWranglerEnvArg } from '../lib/app-target'
-import { releaseSourceLabel, repoApi } from '../lib/repo-api'
+import { isResumedRelease, releaseSourceLabel, repoApi } from '../lib/repo-api'
 import { displayText } from '../lib/cli-format'
 import { actorLabels } from '../lib/actor-labels'
 import { parseLimitArg } from '../lib/citty-args'
@@ -53,12 +53,12 @@ export default defineDeepspaceCommand({
     // BEFORE the token read so it never surfaces as not_authenticated.
     assertAppTargetResolvable(appArg, { wranglerEnv: envArg })
     const { wranglerEnv } = parseWranglerEnvArg(envArg)
-    const spinner = args.json ? null : createSpinner()
-    spinner?.start('Loading release history…')
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
+    spinner.start('Loading release history…')
     const token = await ensureToken()
     const appId = await resolveAppTarget(DEPLOY_URL, token, appArg, { wranglerEnv: envArg })
     const { releases } = await repoApi(DEPLOY_URL, token, appId).listReleases(limit)
-    spinner?.stop(`Loaded ${releases.length} ${releases.length === 1 ? 'release' : 'releases'}.`)
+    spinner.stop(`Loaded ${releases.length} ${releases.length === 1 ? 'release' : 'releases'}.`)
 
     if (!args.json) {
       if (releases.length === 0) {
@@ -73,8 +73,10 @@ export default defineDeepspaceCommand({
           // regex upstream is a bound, not a substitute for escaping here.
           const source = displayText(releaseSourceLabel(r))
           const rollback = r.rollbackAvailable ? 'rollback available' : 'rollback unavailable'
+          // A resume is a rollback-kind release of the bundle already live before the pause.
+          const kind = isResumedRelease(r) ? 'resumed' : r.kind
           console.log(
-            `#${r.seq}  ${r.id}  ${r.kind.padEnd(8)}  ${r.createdAt}  ${actors.get(r.actor) ?? r.actor}  ${source}  ${rollback}`,
+            `#${r.seq}  ${r.id}  ${kind.padEnd(8)}  ${r.createdAt}  ${actors.get(r.actor) ?? r.actor}  ${source}  ${rollback}`,
           )
         }
         p.log.info(

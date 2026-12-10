@@ -8,11 +8,19 @@
  * and remote cursors are painted by `@tiptap/extension-collaboration-caret`.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react'
 import { useParams, useNavigate, useRouteError, isRouteErrorResponse } from 'react-router-dom'
 import { getUserColor, useMutations, useQuery, useUser, useYjsRoom } from 'deepspace'
 import { ArrowLeft, AlertTriangle, List as ListIcon, RefreshCw, Share2 } from 'lucide-react'
-import { Badge } from '@/components/ui'
+import { Badge, useToast } from '@/components/ui'
 import { type Editor, useEditorState } from '@tiptap/react'
 import { useDocEditor } from './editor/useDocEditor'
 import { DocEditorSurface, PAGE_HEIGHT_PX, PAGE_WIDTH_PX } from './editor/DocEditorSurface'
@@ -98,7 +106,7 @@ function InlineTitle({
           setEditing(false)
         }
       }}
-      className="min-w-0 flex-1 rounded border px-2 py-0.5 text-lg font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/35"
+      className="min-w-0 flex-1 rounded border px-2 py-0.5 text-lg font-semibold"
       style={{
         borderColor: 'var(--documents-el-line)',
         backgroundColor: 'var(--documents-el-bg)',
@@ -131,6 +139,21 @@ function InlineTitle({
  *     reconnect; the overlay locks the UI immediately so no further edits are
  *     attempted, and tells the user to refresh to leave.
  */
+const ACCESS_CHANGE_COPY: Record<AccessChangeKind, { title: string; body: string }> = {
+  revoked: {
+    title: 'Your access has been removed',
+    body: 'The owner has removed your access to this document. Refresh to continue.',
+  },
+  upgrade: {
+    title: 'You can now edit this document',
+    body: 'The owner gave you editor access. Refresh to reload the document with editing enabled.',
+  },
+  downgrade: {
+    title: "You're now view-only",
+    body: 'The owner changed your access to view-only. Refresh to reload the document.',
+  },
+}
+
 function AccessChangedOverlay({
   kind,
   onRefresh,
@@ -138,18 +161,7 @@ function AccessChangedOverlay({
   kind: AccessChangeKind
   onRefresh: () => void
 }) {
-  const title =
-    kind === 'revoked'
-      ? 'Your access has been removed'
-      : kind === 'upgrade'
-        ? 'You can now edit this document'
-        : "You're now view-only"
-  const body =
-    kind === 'revoked'
-      ? 'The owner has removed your access to this document. Refresh to continue.'
-      : kind === 'upgrade'
-        ? 'The owner gave you editor access. Refresh to reload the document with editing enabled.'
-        : 'The owner changed your access to view-only. Refresh to reload the document.'
+  const { title, body } = ACCESS_CHANGE_COPY[kind]
 
   return (
     <div
@@ -275,19 +287,7 @@ export default function DocumentsEditorPage() {
   const { docId } = useParams<{ docId: string }>()
   const navigate = useNavigate()
   const { user } = useUser()
-
-  const { records: documents, status } = useQuery<DocumentsDocumentFields>('documents', {
-    orderBy: 'createdAt',
-    orderDir: 'desc',
-  })
-
-  const selectedDoc = useMemo(
-    () => (docId ? documents.find((d) => d.recordId === docId) : null),
-    [documents, docId],
-  )
-
-  const { put, ready: documentsMutationsReady } = useMutations<DocumentsDocumentFields>('documents')
-  const documentWritesReady = recordsReadyForMutation(status, documentsMutationsReady)
+  const { selectedDoc, phase, writesReady, saveTitle } = useDocumentRecord(docId)
 
   // The text helper remains available to consumers of useYjsRoom; this editor
   // binds Tiptap directly to Y.XmlFragment('default') on the returned document.
@@ -313,66 +313,10 @@ export default function DocumentsEditorPage() {
   } = presenceAccess
 
   const [inviteOpen, setInviteOpen] = useState(false)
+  const [canvasZoom, setCanvasZoom] = useCanvasZoom()
+  const [outlineOpen, setOutlineOpen] = useStoredOutlineOpen()
 
-  const [canvasZoom, setCanvasZoom] = useState(() => {
-    if (typeof window === 'undefined') return 1
-    try {
-      const raw = sessionStorage.getItem(CANVAS_ZOOM_KEY)
-      const v = raw == null ? 1 : Number.parseFloat(raw)
-      return normalizeZoom(Number.isFinite(v) ? v : 1)
-    } catch {
-      return 1
-    }
-  })
-
-  const [outlineOpen, setOutlineOpen] = useState(() => {
-    if (typeof window === 'undefined') return true
-    try {
-      return window.localStorage.getItem(OUTLINE_OPEN_KEY) !== '0'
-    } catch {
-      return true
-    }
-  })
-
-  useEffect(() => {
-    try {
-      sessionStorage.setItem(CANVAS_ZOOM_KEY, String(canvasZoom))
-    } catch {
-      /* ignore */
-    }
-  }, [canvasZoom])
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey) return
-      const key = event.key
-      const isZoomIn = key === '+' || key === '='
-      const isZoomOut = key === '-' || key === '_'
-      const isReset = key === '0'
-      if (!isZoomIn && !isZoomOut && !isReset) return
-
-      event.preventDefault()
-      event.stopPropagation()
-      setCanvasZoom((current) => {
-        if (isReset) return 1
-        return normalizeZoom(current + (isZoomIn ? KEYBOARD_ZOOM_STEP : -KEYBOARD_ZOOM_STEP))
-      })
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [])
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(OUTLINE_OPEN_KEY, outlineOpen ? '1' : '0')
-    } catch {
-      /* ignore */
-    }
-  }, [outlineOpen])
-
-  // Tiptap editor --------------------------------------------------------------
-  const userName = user?.name?.trim() || user?.email?.trim() || 'Guest'
-  const userColor = useMemo(() => getUserColor(user?.id ?? 'anon'), [user?.id])
+  const { name: userName, color: userColor } = useEditorIdentity(user)
   const editor = useDocEditor({
     doc,
     awareness,
@@ -391,25 +335,12 @@ export default function DocumentsEditorPage() {
     access: presenceAccess,
   })
 
-  // Outline --------------------------------------------------------------------
   const outlineEntries = useOutlineEntries(editor)
   const jumpToHeading = useCallback(
-    (pos: number) => {
-      if (!editor) return
-      editor.chain().focus().setTextSelection(pos).scrollIntoView().run()
-    },
+    (pos: number) => editor?.chain().focus().setTextSelection(pos).scrollIntoView().run(),
     [editor],
   )
-
-  // Title save -----------------------------------------------------------------
-  const docTitle = selectedDoc?.data.title?.trim() || 'Untitled Document'
-  const handleTitleSave = useCallback(
-    async (next: string) => {
-      if (!documentWritesReady || !selectedDoc) return
-      await put(selectedDoc.recordId, { ...selectedDoc.data, title: next }).catch(() => {})
-    },
-    [documentWritesReady, put, selectedDoc],
-  )
+  const backToLibrary = () => navigate('/documents')
 
   /**
    * Loading / not-found are intentionally NOT alternative early-return
@@ -420,22 +351,6 @@ export default function DocumentsEditorPage() {
    * the header, toolbar shell, and paper stay stable while the connection
    * finishes and document content hydrates from the room.
    */
-  const isLoading = status === 'loading'
-  const [showNotFound, setShowNotFound] = useState(false)
-
-  useEffect(() => {
-    if (isLoading || selectedDoc) {
-      setShowNotFound(false)
-      return
-    }
-
-    const id = window.setTimeout(() => setShowNotFound(true), DOC_NOT_FOUND_GRACE_MS)
-    return () => window.clearTimeout(id)
-  }, [docId, isLoading, selectedDoc])
-
-  const docResolutionPending = isLoading || (!selectedDoc && !showNotFound)
-  const docMissing = !isLoading && !selectedDoc && showNotFound
-
   return (
     <div
       className="documents-feature-scope flex h-full flex-col overflow-hidden print:h-auto print:overflow-visible"
@@ -450,7 +365,7 @@ export default function DocumentsEditorPage() {
       >
         <button
           type="button"
-          onClick={() => navigate('/documents')}
+          onClick={backToLibrary}
           className="rounded-lg p-1.5 transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
           style={{ color: 'var(--documents-el-muted)' }}
           title="Back to documents"
@@ -459,122 +374,38 @@ export default function DocumentsEditorPage() {
         </button>
 
         <InlineTitle
-          title={docTitle}
-          canEdit={Boolean(isOwner && documentWritesReady)}
-          onSave={handleTitleSave}
+          title={selectedDoc?.data.title?.trim() || 'Untitled Document'}
+          canEdit={Boolean(isOwner && writesReady)}
+          onSave={saveTitle}
         />
 
         <DocumentsPresence participants={presenceParticipants} typingNames={typingNames} />
 
         <div className="flex shrink-0 items-center gap-3">
-          {isOwner ? (
-            <button
-              type="button"
-              onClick={() => setInviteOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
-              style={{
-                borderColor: 'var(--documents-el-line)',
-                color: 'var(--documents-el-muted)',
-                backgroundColor: 'transparent',
-              }}
-              title="Share this document"
-            >
-              <Share2 className="h-3.5 w-3.5" />
-              Share
-            </button>
-          ) : effectiveRole === 'editor' || effectiveRole === 'viewer' ? (
-            <span
-              className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium"
-              style={{
-                borderColor: 'var(--documents-el-line)',
-                color: 'var(--documents-el-muted)',
-              }}
-            >
-              {effectiveRole === 'editor' ? 'Shared editor' : 'Shared viewer'}
-            </span>
-          ) : null}
-          {connected && synced ? (
-            <span
-              className="flex items-center gap-1.5 text-xs tabular-nums"
-              style={{ color: 'var(--documents-el-muted)' }}
-            >
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden />
-              Synced
-            </span>
-          ) : connected ? (
-            <span
-              className="flex items-center gap-1.5 text-xs tabular-nums"
-              style={{ color: 'var(--documents-el-muted)' }}
-            >
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" aria-hidden />
-              Connecting…
-            </span>
-          ) : (
-            <span
-              className="flex items-center gap-1.5 text-xs tabular-nums"
-              style={{ color: 'var(--documents-el-muted)' }}
-            >
-              <span className="h-1.5 w-1.5 rounded-full bg-slate-400" aria-hidden />
-              Offline
-            </span>
-          )}
-          {effectiveRole === 'owner' ? (
-            <Badge variant="success">Owner</Badge>
-          ) : effectiveRole === 'editor' ? (
-            <Badge variant="success">Editor</Badge>
-          ) : effectiveRole === 'viewer' ? (
-            <Badge variant="secondary">Viewer</Badge>
-          ) : effectiveCanWrite ? (
-            <Badge variant="success">Edit</Badge>
-          ) : (
-            <Badge variant="secondary">View</Badge>
-          )}
+          <ShareControl
+            isOwner={Boolean(isOwner)}
+            role={effectiveRole}
+            onShare={() => setInviteOpen(true)}
+          />
+          <SyncStatus connected={connected} synced={synced} />
+          <RoleBadge role={effectiveRole} canWrite={effectiveCanWrite} />
         </div>
       </header>
 
-      {showReadOnlyDocUx ? (
-        <div
-          className="relative z-10 flex shrink-0 items-center gap-2 border-b px-4 py-2 text-sm print:hidden"
-          style={{
-            borderColor: 'var(--documents-el-line)',
-            backgroundColor: 'color-mix(in srgb, var(--documents-el-muted) 12%, transparent)',
-            color: 'var(--documents-el-muted)',
-          }}
-        >
-          {effectiveRole === 'viewer'
-            ? 'You have view-only access to this document. Ask the owner for editor access.'
-            : 'You are viewing this document in read-only mode.'}
-        </div>
-      ) : null}
+      {showReadOnlyDocUx ? <ReadOnlyBanner role={effectiveRole} /> : null}
 
       <DocumentsTiptapToolbar
         editor={editor}
         disabled={!synced || !effectiveCanWrite}
         canvasZoom={canvasZoom}
-        onCanvasZoomChange={(z) => setCanvasZoom(normalizeZoom(z))}
+        onCanvasZoomChange={setCanvasZoom}
       />
 
       <div className="relative flex min-h-0 flex-1 flex-col print:block">
         {outlineOpen ? (
           <DocumentsOutlinePanel entries={outlineEntries} onJumpTo={jumpToHeading} />
         ) : null}
-
-        <button
-          type="button"
-          data-testid="toggle-outline"
-          onClick={() => setOutlineOpen((o) => !o)}
-          title={outlineOpen ? 'Hide document outline' : 'Show document outline'}
-          style={{
-            top: 12,
-            left: outlineOpen ? DOCUMENT_OUTLINE_WIDTH_PX + 10 : 12,
-            borderColor: 'color-mix(in srgb, var(--documents-el-line) 85%, transparent)',
-            backgroundColor: 'color-mix(in srgb, var(--documents-el-surface) 92%, transparent)',
-            color: 'var(--documents-el-muted)',
-          }}
-          className={`absolute z-[36] flex h-9 w-9 items-center justify-center rounded-full border shadow-md backdrop-blur-md transition-[left,box-shadow,color] duration-200 ease-out hover:bg-black/[0.06] hover:text-[color:var(--documents-el-text)] hover:shadow-lg print:hidden dark:border-white/12 dark:hover:bg-white/[0.08] ${outlineOpen ? 'text-[color:var(--documents-el-text)]' : ''}`}
-        >
-          <ListIcon className="h-4 w-4" strokeWidth={2} />
-        </button>
+        <OutlineToggle open={outlineOpen} onToggle={() => setOutlineOpen((o) => !o)} />
 
         <div
           data-testid="doc-canvas-zoom"
@@ -584,27 +415,7 @@ export default function DocumentsEditorPage() {
             paddingLeft: outlineOpen ? DOCUMENT_OUTLINE_WIDTH_PX : 0,
           }}
         >
-          {docMissing ? (
-            <div className="documents-paged-editor-canvas flex h-full min-h-0 w-full flex-1 flex-col items-center justify-center gap-4 px-6">
-              <p className="text-sm" style={{ color: 'var(--documents-el-muted)' }}>
-                This document is private. Ask the owner for an invite.
-              </p>
-              <button
-                type="button"
-                onClick={() => navigate('/documents')}
-                className="rounded-lg px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
-                style={{ backgroundColor: 'var(--documents-el-accent)' }}
-              >
-                Back to documents
-              </button>
-            </div>
-          ) : editor && !docResolutionPending ? (
-            <DocEditorSurface editor={editor} />
-          ) : (
-            <DocumentsEditorLoadingSurface
-              label={isLoading ? 'Opening document...' : 'Resolving document...'}
-            />
-          )}
+          <EditorBody phase={phase} editor={editor} onBack={backToLibrary} />
           {accessChangeKind ? (
             <AccessChangedOverlay
               kind={accessChangeKind}
@@ -625,6 +436,290 @@ export default function DocumentsEditorPage() {
       ) : null}
     </div>
   )
+}
+
+/**
+ * Where the route's document is: still loading the library, briefly missing
+ * (a freshly created record may not have arrived), missing past the grace
+ * period, or found.
+ */
+type DocPhase = 'loading' | 'resolving' | 'missing' | 'ready'
+
+/** The route's document record, its phase, and a title save that reports failures. */
+function useDocumentRecord(docId: string | undefined) {
+  const toast = useToast()
+  const { records: documents, status } = useQuery<DocumentsDocumentFields>('documents', {
+    orderBy: 'createdAt',
+    orderDir: 'desc',
+  })
+  const selectedDoc = useMemo(
+    () => (docId ? documents.find((d) => d.recordId === docId) : undefined),
+    [documents, docId],
+  )
+  const { put, ready } = useMutations<DocumentsDocumentFields>('documents')
+  const writesReady = recordsReadyForMutation(status, ready)
+
+  const isLoading = status === 'loading'
+  const showNotFound = useDocNotFound(docId, isLoading, Boolean(selectedDoc))
+  const phase: DocPhase = isLoading
+    ? 'loading'
+    : selectedDoc
+      ? 'ready'
+      : showNotFound
+        ? 'missing'
+        : 'resolving'
+
+  const saveTitle = useCallback(
+    async (title: string) => {
+      if (!writesReady || !selectedDoc) return
+      try {
+        await put(selectedDoc.recordId, { ...selectedDoc.data, title })
+      } catch (err) {
+        toast.error('Title not saved', err instanceof Error ? err.message : undefined)
+      }
+    },
+    [writesReady, put, selectedDoc, toast],
+  )
+
+  return { selectedDoc, phase, writesReady, saveTitle }
+}
+
+/** The caller's name and cursor colour in the shared editor. */
+function useEditorIdentity(user: ReturnType<typeof useUser>['user']) {
+  const name = user?.name?.trim() || user?.email?.trim() || 'Guest'
+  const color = useMemo(() => getUserColor(user?.id ?? 'anon'), [user?.id])
+  return { name, color }
+}
+
+/** The not-found notice, the live editor, or the paper placeholder while either resolves. */
+function EditorBody({
+  phase,
+  editor,
+  onBack,
+}: {
+  phase: DocPhase
+  editor: Editor | null
+  onBack: () => void
+}) {
+  if (phase === 'missing') {
+    return (
+      <div className="documents-paged-editor-canvas flex h-full min-h-0 w-full flex-1 flex-col items-center justify-center gap-4 px-6">
+        <p className="text-sm" style={{ color: 'var(--documents-el-muted)' }}>
+          This document is private. Ask the owner for an invite.
+        </p>
+        <button
+          type="button"
+          onClick={onBack}
+          className="rounded-lg px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90"
+          style={{ backgroundColor: 'var(--documents-el-accent)' }}
+        >
+          Back to documents
+        </button>
+      </div>
+    )
+  }
+  if (phase === 'ready' && editor) return <DocEditorSurface editor={editor} />
+  return (
+    <DocumentsEditorLoadingSurface
+      label={phase === 'loading' ? 'Opening document...' : 'Resolving document...'}
+    />
+  )
+}
+
+function ReadOnlyBanner({ role }: { role: EffectiveRole }) {
+  return (
+    <div
+      className="relative z-10 flex shrink-0 items-center gap-2 border-b px-4 py-2 text-sm print:hidden"
+      style={{
+        borderColor: 'var(--documents-el-line)',
+        backgroundColor: 'color-mix(in srgb, var(--documents-el-muted) 12%, transparent)',
+        color: 'var(--documents-el-muted)',
+      }}
+    >
+      {role === 'viewer'
+        ? 'You have view-only access to this document. Ask the owner for editor access.'
+        : 'You are viewing this document in read-only mode.'}
+    </div>
+  )
+}
+
+function OutlineToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      data-testid="toggle-outline"
+      onClick={onToggle}
+      title={open ? 'Hide document outline' : 'Show document outline'}
+      style={{
+        top: 12,
+        left: open ? DOCUMENT_OUTLINE_WIDTH_PX + 10 : 12,
+        borderColor: 'color-mix(in srgb, var(--documents-el-line) 85%, transparent)',
+        backgroundColor: 'color-mix(in srgb, var(--documents-el-surface) 92%, transparent)',
+        color: 'var(--documents-el-muted)',
+      }}
+      className={`absolute z-[36] flex h-9 w-9 items-center justify-center rounded-full border shadow-md backdrop-blur-md transition-[left,box-shadow,color] duration-200 ease-out hover:bg-black/[0.06] hover:text-[color:var(--documents-el-text)] hover:shadow-lg print:hidden dark:border-white/12 dark:hover:bg-white/[0.08] ${open ? 'text-[color:var(--documents-el-text)]' : ''}`}
+    >
+      <ListIcon className="h-4 w-4" strokeWidth={2} />
+    </button>
+  )
+}
+
+/** The canvas zoom, kept for the session, with Cmd/Ctrl + / - / 0 as shortcuts. */
+function useCanvasZoom(): [number, (zoom: number) => void] {
+  const [canvasZoom, setZoom] = useState(() => {
+    if (typeof window === 'undefined') return 1
+    try {
+      const raw = sessionStorage.getItem(CANVAS_ZOOM_KEY)
+      const v = raw == null ? 1 : Number.parseFloat(raw)
+      return normalizeZoom(Number.isFinite(v) ? v : 1)
+    } catch {
+      return 1
+    }
+  })
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(CANVAS_ZOOM_KEY, String(canvasZoom))
+    } catch {
+      /* ignore */
+    }
+  }, [canvasZoom])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+      const step = ZOOM_KEYS.get(event.key)
+      if (step === undefined) return
+      event.preventDefault()
+      event.stopPropagation()
+      setZoom((current) => (step === 0 ? 1 : normalizeZoom(current + step)))
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+
+  const setCanvasZoom = useCallback((zoom: number) => setZoom(normalizeZoom(zoom)), [])
+  return [canvasZoom, setCanvasZoom]
+}
+
+/** Zoom shortcut keys and their step; 0 resets. A Map, since the key is input. */
+const ZOOM_KEYS = new Map<string, number>([
+  ['+', KEYBOARD_ZOOM_STEP],
+  ['=', KEYBOARD_ZOOM_STEP],
+  ['-', -KEYBOARD_ZOOM_STEP],
+  ['_', -KEYBOARD_ZOOM_STEP],
+  ['0', 0],
+])
+
+/** Whether the outline is open, remembered across visits (open by default). */
+function useStoredOutlineOpen(): [boolean, Dispatch<SetStateAction<boolean>>] {
+  const [outlineOpen, setOutlineOpen] = useState(() => {
+    if (typeof window === 'undefined') return true
+    try {
+      return window.localStorage.getItem(OUTLINE_OPEN_KEY) !== '0'
+    } catch {
+      return true
+    }
+  })
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(OUTLINE_OPEN_KEY, outlineOpen ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+  }, [outlineOpen])
+  return [outlineOpen, setOutlineOpen]
+}
+
+/**
+ * True once the document has been missing past a short grace period, so a
+ * freshly created document isn't briefly reported as missing.
+ */
+function useDocNotFound(docId: string | undefined, isLoading: boolean, found: boolean): boolean {
+  const [showNotFound, setShowNotFound] = useState(false)
+  useEffect(() => {
+    if (isLoading || found) {
+      setShowNotFound(false)
+      return
+    }
+    const id = window.setTimeout(() => setShowNotFound(true), DOC_NOT_FOUND_GRACE_MS)
+    return () => window.clearTimeout(id)
+  }, [docId, isLoading, found])
+  return showNotFound
+}
+
+type EffectiveRole = ReturnType<typeof useDocumentsPresenceAccess>['effectiveRole']
+
+/** The owner shares; an invited editor or viewer sees how it was shared. */
+function ShareControl({
+  isOwner,
+  role,
+  onShare,
+}: {
+  isOwner: boolean
+  role: EffectiveRole
+  onShare: () => void
+}) {
+  if (isOwner) {
+    return (
+      <button
+        type="button"
+        onClick={onShare}
+        className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+        style={{
+          borderColor: 'var(--documents-el-line)',
+          color: 'var(--documents-el-muted)',
+          backgroundColor: 'transparent',
+        }}
+        title="Share this document"
+      >
+        <Share2 className="h-3.5 w-3.5" />
+        Share
+      </button>
+    )
+  }
+  if (role !== 'editor' && role !== 'viewer') return null
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium"
+      style={{ borderColor: 'var(--documents-el-line)', color: 'var(--documents-el-muted)' }}
+    >
+      {role === 'editor' ? 'Shared editor' : 'Shared viewer'}
+    </span>
+  )
+}
+
+function SyncStatus({ connected, synced }: { connected: boolean; synced: boolean }) {
+  const { dot, label } = connected
+    ? synced
+      ? { dot: 'bg-emerald-500', label: 'Synced' }
+      : { dot: 'animate-pulse bg-amber-500', label: 'Connecting…' }
+    : { dot: 'bg-slate-400', label: 'Offline' }
+  return (
+    <span
+      className="flex items-center gap-1.5 text-xs tabular-nums"
+      style={{ color: 'var(--documents-el-muted)' }}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} aria-hidden />
+      {label}
+    </span>
+  )
+}
+
+type RoleBadgeStyle = { variant: 'success' | 'secondary'; label: string }
+
+const ROLE_BADGE = new Map<EffectiveRole, RoleBadgeStyle>([
+  ['owner', { variant: 'success', label: 'Owner' }],
+  ['editor', { variant: 'success', label: 'Editor' }],
+  ['viewer', { variant: 'secondary', label: 'Viewer' }],
+])
+
+/** The caller's role on this document, else what the room lets them do. */
+function RoleBadge({ role, canWrite }: { role: EffectiveRole; canWrite: boolean }) {
+  const badge: RoleBadgeStyle =
+    ROLE_BADGE.get(role) ??
+    (canWrite ? { variant: 'success', label: 'Edit' } : { variant: 'secondary', label: 'View' })
+  return <Badge variant={badge.variant}>{badge.label}</Badge>
 }
 
 /**

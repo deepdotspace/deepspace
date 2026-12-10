@@ -39,6 +39,7 @@ export {
   handleYjsBinaryMessage,
   getYjsDocKey,
   getOrCreateYjsDoc,
+  changeYjsDoc,
   saveYjsDoc,
   broadcastYjsUpdate,
   SYSTEM_COLLECTION_SCHEMAS,

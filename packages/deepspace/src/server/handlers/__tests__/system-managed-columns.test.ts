@@ -73,13 +73,17 @@ async function makeContext(): Promise<RecordContext> {
     getPermissionContext: () => noopPermissionContext,
     send: () => {},
   }
-  await registerUser(sql, 'u1', 'Ada', 'ada@example.com', undefined, false, 'member', registry)
+  registerUser(sql, { userId: 'u1', name: 'Ada', email: 'ada@example.com', isAdmin: false, defaultRole: 'member' }, registry)
   return ctx
 }
 
 /** A server action: app-level authorization already happened, RBAC is skipped. */
 function serverActionUpdate(ctx: RecordContext, data: Record<string, unknown>): ToolResult {
-  return putRecord(ctx, 'users', 'u1', data, 'u1', 'admin', true, false)
+  return putRecord(
+    ctx,
+    { userId: 'u1', role: 'admin', rbac: false },
+    { collection: 'users', recordId: 'u1', data: data },
+  )
 }
 
 /** Assert the write was refused and hand back the message it refused with. */
@@ -170,20 +174,32 @@ describe('system-managed columns on users', () => {
 
     // registerUser's create branch is raw SQL, so a token-only connection
     // stores col_email = '' rather than NULL, and the record reads back as ''.
-    await registerUser(ctx.sql, 'u2', 'Anonymous', '', undefined, false, 'member', ctx.schemaRegistry)
+    registerUser(ctx.sql, { userId: 'u2', name: 'Anonymous', email: '', isAdmin: false, defaultRole: 'member' }, ctx.schemaRegistry)
     expect(getRecord(ctx.sql, 'users', 'u2', usersSchema)!.data.email).toBe('')
 
     // A client holding that copy echoes it back. Nothing would be written.
     expect(
-      putRecord(ctx, 'users', 'u2', { email: '', bio: 'x' }, 'u2', 'admin', true, false),
+      putRecord(
+        ctx,
+        { userId: 'u2', role: 'admin', rbac: false },
+        { collection: 'users', recordId: 'u2', data: { email: '', bio: 'x' } },
+      ),
     ).toMatchObject({ success: true })
 
     // A system write of the same '' leaves it '' — the empty string survives
     // the round trip through coerceValue — so the echo keeps working.
-    putRecord(ctx, 'users', 'u2', { email: '' }, 'u2', 'admin', true, true)
+    putRecord(
+      ctx,
+      { userId: 'u2', role: 'admin', rbac: false },
+      { collection: 'users', recordId: 'u2', data: { email: '' }, system: true },
+    )
     expect(getRecord(ctx.sql, 'users', 'u2', usersSchema)!.data.email).toBe('')
     expect(
-      putRecord(ctx, 'users', 'u2', { email: '', bio: 'y' }, 'u2', 'admin', true, false),
+      putRecord(
+        ctx,
+        { userId: 'u2', role: 'admin', rbac: false },
+        { collection: 'users', recordId: 'u2', data: { email: '', bio: 'y' } },
+      ),
     ).toMatchObject({ success: true })
   })
 
@@ -192,7 +208,11 @@ describe('system-managed columns on users', () => {
       const ctx = await makeContext()
 
       const error = refusal(
-        putRecord(ctx, 'users', 'u-new', { name: 'Mallory' }, 'u-new', 'admin', true, false),
+        putRecord(
+          ctx,
+          { userId: 'u-new', role: 'admin', rbac: false },
+          { collection: 'users', recordId: 'u-new', data: { name: 'Mallory' } },
+        ),
         'create with a system column',
       )
 
@@ -209,13 +229,8 @@ describe('system-managed columns on users', () => {
 
       const result = putRecord(
         ctx,
-        'users',
-        'u-new',
-        { imageUrl: null, bio: 'x' },
-        'u-new',
-        'admin',
-        true,
-        false,
+        { userId: 'u-new', role: 'admin', rbac: false },
+        { collection: 'users', recordId: 'u-new', data: { imageUrl: null, bio: 'x' } },
       )
 
       expect(result).toMatchObject({ success: true })
@@ -228,7 +243,11 @@ describe('system-managed columns on users', () => {
       // must hear that, rather than being told to fix a field it may not write
       // under any value. (BASE_USERS_SCHEMA gives '*' create: false.)
       const error = refusal(
-        putRecord(ctx, 'users', 'u-new', { name: 'Mallory' }, 'u-new', 'member', false, false),
+        putRecord(
+          ctx,
+          { userId: 'u-new', role: 'member', rbac: true },
+          { collection: 'users', recordId: 'u-new', data: { name: 'Mallory' } },
+        ),
         'create without permission',
       )
 
@@ -240,7 +259,11 @@ describe('system-managed columns on users', () => {
     const ctx = await makeContext()
 
     // systemUpdate=true — the profile-sync path behind handleUserUpdate.
-    const result = putRecord(ctx, 'users', 'u1', { name: 'Ada L.' }, 'u1', 'admin', true, true)
+    const result = putRecord(
+      ctx,
+      { userId: 'u1', role: 'admin', rbac: false },
+      { collection: 'users', recordId: 'u1', data: { name: 'Ada L.' }, system: true },
+    )
 
     expect(result).toMatchObject({ success: true })
     expect(getRecord(ctx.sql, 'users', 'u1', usersSchema)?.data.name).toBe('Ada L.')

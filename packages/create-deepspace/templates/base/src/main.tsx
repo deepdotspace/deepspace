@@ -4,12 +4,14 @@ import { createRoot, hydrateRoot } from 'react-dom/client'
 import { routes } from '@generouted/react-router/lazy'
 import { createBrowserRouter, RouterProvider } from 'react-router'
 import { installStaleChunkRecovery } from './stale-chunk-recovery'
+import { installFocusSource } from 'deepspace/focus'
 import './styles.css'
 
 async function main() {
   const root = document.getElementById('root')!
   const router = createBrowserRouter(routes)
   installStaleChunkRecovery(router)
+  installFocusSource()
 
   // Let the router finish loading the first route's code-split module before
   // rendering. Until then it renders only a loading fallback — and on a page

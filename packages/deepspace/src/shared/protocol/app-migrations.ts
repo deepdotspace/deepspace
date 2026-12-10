@@ -68,6 +68,17 @@ export const JOB_VISIBILITY_MIGRATION_ID = '2026-11-job-visibility'
  *  to the page sign-in started on. */
 export const SIGN_IN_RETURN_MIGRATION_ID = '2026-11-sign-in-return'
 
+/** The integration proxy ran any integration a visitor named, unlisted ones
+ *  on the owner's credits; scaffolds now forward only those listed in
+ *  src/integrations.ts (or a `'*'` entry). Apps exposed to the action-route
+ *  env leak can revoke the leaked owner token with `app rotate-credentials`. */
+export const INTEGRATION_ALLOWLIST_MIGRATION_ID = '2026-12-integration-allowlist'
+
+/** Scaffold UI fixes: the browser's blue focus ring after mouse clicks (and
+ *  its clipping inside overflow-hidden parents), and portal popups whose
+ *  clicks bubbled to the trigger's ancestors. Optional for existing apps. */
+export const SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID = '2026-12-scaffold-focus-and-popups'
+
 export type AppMigrationIdsValidation =
   | { valid: true; ids: string[] }
   | { valid: false; reason: string }

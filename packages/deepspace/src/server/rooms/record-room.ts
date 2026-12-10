@@ -275,16 +275,10 @@ export class RecordRoom<E = Record<string, unknown>> extends BaseRoom<E> {
     if (isAuthenticated) {
       const isOwner = this.ownerUserId != null && userId === this.ownerUserId
       const regStart = Date.now()
-      const defaultRole = this.schemaRegistry.get('users')?.defaultRole ?? 'member'
       const before = getUser(this.sql, userId, this.schemaRegistry)
-      const registeredUser = await registerUser(
+      const registeredUser = registerUser(
         this.sql,
-        userId,
-        userName,
-        userEmail,
-        userImageUrl,
-        isOwner,
-        defaultRole,
+        { userId, name: userName, email: userEmail, imageUrl: userImageUrl, isAdmin: isOwner },
         this.schemaRegistry,
       )
       const regMs = Date.now() - regStart

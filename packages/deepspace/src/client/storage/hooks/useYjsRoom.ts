@@ -14,14 +14,18 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react'
 import * as Y from 'yjs'
 import { getAuthToken } from '../../auth'
+import { createAppHold, withAppWaitFlag } from '../../platform/app-availability'
 import { wsLog } from '../ws-log'
+import { reconnectDelay, STABLE_CONNECTION_MS } from '../record-matching'
 import {
+  YJS_DOCUMENT_DELETED_CLOSE_CODE,
   MSG_AWARENESS,
   MSG_SYNC,
   MSG_SYNC_STEP1,
   MSG_SYNC_STEP2,
   MSG_SYNC_UPDATE,
   Awareness,
+  type AwarenessOrigin,
   createEncoder,
   createDecoder,
   toUint8Array,
@@ -56,7 +60,10 @@ export interface UseYjsRoomResult {
   canWrite: boolean
   /** Whether the server has resolved this connection's write permission */
   writeAuthResolved: boolean
+  /** The document was deleted on the server (`clearYjsDocument`); the hook no longer reconnects. */
+  deleted: boolean
 }
+
 
 /**
  * Connect to a YjsRoom DO for collaborative editing.
@@ -69,6 +76,7 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
   const [syncedDocId, setSyncedDocId] = useState<string | null>(null)
   const [canWrite, setCanWrite] = useState(false)
   const [writeAuthResolved, setWriteAuthResolved] = useState(false)
+  const [deletedDocId, setDeletedDocId] = useState<string | null>(null)
   const [text, setTextState] = useState('')
   const [, setUpdateCount] = useState(0)
   const synced = syncedDocId === docId
@@ -82,6 +90,8 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
   }, [docId])
 
   const wsRef = useRef<WebSocket | null>(null)
+  /** The docId the server deleted. Checked by every connect, whatever triggers it. */
+  const deletedRef = useRef<string | null>(null)
   const isLocalRef = useRef(false)
   const applyingRemoteAwarenessRef = useRef(false)
   const pendingUpdateRef = useRef<Uint8Array | null>(null)
@@ -135,6 +145,10 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
     let alive = true
     let browserOnline = typeof navigator === 'undefined' || navigator.onLine
     let connecting = false
+    /** Closes since a connection last stayed up STABLE_CONNECTION_MS; drives the backoff. */
+    let failures = 0
+    // Held by the dispatcher while the app is paused (platform/app-availability.ts).
+    const hold = createAppHold()
 
     const renewLocalAwareness = () => {
       const localState = awareness.getLocalState()
@@ -142,10 +156,13 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
     }
 
     const connect = async () => {
-      if (!alive || !browserOnline) return
+      // A deleted document is never reopened from this tab: its copy would
+      // refill the document (an `online` event or a field change ends up here).
+      if (!alive || !browserOnline || deletedRef.current === docId) return
       if (connecting) return
       if (ws?.readyState === WebSocket.CONNECTING || ws?.readyState === WebSocket.OPEN) return
       connecting = true
+      hold.stopWaiting()
 
       // Permissions belong to one socket handshake. Every replacement socket
       // starts closed, including reconnects and same-room field changes.
@@ -170,10 +187,13 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
       const baseUrl = `${protocol}//${window.location.host}`
       const url = new URL(`/ws/yjs/${encodeURIComponent(docId)}`, baseUrl)
       if (token) url.searchParams.set('token', token)
+      withAppWaitFlag(url)
 
       wsLog('connecting', `yjs:${docId}`)
       const socket = new WebSocket(url.toString())
       ws = socket
+      /** When this socket's handshake completed (the room's `auth` frame). */
+      let authorizedAt: number | null = null
       socket.binaryType = 'arraybuffer'
       wsRef.current = socket
 
@@ -186,10 +206,20 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
       }
 
       socket.onmessage = (event) => {
+        if (hold.frame(event.data, (code) => socket.close(code))) {
+          wsLog('held', `yjs:${docId}`)
+          wsRef.current = null
+          setConnected(false)
+          return
+        }
         if (typeof event.data === 'string') {
           try {
             const msg = JSON.parse(event.data) as { type?: string; canWrite?: unknown }
             if (msg.type === 'auth' && typeof msg.canWrite === 'boolean') {
+              // The room sends this before it handles anything, so it proves
+              // little on its own: the backoff resets only once the
+              // connection has also stayed up (see onclose).
+              authorizedAt = Date.now()
               setCanWrite(msg.canWrite)
               setWriteAuthResolved(true)
             }
@@ -246,7 +276,7 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
         }
       }
 
-      socket.onclose = () => {
+      socket.onclose = (event?: CloseEvent) => {
         if (ws !== socket) return
         wsLog('disconnected', `yjs:${docId}`)
         ws = null
@@ -255,7 +285,26 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
         setSyncedDocId(null)
         setCanWrite(false)
         setWriteAuthResolved(false)
-        if (alive && browserOnline) reconnectTimer = setTimeout(connect, 1000)
+        // A paused or gone app: the dispatcher's code, or the availability
+        // re-check, says when to connect again (platform/app-availability.ts).
+        const after = hold.closed(event)
+        // A deleted document must not be refilled from this tab's copy.
+        if (event?.code === YJS_DOCUMENT_DELETED_CLOSE_CODE) {
+          deletedRef.current = docId
+          setDeletedDocId(docId)
+          return
+        }
+        if (authorizedAt !== null && Date.now() - authorizedAt >= STABLE_CONNECTION_MS) failures = 0
+        if (after === 'now') failures = 0
+        if (!alive || !browserOnline) return
+        if (after === 'wait') {
+          hold.wait(() => {
+            failures = 0
+            void connect()
+          })
+        } else {
+          reconnectTimer = setTimeout(connect, after === 'now' ? 0 : reconnectDelay(failures++))
+        }
       }
 
       socket.onerror = () => socket.close()
@@ -271,6 +320,7 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
     }
     const handleOnline = () => {
       browserOnline = true
+      failures = 0
       void connect()
     }
 
@@ -282,6 +332,7 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
       wsLog('closing', `yjs:${docId}`)
       alive = false
       if (reconnectTimer) clearTimeout(reconnectTimer)
+      hold.end()
       window.removeEventListener('offline', handleOffline)
       window.removeEventListener('online', handleOnline)
       // This effect owns the socket, so it must drain a pending local batch
@@ -299,16 +350,20 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
 
   // Relay local awareness updates (presence, typing) through YjsRoom with shared MSG_AWARENESS encoding.
   useEffect(() => {
-    const handler = ({
-      added,
-      updated,
-      removed,
-    }: {
-      added: number[]
-      updated: number[]
-      removed: number[]
-    }) => {
-      if (applyingRemoteAwarenessRef.current) return
+    const handler = (
+      {
+        added,
+        updated,
+        removed,
+      }: {
+        added: number[]
+        updated: number[]
+        removed: number[]
+      },
+      origin?: AwarenessOrigin,
+    ) => {
+      // Remote updates and locally expired peers are not ours to broadcast.
+      if (applyingRemoteAwarenessRef.current || origin === 'remote' || origin === 'timeout') return
       const changedClients = added.concat(updated).concat(removed)
       if (changedClients.length === 0) return
 
@@ -361,5 +416,5 @@ export function useYjsRoom(docId: string, fieldName: string): UseYjsRoomResult {
     [doc, yText, canWrite],
   )
 
-  return { doc, awareness, text, setText, connected, synced, canWrite, writeAuthResolved }
+  return { doc, awareness, text, setText, connected, synced, canWrite, writeAuthResolved, deleted: deletedDocId === docId }
 }

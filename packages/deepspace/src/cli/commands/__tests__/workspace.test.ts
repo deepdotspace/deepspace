@@ -423,7 +423,7 @@ describe('cleanupWorkspaceLocal (workspace land/drop default cleanup)', () => {
   /** A linked worktree on BRANCH at HEAD, at .deepspace/ws/<id>. */
   function addWorktree(main: string): string {
     const dir = join(main, '.deepspace', 'ws', ID.slice(3).toLowerCase())
-    materializeWorkspaceWorktree(main, dir, BRANCH, 'HEAD', ID)
+    materializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, 'HEAD')
     return dir
   }
 
@@ -517,7 +517,7 @@ describe('cleanupWorkspaceLocal (workspace land/drop default cleanup)', () => {
     const dir = join(main, '.deepspace', 'ws', ID.slice(3).toLowerCase())
 
     expect(() =>
-      materializeWorkspaceWorktree(main, dir, BRANCH, 'HEAD', ID, {
+      materializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, 'HEAD', {
         markManaged: () => false,
       }),
     ).toThrow(/ownership.*rolled back/i)
@@ -532,7 +532,7 @@ describe('cleanupWorkspaceLocal (workspace land/drop default cleanup)', () => {
     const dir = join(main, '.deepspace', 'ws', ID.slice(3).toLowerCase())
 
     expect(() =>
-      materializeWorkspaceWorktree(main, dir, BRANCH, 'HEAD', ID, {
+      materializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, 'HEAD', {
         markManaged: (worktreeRoot) => {
           writeFileSync(join(worktreeRoot, 'advanced.txt'), 'keep\n')
           git(worktreeRoot, ['add', 'advanced.txt'])
@@ -550,10 +550,10 @@ describe('cleanupWorkspaceLocal (workspace land/drop default cleanup)', () => {
   it('re-materializes a deleted worktree with the ownership invariants intact', () => {
     const main = initRepoWithCommit()
     const dir = join(main, '.deepspace', 'ws', ID.slice(3).toLowerCase())
-    materializeWorkspaceWorktree(main, dir, BRANCH, 'HEAD', ID)
+    materializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, 'HEAD')
     git(main, ['worktree', 'remove', '--force', dir])
 
-    expect(rematerializeWorkspaceWorktree(main, dir, BRANCH, ID)).toBeNull()
+    expect(rematerializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID })).toBeNull()
     expect(existsSync(dir)).toBe(true)
     // The marker is what lets land/drop clean this checkout up later — an
     // unmarked re-attach recreates the stranded-worktree dead end.
@@ -563,11 +563,11 @@ describe('cleanupWorkspaceLocal (workspace land/drop default cleanup)', () => {
   it('rolls the re-materialized checkout back — never the branch — when the marker cannot be written', () => {
     const main = initRepoWithCommit()
     const dir = join(main, '.deepspace', 'ws', ID.slice(3).toLowerCase())
-    materializeWorkspaceWorktree(main, dir, BRANCH, 'HEAD', ID)
+    materializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, 'HEAD')
     git(main, ['worktree', 'remove', '--force', dir])
     const tip = git(main, ['rev-parse', BRANCH]).trim()
 
-    const failure = rematerializeWorkspaceWorktree(main, dir, BRANCH, ID, {
+    const failure = rematerializeWorkspaceWorktree(main, { root: dir, branch: BRANCH, workspaceId: ID }, {
       markManaged: () => false,
     })
 

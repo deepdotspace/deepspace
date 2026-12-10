@@ -81,13 +81,23 @@ describe('timestampTrigger', () => {
     const before = Math.floor(Date.now() / 1000)
 
     for (const schema of [numeric, textual]) {
-      expect(putRecord(ctx, schema.name, 'tk-1', { status: 'open' }, 'u1', 'admin')).toMatchObject({
+      expect(
+        putRecord(
+          ctx,
+          { userId: 'u1', role: 'admin', rbac: true },
+          { collection: schema.name, recordId: 'tk-1', data: { status: 'open' } },
+        ),
+      ).toMatchObject({
         success: true,
       })
       expect(getRecord(ctx.sql, schema.name, 'tk-1', schema)?.data.closedAt).toBeUndefined()
 
       expect(
-        putRecord(ctx, schema.name, 'tk-1', { status: 'closed' }, 'u1', 'admin'),
+        putRecord(
+          ctx,
+          { userId: 'u1', role: 'admin', rbac: true },
+          { collection: schema.name, recordId: 'tk-1', data: { status: 'closed' } },
+        ),
       ).toMatchObject({ success: true })
     }
 
@@ -103,11 +113,12 @@ describe('timestampTrigger', () => {
     expect(
       putRecord(
         ctx,
-        numeric.name,
-        'tk-explicit',
-        { status: 'open', closedAt: explicit },
-        'u1',
-        'admin',
+        { userId: 'u1', role: 'admin', rbac: true },
+        {
+          collection: numeric.name,
+          recordId: 'tk-explicit',
+          data: { status: 'open', closedAt: explicit },
+        },
       ),
     ).toMatchObject({ success: true })
     expect(getRecord(ctx.sql, numeric.name, 'tk-explicit', numeric)?.data.closedAt).toBe(
@@ -140,27 +151,49 @@ describe('empty text values', () => {
     // Written as '': reads back as '' — not absent. An action doing
     // `data.blockers.trim()` used to throw on the row it had just written.
     expect(
-      putRecord(ctx, 'standups', 's1', { today: 'ship', blockers: '' }, 'u1', 'admin'),
+      putRecord(
+        ctx,
+        { userId: 'u1', role: 'admin', rbac: true },
+        { collection: 'standups', recordId: 's1', data: { today: 'ship', blockers: '' } },
+      ),
     ).toMatchObject({ success: true })
     expect(getRecord(ctx.sql, 'standups', 's1', standups)?.data.blockers).toBe('')
 
     // Omitted on create: the column's `default: ''` is what the row holds.
-    expect(putRecord(ctx, 'standups', 's2', { today: 'ship' }, 'u1', 'admin')).toMatchObject({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'u1', role: 'admin', rbac: true },
+        { collection: 'standups', recordId: 's2', data: { today: 'ship' } },
+      ),
+    ).toMatchObject({
       success: true,
     })
     expect(getRecord(ctx.sql, 'standups', 's2', standups)?.data.blockers).toBe('')
 
     // A real value still replaces it, and clearing it back to '' sticks.
-    putRecord(ctx, 'standups', 's2', { blockers: 'waiting on review' }, 'u1', 'admin')
+    putRecord(
+      ctx,
+      { userId: 'u1', role: 'admin', rbac: true },
+      { collection: 'standups', recordId: 's2', data: { blockers: 'waiting on review' } },
+    )
     expect(getRecord(ctx.sql, 'standups', 's2', standups)?.data.blockers).toBe('waiting on review')
-    putRecord(ctx, 'standups', 's2', { blockers: '' }, 'u1', 'admin')
+    putRecord(
+      ctx,
+      { userId: 'u1', role: 'admin', rbac: true },
+      { collection: 'standups', recordId: 's2', data: { blockers: '' } },
+    )
     expect(getRecord(ctx.sql, 'standups', 's2', standups)?.data.blockers).toBe('')
   })
 
   it('keeps a numeric column NULL for an empty string — there is nothing to store', () => {
     const ctx = makeContext([standups])
 
-    putRecord(ctx, 'standups', 's3', { today: 'ship', points: '' }, 'u1', 'admin')
+    putRecord(
+      ctx,
+      { userId: 'u1', role: 'admin', rbac: true },
+      { collection: 'standups', recordId: 's3', data: { today: 'ship', points: '' } },
+    )
     expect(getRecord(ctx.sql, 'standups', 's3', standups)?.data.points).toBeUndefined()
   })
 })
@@ -173,15 +206,27 @@ describe('server text bounds', () => {
       permissions: openPermissions,
     }
     const ctx = makeContext([schema])
-    expect(putRecord(ctx, 'bounded', 'one', { text: 'four' }, 'visitor', 'viewer').success).toBe(
-      true,
-    )
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'visitor', role: 'viewer', rbac: true },
+        { collection: 'bounded', recordId: 'one', data: { text: 'four' } },
+      ).success,
+    ).toBe(true)
     for (const value of ['12345', 12345, { text: 'x' }]) {
-      expect(putRecord(ctx, 'bounded', 'two', { text: value }, 'visitor', 'viewer').success).toBe(
-        false,
-      )
       expect(
-        putRecord(ctx, 'bounded', 'one', { text: value }, 'admin', 'admin', true).success,
+        putRecord(
+          ctx,
+          { userId: 'visitor', role: 'viewer', rbac: true },
+          { collection: 'bounded', recordId: 'two', data: { text: value } },
+        ).success,
+      ).toBe(false)
+      expect(
+        putRecord(
+          ctx,
+          { userId: 'admin', role: 'admin', rbac: false },
+          { collection: 'bounded', recordId: 'one', data: { text: value } },
+        ).success,
       ).toBe(false)
     }
     expect(getRecord(ctx.sql, 'bounded', 'one', schema)?.data.text).toBe('four')
@@ -199,7 +244,11 @@ describe('server text bounds', () => {
     }
     const ctx = makeContext([unbounded])
     expect(
-      putRecord(ctx, 'notes', 'old', { text: 'longer than four' }, 'u', 'viewer').success,
+      putRecord(
+        ctx,
+        { userId: 'u', role: 'viewer', rbac: true },
+        { collection: 'notes', recordId: 'old', data: { text: 'longer than four' } },
+      ).success,
     ).toBe(true)
     // The same stored row after the schema adds a limit to `text`.
     const bounded = {
@@ -214,9 +263,19 @@ describe('server text bounds', () => {
         },
       ]),
     }
-    expect(putRecord(bounded, 'notes', 'old', { tag: 'done' }, 'u', 'viewer').success).toBe(true)
-    expect(putRecord(bounded, 'notes', 'old', { text: 'still long' }, 'u', 'viewer').success).toBe(
-      false,
-    )
+    expect(
+      putRecord(
+        bounded,
+        { userId: 'u', role: 'viewer', rbac: true },
+        { collection: 'notes', recordId: 'old', data: { tag: 'done' } },
+      ).success,
+    ).toBe(true)
+    expect(
+      putRecord(
+        bounded,
+        { userId: 'u', role: 'viewer', rbac: true },
+        { collection: 'notes', recordId: 'old', data: { text: 'still long' } },
+      ).success,
+    ).toBe(false)
   })
 })

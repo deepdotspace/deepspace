@@ -17,8 +17,8 @@ import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { resolveAppTarget, assertAppTargetResolvable, parseWranglerEnvArg } from '../lib/app-target'
 import { apiFetch, ApiError } from '../lib/api'
-import { mintIdempotencyKey, repoApi } from '../lib/repo-api'
-import { createSpinner } from '../lib/spinner'
+import { isResumedRelease, mintIdempotencyKey, repoApi } from '../lib/repo-api'
+import { createSpinner, type Spinner } from '../lib/spinner'
 import { waitForLiveRelease, type ReleaseWait } from '../lib/edge-propagation'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { requireConsent } from '../lib/consent'
@@ -37,23 +37,32 @@ export function unavailableDoGuardRefusal(message: string, detail?: unknown): Re
   )
 }
 
+/** How many recent releases the default target is picked from. Resumes are
+ *  skipped, so this must cover a run of them. */
+export const PREVIOUS_RELEASE_WINDOW = 20
+
 /**
  * Pick the default rollback target (the release before the current one) from
- * the two most-recent releases. Pure + exported for tests: the two rejection
+ * the most recent releases, newest first. A resume re-ships the release that
+ * was live before a billing pause, so it is skipped: rolling back to its
+ * source would change nothing. Pure + exported for tests: the two rejection
  * states carry stable machine `code`s parallel to the explicit-id `not_found`,
  * so release automation distinguishes empty history from a single-release repo
  * without scraping the prose.
  */
 export function pickPreviousRelease(
-  releases: { id: string }[],
+  recent: { id: string; kind?: string; config?: unknown }[],
 ): { releaseId: string } | { error: string; code: string } {
-  if (releases.length === 0) {
+  if (recent.length === 0) {
     return { error: 'No releases recorded yet — nothing to roll back to.', code: 'no_releases' }
   }
-  if (releases.length === 1) {
+  const releases = recent.filter((release) => !isResumedRelease(release))
+  if (releases.length < 2) {
     return {
       error:
-        'Only one release exists — nothing earlier to roll back to. Pass an explicit release id once more history accrues.',
+        releases.length === recent.length
+          ? 'Only one release exists — nothing earlier to roll back to. Pass an explicit release id once more history accrues.'
+          : 'Nothing earlier to roll back to: the other recent releases only resumed this one after a billing pause. Pass an explicit release id from `deepspace releases`.',
       code: 'no_previous_release',
     }
   }
@@ -101,45 +110,21 @@ export default defineDeepspaceCommand({
   async run({ args }) {
     const appArg = args.app as string | undefined
     const envArg = args.env as string | undefined
-    // An explicitly-blank release id must not silently auto-pick the previous
-    // release (a mutating op) — an unset `rollback "$VAR"` would roll back to an
-    // unintended target. Absent (no positional) still auto-picks by design.
-    if (args.release !== undefined) {
-      const r = String(args.release).trim()
-      if (!r) {
-        throw new Refusal(
-          '--release was given an empty release id — pass a rel_… id, or omit it to roll back to the previous release.',
-          'invalid_release',
-        )
-      }
-      if (!REL_ID_RE.test(r)) {
-        throw new Refusal(`Invalid release id: ${r} (expected rel_<ULID>).`, 'invalid_release')
-      }
-    }
+    const requested = requestedReleaseId(args.release)
     // Blank --app / missing app context is a client-side error — reject it
     // BEFORE the token read so it never surfaces as not_authenticated.
     assertAppTargetResolvable(appArg, { wranglerEnv: envArg })
     const { wranglerEnv } = parseWranglerEnvArg(envArg)
-    const spinner = args.json ? null : createSpinner()
-    spinner?.start('Preparing rollback…')
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
+    spinner.start('Preparing rollback…')
     const token = await ensureToken()
     const appId = await resolveAppTarget(DEPLOY_URL, token, appArg, { wranglerEnv: envArg })
-    const api = repoApi(DEPLOY_URL, token, appId)
+    const releaseId = requested ?? (await previousReleaseId(repoApi(DEPLOY_URL, token, appId)))
 
-    let releaseId = args.release ? String(args.release).trim() : ''
-    if (!releaseId) {
-      const { releases } = await api.listReleases(2)
-      const picked = pickPreviousRelease(releases)
-      if ('error' in picked) throw new Refusal(picked.error, picked.code)
-      releaseId = picked.releaseId
-    }
-
-    // Rollback mutates the live release and must never run on Enter alone —
-    // a bare `deepspace rollback` probe silently rolled production back (AX
-    // S2, docs/audits/2026-09-01), while the less destructive undeploy
-    // already demanded consent. Gated AFTER the target resolves so the
-    // prompt names the release actually about to ship, auto-picked or not.
-    spinner?.stop(`Rollback target: ${releaseId}`)
+    // Rollback mutates the live release and must never run on Enter alone
+    // (a bare `deepspace rollback` probe once rolled production back). Asked
+    // after the target resolves, so the prompt names the release that ships.
+    spinner.stop(`Rollback target: ${releaseId}`)
     await requireConsent({
       yes: Boolean(args.yes),
       json: Boolean(args.json),
@@ -147,113 +132,19 @@ export default defineDeepspaceCommand({
       prompt: `Roll ${appId} back to ${releaseId}?`,
       extra: { appId, releaseId },
     })
-    spinner?.start(`Rolling back to ${releaseId}…`)
-    let result: {
-      success: boolean
-      url?: string
-      rolledBackTo?: string
-      releaseId?: string
-      bundleRetained?: boolean
-      releaseStamp?: string
-      // 'unverified' when --allow-do-deletion bypassed the DO-class guard, so
-      // the platform did NOT check the rollback against the live DO classes.
-      doClassGuard?: string
-    }
-    try {
-      // A rollback re-uploads any asset Cloudflare lacks, which for a large
-      // app can take minutes, so it asks for a heartbeat answer. A plain
-      // answer gets five minutes.
-      result = await apiFetch(DEPLOY_URL, token, `/api/deploy/${appId}/rollback`, {
-        heartbeat: { timeoutMs: 300_000 },
-        method: 'POST',
-        body: JSON.stringify({
-          releaseId,
-          idempotencyKey: mintIdempotencyKey(),
-          ...(args['allow-do-deletion'] ? { allowDoClassDeletion: true } : {}),
-        }),
-      })
-    } catch (err) {
-      // Data-loss consent is a user decision, never an executable action.
-      if (err instanceof ApiError && err.code === 'do_class_deletion') {
-        throw new Refusal(
-          `${err.message}\nRe-run with --allow-do-deletion to accept the data loss.`,
-          err.code,
-        )
-      }
-      // Fail-closed guard: the platform couldn't verify which Durable Object
-      // classes are live, so it refused rather than risk deleting one's data.
-      if (err instanceof ApiError && err.code === 'do_guard_unavailable') {
-        throw unavailableDoGuardRefusal(err.message, err.details?.detail)
-      }
-      // The service stopped mid-work (a bodiless 502) or went silent past our
-      // time limit. Either can happen after the rollback already went live.
-      if (
-        err instanceof ApiError &&
-        (err.code === 'timeout' || (err.status === 502 && err.code === 'server_error'))
-      ) {
-        throw new ApiError(
-          'The deploy service did not finish answering this rollback, so it may already be live. ' +
-            'Run `deepspace releases` to check, and roll back again if it is not there.',
-          err.status,
-          err.code,
-          err.apiPath,
-        )
-      }
-      throw err
-    }
-    if (!result.success) {
-      // A 2xx that isn't a well-formed rollback ack — e.g. a wrong/broken service
-      // answering 200 {} — must NOT read as a successful (mutating) rollback. Code
-      // it like the repo-API shape guard so a --json caller can classify it.
-      throw new Refusal(
-        'The deploy service returned an unexpected response to the rollback — check DEEPSPACE_DEPLOY_URL (is this the service the app lives on?).',
-        'invalid_response',
-      )
-    }
-    // Same guard deploy holds: the platform ack means accepted, not serving.
-    // Without this, rollback reports success while the edge still answers with
-    // the release it was asked to replace.
-    let serving: ReleaseWait = 'unverifiable'
-    if (result.url) {
-      spinner?.message('Waiting for the edge to serve this release...')
-      serving = await waitForLiveRelease(result.url, result.releaseStamp, 90_000)
-    }
-    spinner?.stop(
-      serving === 'confirmed'
-        ? `Rolled back to ${result.rolledBackTo ?? releaseId}.`
-        : serving === 'unconfirmed'
-          ? `Rolled back to ${result.rolledBackTo ?? releaseId} — the edge is still rolling it out.`
-          : `Rolled back to ${result.rolledBackTo ?? releaseId} — serving could not be verified from here.`,
-    )
-    // Degraded guard: --allow-do-deletion bypassed the DO-class check, so the
-    // platform never verified this rollback against the live Durable Object
-    // classes. Surface it in both modes — an agent branches on the field.
+    spinner.start(`Rolling back to ${releaseId}…`)
+    const result = await postRollback(token, appId, releaseId, args['allow-do-deletion'] === true)
+    const rolledBackTo = result.rolledBackTo ?? releaseId
+    const serving = await waitForServing(result, spinner)
+    spinner.stop(`Rolled back to ${rolledBackTo}${SERVING_NOTE[serving]}`)
+    // --allow-do-deletion bypassed the DO-class check: the platform never
+    // checked this rollback against the live Durable Object classes.
     const doClassGuard = result.doClassGuard === 'unverified' ? ('unverified' as const) : undefined
-    if (!args.json) {
-      if (result.url) {
-        if (serving === 'unconfirmed')
-          p.log.warn(`URL: ${result.url} (accepted; serving not yet verified)`)
-        else p.log.success(`Live at: ${result.url}`)
-      }
-      if (result.bundleRetained === false) {
-        p.log.warn(
-          'The rollback is live, but its bundle was concurrently retired and is not available for a future rollback.',
-        )
-      }
-      if (doClassGuard === 'unverified') {
-        p.log.warn(
-          'DO-class guard bypassed (--allow-do-deletion): this rollback was NOT checked against the ' +
-            "live Durable Object classes — any class the target doesn't declare has been deleted with its data.",
-        )
-      }
-      p.log.info(
-        'This rollback is itself the newest release — `deepspace releases` shows the full history.',
-      )
-    }
+    if (!args.json) reportRollback(result, serving, doClassGuard)
     return {
       data: {
         appId,
-        rolledBackTo: result.rolledBackTo ?? releaseId,
+        rolledBackTo,
         newReleaseId: result.releaseId ?? null,
         bundleRetained: result.bundleRetained ?? null,
         url: result.url ?? null,
@@ -261,7 +152,126 @@ export default defineDeepspaceCommand({
         // Always present, matching `deploy`: one field to branch on.
         serving,
         ...(doClassGuard ? { doClassGuard } : {}),
+        ...(result.warning ? { warning: result.warning } : {}),
       },
     }
   },
 })
+
+/**
+ * The release id the caller named, validated, or undefined to roll back to
+ * the previous release. An explicitly blank one is refused: an unset
+ * `rollback "$VAR"` must not auto-pick a target for a mutating command.
+ */
+function requestedReleaseId(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  const releaseId = String(value).trim()
+  if (!releaseId) {
+    throw new Refusal(
+      '--release was given an empty release id — pass a rel_… id, or omit it to roll back to the previous release.',
+      'invalid_release',
+    )
+  }
+  if (!REL_ID_RE.test(releaseId)) throw new Refusal(`Invalid release id: ${releaseId} (expected rel_<ULID>).`, 'invalid_release')
+  return releaseId
+}
+
+const SERVING_NOTE: Record<ReleaseWait, string> = {
+  confirmed: '.',
+  unconfirmed: ' — the edge is still rolling it out.',
+  unverifiable: ' — serving could not be verified from here.',
+}
+
+/** The ack means accepted, not serving: wait for the edge, as deploy does. */
+async function waitForServing(result: RollbackResult, spinner: Spinner): Promise<ReleaseWait> {
+  if (!result.url) return 'unverifiable'
+  spinner.message('Waiting for the edge to serve this release...')
+  return waitForLiveRelease(result.url, result.releaseStamp, 90_000)
+}
+
+async function previousReleaseId(api: ReturnType<typeof repoApi>): Promise<string> {
+  const { releases } = await api.listReleases(PREVIOUS_RELEASE_WINDOW)
+  const picked = pickPreviousRelease(releases)
+  if ('error' in picked) throw new Refusal(picked.error, picked.code)
+  return picked.releaseId
+}
+
+interface RollbackResult {
+  success: boolean
+  url?: string
+  rolledBackTo?: string
+  releaseId?: string
+  bundleRetained?: boolean
+  releaseStamp?: string
+  /** 'unverified' when --allow-do-deletion bypassed the DO-class guard. */
+  doClassGuard?: string
+  /** A rollback that succeeded but leaves something broken (`owner_redeploy_required`). */
+  warning?: { code: string; message: string }
+}
+
+async function postRollback(token: string, appId: string, releaseId: string, allowDoDeletion: boolean): Promise<RollbackResult> {
+  let result: RollbackResult
+  try {
+    // A rollback re-uploads any asset Cloudflare lacks, which for a large app
+    // can take minutes, so it asks for a heartbeat answer. A plain answer
+    // gets five minutes.
+    result = await apiFetch(DEPLOY_URL, token, `/api/deploy/${appId}/rollback`, {
+      heartbeat: { timeoutMs: 300_000 },
+      method: 'POST',
+      body: JSON.stringify({
+        releaseId,
+        idempotencyKey: mintIdempotencyKey(),
+        ...(allowDoDeletion ? { allowDoClassDeletion: true } : {}),
+      }),
+    })
+  } catch (err) {
+    // Data-loss consent is a user decision, never an executable action.
+    if (err instanceof ApiError && err.code === 'do_class_deletion') {
+      throw new Refusal(`${err.message}\nRe-run with --allow-do-deletion to accept the data loss.`, err.code)
+    }
+    // The platform couldn't verify which Durable Object classes are live, so
+    // it refused rather than risk deleting one's data.
+    if (err instanceof ApiError && err.code === 'do_guard_unavailable') {
+      throw unavailableDoGuardRefusal(err.message, err.details?.detail)
+    }
+    // The service stopped mid-work (a bodiless 502) or went silent past our
+    // time limit. Either can happen after the rollback already went live.
+    if (err instanceof ApiError && (err.code === 'timeout' || (err.status === 502 && err.code === 'server_error'))) {
+      throw new ApiError(
+        'The deploy service did not finish answering this rollback, so it may already be live. ' +
+          'Run `deepspace releases` to check, and roll back again if it is not there.',
+        err.status,
+        err.code,
+        err.apiPath,
+      )
+    }
+    throw err
+  }
+  // A 2xx that isn't a rollback ack (a wrong service answering 200 {}) must
+  // not read as a successful, mutating rollback.
+  if (!result.success) {
+    throw new Refusal(
+      'The deploy service returned an unexpected response to the rollback — check DEEPSPACE_DEPLOY_URL (is this the service the app lives on?).',
+      'invalid_response',
+    )
+  }
+  return result
+}
+
+function reportRollback(result: RollbackResult, serving: ReleaseWait, doClassGuard: 'unverified' | undefined): void {
+  if (result.url) {
+    if (serving === 'confirmed') p.log.success(`Live at: ${result.url}`)
+    else p.log.warn(`URL: ${result.url} (accepted; serving not yet verified)`)
+  }
+  if (result.bundleRetained === false) {
+    p.log.warn('The rollback is live, but its bundle was concurrently retired and is not available for a future rollback.')
+  }
+  if (doClassGuard) {
+    p.log.warn(
+      'DO-class guard bypassed (--allow-do-deletion): this rollback was NOT checked against the ' +
+        "live Durable Object classes — any class the target doesn't declare has been deleted with its data.",
+    )
+  }
+  if (result.warning) p.log.warn(result.warning.message)
+  p.log.info('This rollback is itself the newest release — `deepspace releases` shows the full history.')
+}

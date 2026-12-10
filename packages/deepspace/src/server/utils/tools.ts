@@ -14,22 +14,44 @@ export interface ToolSchema {
     required?: boolean
     default?: unknown
   }>
+  /**
+   * The `data` of a successful result (`{ success: true, data }`), written as
+   * a TypeScript-like shape. A record is
+   * `{ recordId, data, createdBy, createdAt, updatedAt }`.
+   */
+  returns?: string
 }
+
+const RECORD_SHAPE = '{ recordId, data: { ...columns }, createdBy, createdAt, updatedAt }'
 
 /**
  * Discriminated union so callers don't have to guard on `error` being
  * defined when `success` is false — TS enforces the invariant.
  *
  * `code` names the refusals a caller is expected to branch on, so nobody
- * has to match the prose: `not_found` (no record with that id), and
- * `conflict` (a create-only write found the id taken, or an `ifUpdatedAt`
- * precondition no longer holds).
+ * has to match the prose (see ToolErrorCode).
  */
 export type ToolResult =
   | { success: true; data?: unknown }
-  | { success: false; error: string; code?: ToolErrorCode }
+  | { success: false; error: string; code?: ToolErrorCode; details?: Record<string, unknown> }
 
-export type ToolErrorCode = 'not_found' | 'conflict'
+/**
+ * Why a tool call failed: `unknown_collection` (this room doesn't serve it),
+ * `not_found` (no record with that id), `denied` (role, field or owner
+ * rules), `invalid` (the request itself), `duplicate` (uniqueOn), `conflict`
+ * (a create-only write found the id taken, or an `ifMatch` / `ifUpdatedAt`
+ * precondition no longer holds; `details.current` for `ifMatch`), and
+ * `refused` (an update by a caller who may not read the record, which gets
+ * no reason).
+ */
+export type ToolErrorCode =
+  | 'unknown_collection'
+  | 'not_found'
+  | 'denied'
+  | 'invalid'
+  | 'duplicate'
+  | 'conflict'
+  | 'refused'
 
 /**
  * Page size the assistant defaults to for `records.query` when it omits
@@ -78,6 +100,14 @@ export function applyAiToolDefaults(
 }
 
 /**
+ * What a model is told about a tool: its description and the shape of a
+ * successful result, so it can read the result without guessing field names.
+ */
+export function toolDescriptionForModel(def: Pick<ToolSchema, 'description' | 'returns'>): string {
+  return def.returns ? `${def.description} Result data: ${def.returns}` : def.description
+}
+
+/**
  * Built-in tool definitions for record, schema, user, and Yjs operations.
  */
 export const BUILT_IN_TOOLS: ToolSchema[] = [
@@ -97,7 +127,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       orderDir: { type: 'string', description: 'Order direction: "asc" or "desc" (default: "desc")', required: false },
       limit: { type: 'number', description: `Maximum number of records to return, at least 1 (default: ${DEFAULT_QUERY_LIMIT}). Oversized pages are still capped at ~30KB and truncated with returned/total flags.`, required: false },
       offset: { type: 'number', description: 'Matching records to skip, in this order (default: 0). Use the previous page\'s nextOffset.', required: false },
-    }
+    },
+    returns: `{ records: Array<${RECORD_SHAPE}>, count, offset, nextOffset? } (to the model, an oversized page also carries truncated, returned, total)`,
   },
   {
     name: 'records.get',
@@ -105,7 +136,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
     params: {
       collection: { type: 'string', description: 'Collection name', required: true },
       recordId: { type: 'string', description: 'Record ID to retrieve', required: true },
-    }
+    },
+    returns: `{ record: ${RECORD_SHAPE} }`,
   },
   {
     name: 'records.create',
@@ -116,7 +148,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       data: { type: 'object', description: 'Record data matching the collection schema', required: true },
       recordId: { type: 'string', description: 'Custom record ID (auto-generated if omitted)', required: false },
       ifAbsent: { type: 'boolean', description: 'Only create: refuse with code "conflict" when a record with this recordId already exists', required: false },
-    }
+    },
+    returns: `{ recordId, record: ${RECORD_SHAPE} }`,
   },
   {
     name: 'records.update',
@@ -125,8 +158,10 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       collection: { type: 'string', description: 'Collection name', required: true },
       recordId: { type: 'string', description: 'Record ID to update', required: true },
       data: { type: 'object', description: 'Fields to update (merged with existing data)', required: true },
+      ifMatch: { type: 'object', description: 'Only update when these fields currently hold these values (compare-and-set); otherwise refuse with code "conflict" and the current values', required: false },
       ifUpdatedAt: { type: 'string', description: 'Only update if the record\'s updatedAt still equals this value (from a previous read); otherwise refuse with code "conflict"', required: false },
-    }
+    },
+    returns: `{ recordId, record: ${RECORD_SHAPE} }`,
   },
   {
     name: 'records.delete',
@@ -134,7 +169,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
     params: {
       collection: { type: 'string', description: 'Collection name', required: true },
       recordId: { type: 'string', description: 'Record ID to delete', required: true },
-    }
+    },
+    returns: '{ deleted: true }',
   },
   {
     name: 'records.deleteWhere',
@@ -150,26 +186,30 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       collection: { type: 'string', description: 'Collection name (must have a schema)', required: true },
       where: { type: 'object', description: 'Filter object with field=value equality conditions; every key must be recordId, createdBy, or a schema column', required: true },
       limit: { type: 'number', description: `Maximum number of records to delete in this call (default: ${DEFAULT_DELETE_WHERE_LIMIT}, max: ${MAX_DELETE_WHERE_LIMIT})`, required: false },
-    }
+    },
+    returns: '{ deleted: number }',
   },
   // Schema tools
   {
     name: 'schema.list',
     description: 'List all registered collection schemas with their fields and permissions',
-    params: {}
+    params: {},
+    returns: '{ schemas: Array<{ name, columns, permissions, ownerField?, collaboratorsField?, teamField? }> }',
   },
   {
     name: 'schema.describe',
     description: 'Get the full schema for a specific collection including field types and role permissions',
     params: {
       collection: { type: 'string', description: 'Collection name to describe', required: true },
-    }
+    },
+    returns: '{ schema }',
   },
   // User tools
   {
     name: 'user.current',
     description: 'Get the current user\'s profile (ID, name, email, role)',
-    params: {}
+    params: {},
+    returns: '{ user: { id, name, email, imageUrl?, role, createdAt, lastSeenAt } }',
   },
   {
     name: 'user.list',
@@ -180,13 +220,15 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       'users policy allows them — nothing if that policy denies reads, and only their own scope if the ' +
       'schema sets `roster: \'read-policy\'`. A caller with no identity gets an empty list. ' +
       'Called from a server action (X-App-Action), it returns whole rows like the other RBAC-off tools.',
-    params: {}
+    params: {},
+    returns: '{ users: Array<{ id, name, imageUrl?, role, lastSeenAt? } | full row for admins and actions> }',
   },
   // Yjs tools (collaborative document access)
   {
     name: 'yjs.list',
     description: 'List all Yjs documents stored in this room, showing collection, recordId, fieldName, and last update time',
-    params: {}
+    params: {},
+    returns: '{ docs: Array<{ docKey, collection, recordId, fieldName, updatedAt }>, count }',
   },
   {
     name: 'yjs.getText',
@@ -195,7 +237,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       collection: { type: 'string', description: 'Collection name', required: true },
       recordId: { type: 'string', description: 'Record ID', required: true },
       fieldName: { type: 'string', description: 'Field name (e.g., "content")', required: true },
-    }
+    },
+    returns: '{ docKey, text, sharedTypes }',
   },
   {
     name: 'yjs.setText',
@@ -205,6 +248,7 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       recordId: { type: 'string', description: 'Record ID', required: true },
       fieldName: { type: 'string', description: 'Field name (e.g., "content")', required: true },
       text: { type: 'string', description: 'The text content to set', required: true },
-    }
+    },
+    returns: '{ docKey, length }',
   },
 ]

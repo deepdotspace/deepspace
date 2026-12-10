@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import { Readable } from 'node:stream'
 import type { CommandDef } from 'citty'
+import { oneSpelling } from '../../lib/command'
 import integrations, {
   billingUnit,
   costGate,
@@ -90,6 +91,12 @@ describe('integration catalog on a flaky network', () => {
   })
 })
 
+// The one call that needs a login: a confirmed invoke reaching the POST.
+vi.mock('../../auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../auth')>()),
+  ensureToken: vi.fn(async () => 'test-jwt'),
+}))
+
 describe('integrations command surface', () => {
   it('exposes list, info, and invoke as distinct canonical commands', () => {
     const subCommands = integrations.subCommands as Record<string, CommandDef>
@@ -102,6 +109,43 @@ describe('integrations command surface', () => {
     expect(invokeArgs.target).toMatchObject({ type: 'positional', required: true })
     expect(invokeArgs).not.toHaveProperty('list')
     expect(invokeArgs).not.toHaveProperty('info')
+  })
+})
+
+describe('shared body/input flag spellings', () => {
+  it('accepts --input / --input-file on integrations invoke and --body / --body-file on agent invoke', async () => {
+    const { parseArgs } = await import('citty')
+    const { unknownOptionNames } = await import('../../lib/command')
+    const agent = (await import('../agent')).default
+    const integrationArgs = (integrations.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
+    const agentArgs = (agent.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
+
+    const viaInput = parseArgs(['openai/chat-completion', '--input', '{"a":1}'], integrationArgs) as Record<string, unknown>
+    expect(oneSpelling(viaInput, 'body', 'input')).toBe('{"a":1}')
+    expect(unknownOptionNames(viaInput, integrationArgs)).toEqual([])
+
+    const viaBodyFile = parseArgs(['app', 'tool', '--body-file', 'in.json'], agentArgs) as Record<string, unknown>
+    expect(oneSpelling(viaBodyFile, 'input-file', 'body-file')).toBe('in.json')
+    expect(unknownOptionNames(viaBodyFile, agentArgs)).toEqual([])
+  })
+
+  it('refuses both spellings at once, through the real parser, short aliases and attached values included', async () => {
+    const { parseArgs } = await import('citty')
+    const agent = (await import('../agent')).default
+    const integrationArgs = (integrations.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
+    const agentArgs = (agent.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
+    const integration = (...argv: string[]) => parseArgs(['openai/chat-completion', ...argv], integrationArgs) as Record<string, unknown>
+    const agentCall = (...argv: string[]) => parseArgs(['app', 'tool', ...argv], agentArgs) as Record<string, unknown>
+
+    for (const parsed of [integration('--input', 'a', '--body', 'b'), integration('-yd', 'a', '--input', 'b'), integration('--input=a', '-db')]) {
+      expect(() => oneSpelling(parsed, 'body', 'input')).toThrow(expect.objectContaining({ code: 'conflicting_option' }))
+    }
+    expect(() => oneSpelling(agentCall('-f', 'x.json', '--body-file', 'y.json'), 'input-file', 'body-file')).toThrow(
+      expect.objectContaining({ code: 'conflicting_option' }),
+    )
+    // One option under its own spellings: the last value wins, as for any repeated flag.
+    expect(oneSpelling(agentCall('-d', 'a', '--input', 'b'), 'input', 'body')).toBe('b')
+    expect(oneSpelling(integration('-y', '--body', '{}'), 'body', 'input')).toBe('{}')
   })
 })
 
@@ -296,6 +340,33 @@ describe('isInteractive (FEAT-13 — both streams must be a TTY)', () => {
   })
   it('is NOT interactive when neither is a TTY (CI)', () => {
     expect(isInteractive({}, {})).toBe(false)
+  })
+})
+
+describe('runInvoke reads only a JSON object as the result', () => {
+  it.each([['null', 'null'], ['an array', '[1]'], ['non-JSON', 'not json']])(
+    'refuses %s from a 2xx as invalid_response instead of crashing on it',
+    async (_label, text) => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(text, { status: 200 })))
+      try {
+        await expect(
+          runInvoke({ target: 'wikipedia/get-page-summary', body: '{}', json: true, yes: true }),
+        ).rejects.toMatchObject({ code: 'invalid_response' })
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    },
+  )
+
+  it('treats a refusal whose body is null as a refusal, as before, not as invalid_response', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('null', { status: 401 })))
+    try {
+      await expect(
+        runInvoke({ target: 'wikipedia/get-page-summary', body: '{}', json: true, yes: true }),
+      ).rejects.toMatchObject({ code: 'integration_call_failed', message: expect.stringContaining('(401,') })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

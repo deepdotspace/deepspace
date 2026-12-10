@@ -20,7 +20,7 @@
 import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { defineDeepspaceCommand } from '../lib/command'
-import { listAppsPage, liveAppUrl, type AppListEntry } from '../lib/app-target'
+import { appStateLabel, listAppsPage, liveAppUrl, type AppListEntry } from '../lib/app-target'
 
 export default defineDeepspaceCommand({
   meta: {
@@ -46,7 +46,7 @@ export default defineDeepspaceCommand({
         const roleOf = (a: (typeof rows)[number]) => a.role ?? 'owner'
         const roleWidth = Math.max(4, ...rows.map((a) => roleOf(a).length))
         const nameWidth = Math.max(4, ...rows.map((a) => nameCell(a).length))
-        const statusWidth = Math.max(6, ...rows.map((a) => a.status.length))
+        const statusWidth = Math.max(6, ...rows.map((a) => appStateLabel(a).length))
         const idWidth = Math.max(6, ...rows.map((a) => a.appId.length))
         console.log(
           `${'NAME'.padEnd(nameWidth)}  ${'STATUS'.padEnd(statusWidth)}  ${'ROLE'.padEnd(roleWidth)}  ${'APP ID'.padEnd(idWidth)}  URL`,
@@ -54,7 +54,13 @@ export default defineDeepspaceCommand({
         for (const a of rows) {
           const url = liveAppUrl(a) ?? '(not deployed)'
           console.log(
-            `${nameCell(a).padEnd(nameWidth)}  ${a.status.padEnd(statusWidth)}  ${roleOf(a).padEnd(roleWidth)}  ${a.appId.padEnd(idWidth)}  ${url}`,
+            `${nameCell(a).padEnd(nameWidth)}  ${appStateLabel(a).padEnd(statusWidth)}  ${roleOf(a).padEnd(roleWidth)}  ${a.appId.padEnd(idWidth)}  ${url}`,
+          )
+        }
+        // The one remedy the STATUS column can't carry.
+        if (rows.some((a) => a.pauseState && roleOf(a) === 'owner')) {
+          console.log(
+            "\nPaused apps keep their data. Once your account owes nothing, run `deepspace app resume <APP ID>`.",
           )
         }
         // A reserved name is nobody else's to take until it lapses — the one

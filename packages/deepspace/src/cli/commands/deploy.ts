@@ -185,168 +185,37 @@ async function runLockedDeploy(
   p.intro('Deploying DeepSpace app')
   output.showIntro()
   await validateAgentCommerce(appDir)
-
-  const wranglerConfig: WranglerConfig = readWranglerConfig(appDir)
-  const nameResult = resolveAppNameForEnv(wranglerConfig, envName)
-  if (!nameResult.ok) return output.die(nameResult.reason, nameResult.code ?? 'invalid_app_name')
-  const declaredName = envName ? wranglerConfig.env?.[envName]?.name : wranglerConfig.name
-  if (declaredName !== nameResult.name) {
-    const location = envName ? `[env.${envName}].name` : '`name`'
-    output.die(
-      `wrangler.toml: ${location} "${declaredName}" is not in canonical form. ` +
-        `Update it to "${nameResult.name}" and re-run.`,
-      'invalid_app_name',
-    )
-  }
-  const appName = nameResult.name
-  let appId = readAppId(appDir, envName)
+  const appName = canonicalAppName(output, appDir, envName)
+  // Before auth and install, as before: a malformed id is refused here
+  // (`invalid_app_id`), not after a login prompt and a full install.
+  const declaredAppId = readAppId(appDir, envName)
   p.log.info(envName ? `App: ${appName}  (env: ${envName})` : `App: ${appName}`)
-
   const { token, ownerId } = await authenticate(appDir, output)
-
-  // After auth (a logged-out user must not sit through a full install only to
-  // hit not_authenticated) and inside the deploy lock (no concurrent installs
-  // into one node_modules).
-  try {
-    ensureDeployInstallReady(appDir, envName)
-  } catch (error: unknown) {
-    const refusal = error as { message?: string; code?: string; action?: CliAction }
-    return output.die(refusal.message ?? String(error), refusal.code ?? 'install_failed', {
-      action: refusal.action,
-    })
-  }
-
-  if (!appId) {
-    // First use REGISTERS: nothing has to be registered "at the beginning".
-    // The id must exist before the build (the client bundle bakes it in via
-    // deepspace/build appIdDefine), so it is healed here — after auth, before
-    // any other work — through the same chokepoint every other verb resolves
-    // through. `readAppId` has already refused a malformed value
-    // (`invalid_app_id`), so this only ever fills a genuinely absent slot.
-    const ensured = await ensureAppRegistered(appDir, token, envName, { commitScaffold: true })
-    if (!ensured) {
-      // healRefusal diagnoses WHICH state blocked minting — an undeclared
-      // env block, a config that never mentions DEEPSPACE_APP_ID, or a
-      // placeholder committed to history (the GitHub lane's first deploy,
-      // where the true remedy is `app init`, not "wrong directory").
-      const refusal = healRefusal(appDir, envName)
-      return output.die(refusal.message, refusal.code, {
-        action: refusal.action,
-        actionRequired: refusal.action !== undefined,
-      })
-    }
-    appId = ensured.appId
-  }
-  // ALWAYS, not only when this run minted: another verb (`secrets set`,
-  // `dev start`) may have registered first — those never author commits, so
-  // the scaffold can arrive here with a real id and a still-unborn HEAD.
-  // Without this, the DeepSpace preflight then refused `dirty_worktree` on a
-  // scaffold the user never touched, and `app init` (already initialized)
-  // would not heal it either. No-op the moment HEAD exists.
-  commitScaffoldIfUnborn(appDir, token)
+  const appId = await deployableAppId(output, appDir, envName, token, declaredAppId)
   p.log.info(`Id: ${appId}`)
+  const sourceState = await registeredSourceState(output, appId, envName, token)
+  const { configName: secretsConfig } = await loadDeploySecrets({ deployUrl: DEPLOY_URL, appDir, appId, envName, ownerId, token, output })
+  announceOwnership(output, sourceState)
+  const rename = await settleRename(args, output, sourceState, appName)
 
-  // Registration first: it is the cheapest, most specific precondition, and
-  // every later server call (the secrets refresh included) refuses an
-  // unregistered id with a less useful sentence. Refuse HERE, before any
-  // build or push: without this, the failure surfaces later as a raw git
-  // 404 from the repo transport (git discards response bodies), which reads
-  // as infra breakage instead of the registration gap it is.
-  const sourceState = await getAppSource(DEPLOY_URL, token, appId).catch((error: unknown) => {
-    // The server's `forbidden` is a bare "Not authorized". The one fact that
-    // recovers this state is WHO is signed in and WHOSE app this is — both
-    // known here, so say them once, on the first server call.
-    if (errorCode(error) === 'forbidden') {
-      output.die(forbiddenDeployMessage(appId, token), 'forbidden')
-    }
-    throw error
-  })
-  if (!sourceState.registered) {
-    output.die(
-      `${appId} is not registered. If this repo's id came from an older SDK's scaffold, run ` +
-        `\`deepspace app init --new-id${envName ? ` --env ${envName}` : ''}\` to register it as ` +
-        `a fresh app; a brand-new app dir registers with ` +
-        `\`deepspace app init${envName ? ` --env ${envName}` : ''}\`.`,
-      'app_not_registered',
-    )
-  }
-  // The capability handshake runs BEFORE anything with a cost: the secrets
-  // refresh, the build, and — the irreversible one — the repo push. Against
-  // an old server this refuses with the repo untouched.
-  await requireDeployCapabilities(DEPLOY_URL, null, output)
-
-  const { configName: secretsConfig } = await loadDeploySecrets({
-    deployUrl: DEPLOY_URL,
-    appDir,
-    appId,
-    envName,
-    ownerId,
-    token,
-    output,
-  })
-
-  // Both refusals the platform can only reach at commit time, settled here
-  // from the response the CLI already fetched — before the build and the
-  // ~hundreds of KiB of asset uploads that used to precede them. The server
-  // keeps both checks; these only move the refusal to where it costs nothing.
-  const ownerJwtRefusal = ownerJwtMissingRefusal(sourceState)
-  if (ownerJwtRefusal) output.die(ownerJwtRefusal.error, ownerJwtRefusal.code)
-  // The platform answers `onBehalf` only to a non-owner: say so here, since
-  // nothing else in a deploy's output tells a collaborator they are shipping
-  // an app that belongs to another account (v0.26.0 collab AX).
-  if (sourceState.onBehalf) {
-    process.stderr.write(
-      'Deploying on behalf of the owner — this app belongs to another account.\n',
-    )
-  }
-
-  let confirmRename = args.rename === true
-  const rename = pendingRename(sourceState.registeredHost, appName)
-  if (rename && !confirmRename) {
-    if (output.nonInteractive) {
-      output.die(renameRefusalMessage(rename), 'rename_required')
-    }
-    // Default NO: Enter on a rename prompt must not move a live URL (r2 ops
-    // AX-10) — the destructive default was the only consent prompt in the
-    // CLI that leaned yes.
-    const confirmed = await p.confirm({ message: renamePromptMessage(rename), initialValue: false })
-    if (p.isCancel(confirmed) || !confirmed) output.die('Deploy cancelled.', 'rename_declined')
-    confirmRename = true
-  }
-
-  const repositoryPreflight = preflightDeployRepository({
-    appDir,
-    push: args.push !== false,
-    source: sourceState.source,
-  })
-  if (repositoryPreflight) {
-    output.die(repositoryPreflight.error, repositoryPreflight.code)
-  }
+  const repositoryPreflight = preflightDeployRepository({ appDir, push: args.push !== false, source: sourceState.source })
+  if (repositoryPreflight) output.die(repositoryPreflight.error, repositoryPreflight.code)
 
   // Build and size-check BEFORE the push. The push is the irreversible step
-  // — it advances the cloud repo — and an asset the platform will refuse is
-  // knowable from the local build, so refusing here leaves the repo exactly
-  // where the caller left it instead of one commit ahead of a failed release.
+  // (it advances the cloud repo), and an asset the platform will refuse is
+  // knowable from the local build, so refusing here leaves the repo where
+  // the caller left it instead of one commit ahead of a failed release.
   const spinner = createSpinner()
-  const bundle = await buildDeployBundle({
-    appDir,
-    appName,
-    appId,
-    envName,
-    output,
-    spinner,
-  })
+  const bundle = await buildDeployBundle({ appDir, appName, appId, envName, output, spinner })
   const oversized = oversizedAssetRefusal(bundle.assets)
   if (oversized) {
     spinner.stop('Deploy failed')
     output.die(oversized, 'assets_too_large')
   }
 
-  // Building is the longest unauthenticated phase. The token captured before
-  // it may now be near expiry even though ensureToken accepted it at command
-  // start, so re-check against the work still ahead before mutating source.
+  // Building is the longest unauthenticated phase; the token from before it
+  // may be near expiry, so re-check against the work still ahead.
   const { token: deployToken } = await authenticate(appDir, output, DEPLOY_TOKEN_MIN_VALIDITY_MS)
-
   const repository = await syncDeployRepository({
     deployUrl: DEPLOY_URL,
     appDir,
@@ -357,7 +226,6 @@ async function runLockedDeploy(
     output,
     sourceState,
   })
-
   const body = await deployBuiltBundle({
     deployUrl: DEPLOY_URL,
     appDir,
@@ -365,7 +233,7 @@ async function runLockedDeploy(
     appName,
     token: deployToken,
     refreshToken: refreshTokenFromSession,
-    rename: confirmRename,
+    rename: rename.confirmed,
     claimReleased: args['claim-released'] === true,
     ignoreStale: Boolean(args['ignore-stale']),
     bundle,
@@ -375,125 +243,221 @@ async function runLockedDeploy(
     output,
     spinner,
   })
+  await reportRelease({ output, spinner, appDir, appId, appName, bundle, repository, body, renamedFromHost: rename.fromHost })
+}
 
-  // What tree this release shipped. Under DeepSpace source these restate a
-  // guarded invariant (a dirty worktree is refused, and `commitOid` pins the
-  // code); under GitHub source they are the ONLY record of it — that path ships
-  // the working tree from any branch, uncommitted edits included, and records
-  // no commit, so nothing else can say afterwards what went live.
-  const worktree = {
-    branch: repository.branch,
-    dirty: repository.dirty,
-    // What authority shipped, in the envelope the deployer already has — the
-    // human stream announces it, and without this a script had to make a
-    // second call (`releases --json`) to log it (v0.26.0 github AX).
-    source: shippedSourceEvidence(repository),
+/** The app's name for this env, refused unless wrangler.toml already spells it canonically. */
+function canonicalAppName(output: DeployOutput, appDir: string, envName: string | undefined): string {
+  const wranglerConfig: WranglerConfig = readWranglerConfig(appDir)
+  const nameResult = resolveAppNameForEnv(wranglerConfig, envName)
+  if (!nameResult.ok) return output.die(nameResult.reason, nameResult.code ?? 'invalid_app_name')
+  const declaredName = envName ? wranglerConfig.env?.[envName]?.name : wranglerConfig.name
+  if (declaredName !== nameResult.name) {
+    const location = envName ? `[env.${envName}].name` : '`name`'
+    output.die(
+      `wrangler.toml: ${location} "${declaredName}" is not in canonical form. Update it to "${nameResult.name}" and re-run.`,
+      'invalid_app_name',
+    )
   }
+  return nameResult.name
+}
 
-  // A rename that landed. Two mutually exclusive paths settle one: the
-  // pre-build check above (whenever the platform reported `registeredHost`) or
-  // the commit-time 409 inside deployBuiltBundle. Reported once, on BOTH
-  // surfaces — the stale display name is the whole reason a renamed app keeps
-  // serving its old name, and until now only the interactive prompt said so.
-  const renamedFrom = rename?.fromHost ?? body.renamedFrom ?? null
-  const renameFields = renamedFrom
-    ? { renamedFrom, staleDisplayName: [...STALE_DISPLAY_NAME_LOCATIONS] }
-    : {}
+/**
+ * Dependencies installed and an app id in place. The install runs after auth
+ * (a logged-out user must not sit through it only to hit not_authenticated)
+ * and inside the deploy lock. First use registers: the id must exist before
+ * the build (the client bundle bakes it in), so an absent one is minted here.
+ */
+async function deployableAppId(
+  output: DeployOutput,
+  appDir: string,
+  envName: string | undefined,
+  token: string,
+  declaredAppId: string | null | undefined,
+): Promise<string> {
+  try {
+    ensureDeployInstallReady(appDir, envName)
+  } catch (error: unknown) {
+    const refusal = error as { message?: string; code?: string; action?: CliAction }
+    return output.die(refusal.message ?? String(error), refusal.code ?? 'install_failed', { action: refusal.action })
+  }
+  // `readAppId` already refused a malformed value, so this only ever fills a
+  // genuinely absent slot.
+  let appId = declaredAppId
+  if (!appId) {
+    const ensured = await ensureAppRegistered(appDir, token, envName, { commitScaffold: true })
+    if (!ensured) {
+      // Which state blocked minting: an undeclared env block, a config that
+      // never mentions DEEPSPACE_APP_ID, or a placeholder committed to history.
+      const refusal = healRefusal(appDir, envName)
+      return output.die(refusal.message, refusal.code, { action: refusal.action, actionRequired: refusal.action !== undefined })
+    }
+    appId = ensured.appId
+  }
+  // Always: another verb (`secrets set`, `dev start`) may have registered
+  // first without authoring a commit, leaving a real id and an unborn HEAD
+  // that the DeepSpace preflight would refuse as dirty. No-op once HEAD exists.
+  commitScaffoldIfUnborn(appDir, token)
+  return appId
+}
+
+/**
+ * The platform's view of the app, before anything with a cost. Registration
+ * is the cheapest, most specific precondition: refused here, not later as a
+ * raw git 404 from the repo transport. The capability handshake follows, so
+ * an old server refuses with the repo untouched.
+ */
+async function registeredSourceState(output: DeployOutput, appId: string, envName: string | undefined, token: string) {
+  const sourceState = await getAppSource(DEPLOY_URL, token, appId).catch((error: unknown) => {
+    // The server's `forbidden` is a bare "Not authorized"; who is signed in
+    // and whose app this is are known here, so say them.
+    if (errorCode(error) === 'forbidden') output.die(forbiddenDeployMessage(appId, token), 'forbidden')
+    throw error
+  })
+  if (!sourceState.registered) {
+    const env = envName ? ` --env ${envName}` : ''
+    output.die(
+      `${appId} is not registered. If this repo's id came from an older SDK's scaffold, run ` +
+        `\`deepspace app init --new-id${env}\` to register it as a fresh app; a brand-new app dir registers with ` +
+        `\`deepspace app init${env}\`.`,
+      'app_not_registered',
+    )
+  }
+  await requireDeployCapabilities(DEPLOY_URL, null, output)
+  return sourceState
+}
+
+type SourceState = Awaited<ReturnType<typeof registeredSourceState>>
+
+/**
+ * What a non-owner should know before shipping: a refusal the platform would
+ * reach only at commit (no owner token to inherit), that the app is someone
+ * else's, and that a rotation left its owner token revoked.
+ */
+function announceOwnership(output: DeployOutput, sourceState: SourceState): void {
+  const ownerJwtRefusal = ownerJwtMissingRefusal(sourceState)
+  if (ownerJwtRefusal) output.die(ownerJwtRefusal.error, ownerJwtRefusal.code)
+  if (!sourceState.onBehalf) return
+  process.stderr.write('Deploying on behalf of the owner — this app belongs to another account.\n')
+  if (sourceState.onBehalf.ownerTokenRevoked) {
+    process.stderr.write(
+      "Warning: this app's credentials were rotated after the owner's last deploy. Owner-billed " +
+        'integrations, AI calls and cron keep failing until the owner runs `deepspace deploy`.\n',
+    )
+  }
+}
+
+/** A changed `name` moves the live URL: confirmed by `--rename` or a prompt that defaults to no. */
+async function settleRename(
+  args: DeployArgs,
+  output: DeployOutput,
+  sourceState: SourceState,
+  appName: string,
+): Promise<{ confirmed: boolean; fromHost?: string }> {
+  const rename = pendingRename(sourceState.registeredHost, appName)
+  if (!rename || args.rename === true) return { confirmed: args.rename === true, fromHost: rename?.fromHost }
+  if (output.nonInteractive) output.die(renameRefusalMessage(rename), 'rename_required')
+  const confirmed = await p.confirm({ message: renamePromptMessage(rename), initialValue: false })
+  if (p.isCancel(confirmed) || !confirmed) output.die('Deploy cancelled.', 'rename_declined')
+  return { confirmed: true, fromHost: rename.fromHost }
+}
+
+/**
+ * Wait for the edge (and then the data plane) to serve the release, then say
+ * what was confirmed, on both surfaces. A release with no URL (an older
+ * platform) can't be checked from here and says so.
+ */
+async function reportRelease(release: {
+  output: DeployOutput
+  spinner: ReturnType<typeof createSpinner>
+  appDir: string
+  appId: string
+  appName: string
+  bundle: Awaited<ReturnType<typeof buildDeployBundle>>
+  repository: Awaited<ReturnType<typeof syncDeployRepository>>
+  body: Awaited<ReturnType<typeof deployBuiltBundle>>
+  renamedFromHost?: string
+}): Promise<void> {
+  const { output, spinner, appDir, appId, body, repository } = release
+  // A rename settled before the build or by the commit-time 409; the display
+  // name doesn't travel with it.
+  const renamedFrom = release.renamedFromHost ?? body.renamedFrom ?? null
   if (renamedFrom) {
     p.log.warn(
       `Renamed from ${renamedFrom}. The display name did NOT travel — it is still the old ` +
         `name in ${STALE_DISPLAY_NAME_LOCATIONS.join(' and ')}; update both and redeploy.`,
     )
   }
-
-  let serving: ReleaseWait = 'unverifiable'
-  // The marker and client-asset probes prove only the static edge; the data plane (Durable
-  // Object bindings) can lag behind on script-version rollout, answering 500
-  // after "confirmed" (AX S3). Reported as its own field, never folded into
-  // `serving`, whose meaning is pinned.
-  let dataPlane: ReleaseWait = 'unconfirmed'
-  const edgeWaitStarted = Date.now()
-  if (body.url) {
-    spinner.message('Waiting for the edge to serve this release...')
-    serving = await waitForLiveRelease(
-      body.url,
-      body.releaseStamp,
-      90_000,
-      publicAssetsForReadiness(bundle.assets),
-    )
-    if (serving === 'confirmed') {
-      dataPlane = await waitForDataPlane(body.url, appId, 30_000)
-      await wakeWorker(body.url)
-      if (dataPlane === 'unconfirmed') {
-        p.log.warn(
-          'The edge serves the new release, but the CLI could not confirm its data plane. ' +
-            'The worker may still be rolling out, or the CLI may be unable to reach it. ' +
-            'Open the live app and verify its backend before reporting it ready.',
-        )
-      }
-    }
-    if (serving !== 'confirmed') {
-      spinner.stop(
-        serving === 'unconfirmed'
-          ? 'Deployed — readiness could not be confirmed from here'
-          : 'Deployed — serving could not be verified from here',
-      )
-      p.log.warn(
-        serving === 'unconfirmed'
+  const started = Date.now()
+  const { serving, dataPlane } = body.url
+    ? await waitForRelease(spinner, body.url, body.releaseStamp, appId, release.bundle)
+    : { serving: 'unverifiable' as ReleaseWait, dataPlane: 'unconfirmed' as ReleaseWait }
+  if (serving === 'confirmed') {
+    spinner.stop(`Deployed! (edge${dataPlane === 'confirmed' ? ' + data plane' : ''} confirmed in ${Math.round((Date.now() - started) / 1000)}s)`)
+    // Verified from here; other regions may still be rolling over (lib/edge-propagation.ts).
+    p.log.success(`Live at: ${body.url}`)
+  } else {
+    spinner.stop(serving === 'unconfirmed' ? 'Deployed — readiness could not be confirmed from here' : 'Deployed — serving could not be verified from here')
+    p.log.warn(
+      !body.url
+        ? 'The platform returned no URL for this release, so the CLI cannot check what the edge serves.'
+        : serving === 'unconfirmed'
           ? 'The CLI could not confirm the new release marker and client assets. The edge may still be ' +
               'rolling out, or this environment may be unable to reach it. Check the live URL before retrying deployment.'
           : 'This release carries no serving stamp (older platform, or a resumed deploy), so the ' +
-              'CLI cannot tell which release the edge answers with.',
-      )
-      p.log.info(`URL: ${body.url}`)
-      await syncPostDeployCommerce(appDir, appId, output.nonInteractive)
-      if (output.json) {
-        return output.emitJson({
-          ok: true,
-          appId,
-          appName,
-          url: body.url,
-          releaseId: body.releaseId ?? null,
-          bundleRetained: body.bundleRetained ?? null,
-          serving,
-          dataPlane,
-          recoverable: repository.recoverable,
-          ...worktree,
-          ...renameFields,
-          ...staleBaseGuardFields(body),
-        })
-      }
-      p.outro('Done')
-      return
-    }
+            'CLI cannot tell which release the edge answers with.',
+    )
+    if (body.url) p.log.info(`URL: ${body.url}`)
   }
-
-  spinner.stop(
-    `Deployed! (edge${dataPlane === 'confirmed' ? ' + data plane' : ''} confirmed in ${Math.round((Date.now() - edgeWaitStarted) / 1000)}s)`,
-  )
-  // Verified from HERE: ten independent connections agreed. Other regions
-  // may still be rolling over — see lib/edge-propagation.ts.
-  p.log.success(`Live at: ${body.url}`)
   await syncPostDeployCommerce(appDir, appId, output.nonInteractive)
-  if (output.json) {
-    return output.emitJson({
-      ok: true,
-      appId,
-      appName,
-      url: body.url ?? null,
-      // Always present, so a caller branches on one field instead of
-      // inferring success from an absent one.
-      serving,
-      dataPlane,
-      releaseId: body.releaseId ?? null,
-      bundleRetained: body.bundleRetained ?? null,
-      recoverable: repository.recoverable,
-      ...worktree,
-      ...renameFields,
-      ...staleBaseGuardFields(body),
-    })
+  if (!output.json) {
+    p.outro('Done')
+    return
   }
-  p.outro('Done')
+  output.emitJson({
+    ok: true,
+    appId,
+    appName: release.appName,
+    url: body.url ?? null,
+    // Always present, so a caller branches on one field instead of inferring
+    // success from an absent one. The data plane is its own field: the edge
+    // can serve a release before its Durable Object bindings do.
+    serving,
+    dataPlane,
+    releaseId: body.releaseId ?? null,
+    bundleRetained: body.bundleRetained ?? null,
+    recoverable: repository.recoverable,
+    // What tree shipped. Under GitHub source this is the only record of it
+    // (that path ships the working tree, uncommitted edits included).
+    branch: repository.branch,
+    dirty: repository.dirty,
+    source: shippedSourceEvidence(repository),
+    ...(renamedFrom ? { renamedFrom, staleDisplayName: [...STALE_DISPLAY_NAME_LOCATIONS] } : {}),
+    ...staleBaseGuardFields(body),
+    ...(body.warning ? { warning: body.warning } : {}),
+  })
+}
+
+async function waitForRelease(
+  spinner: ReturnType<typeof createSpinner>,
+  url: string,
+  releaseStamp: string | undefined,
+  appId: string,
+  bundle: Awaited<ReturnType<typeof buildDeployBundle>>,
+): Promise<{ serving: ReleaseWait; dataPlane: ReleaseWait }> {
+  spinner.message('Waiting for the edge to serve this release...')
+  const serving = await waitForLiveRelease(url, releaseStamp, 90_000, publicAssetsForReadiness(bundle.assets))
+  if (serving !== 'confirmed') return { serving, dataPlane: 'unconfirmed' }
+  const dataPlane = await waitForDataPlane(url, appId, 30_000)
+  await wakeWorker(url)
+  if (dataPlane === 'unconfirmed') {
+    p.log.warn(
+      'The edge serves the new release, but the CLI could not confirm its data plane. ' +
+        'The worker may still be rolling out, or the CLI may be unable to reach it. ' +
+        'Open the live app and verify its backend before reporting it ready.',
+    )
+  }
+  return { serving, dataPlane }
 }
 
 async function syncCommerce(
@@ -550,9 +514,10 @@ export function shippedSourceEvidence(repository: {
  * both sides now send.
  */
 export function ownerJwtMissingRefusal(state: {
-  onBehalf?: { ownerJwtLive: boolean }
+  onBehalf?: { ownerJwtLive?: boolean; ownerTokenRevoked?: boolean }
   registeredHost?: string | null
 }): { code: string; error: string } | null {
+
   // Absent means the platform did not answer (older platform, or Cloudflare
   // was unreadable). Unknown is not "missing": let the deploy proceed to the
   // server's authoritative guard.

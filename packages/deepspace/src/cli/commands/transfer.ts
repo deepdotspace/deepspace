@@ -169,7 +169,8 @@ const accept = defineDeepspaceCommand({
           ? `• ${app} is already yours${acceptedAt ? ` (since ${acceptedAt})` : ''} — no pending ` +
               `offer was accepted. Run \`deepspace app list\` to see any other offers.`
           : `✓ You now own ${app}. Run \`deepspace app init\` in a fresh clone (or set ` +
-              `DEEPSPACE_APP_ID = "${app}" in wrangler.toml) and deploy.`,
+              `DEEPSPACE_APP_ID = "${app}" in wrangler.toml) and deploy. Until you deploy, the app's ` +
+              `integrations, AI calls and files fail: the transfer revoked the previous owner's credentials.`,
       )
       if (!replayed && inheritedCollaborators === undefined) {
         console.log(

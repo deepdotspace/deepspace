@@ -36,6 +36,49 @@ describe('pickPreviousRelease (default rollback target)', () => {
       releaseId: 'rel_prev',
     })
   })
+
+  it('skips resumes: their source is the release already live', () => {
+    const resumed = (id: string, rolledBackTo: string) => ({
+      id,
+      kind: 'rollback',
+      config: { rolledBackTo, resumed: true },
+    })
+    // Newest first: a deploy, a resume of it, a pause-era resume, the deploy before.
+    expect(
+      pickPreviousRelease([
+        resumed('rel_resume2', 'rel_current'),
+        { id: 'rel_current', config: null },
+        resumed('rel_resume1', 'rel_prev'),
+        { id: 'rel_prev', config: { rolledBackTo: 'rel_older' } },
+      ]),
+    ).toEqual({ releaseId: 'rel_prev' })
+  })
+
+  it('a release and only its resumes → no_previous_release, saying why', () => {
+    expect(
+      pickPreviousRelease([
+        { id: 'rel_resume', kind: 'rollback', config: { rolledBackTo: 'rel_1', resumed: true } },
+        { id: 'rel_1', config: null },
+      ]),
+    ).toEqual({
+      error: expect.stringContaining('only resumed this one after a billing pause'),
+      code: 'no_previous_release',
+    })
+  })
+})
+
+describe('pickPreviousRelease after a deploy that resumed a paused app', () => {
+  it('counts that deploy as the current release, not as a resume', () => {
+    // v0, v1, then v2: a deploy that resumed the app. It shipped new code, so
+    // rolling back goes to v1.
+    expect(
+      pickPreviousRelease([
+        { id: 'rel_v2', kind: 'deploy', config: { appMigrations: [], resumed: true } },
+        { id: 'rel_v1', kind: 'deploy', config: null },
+        { id: 'rel_v0', kind: 'deploy', config: null },
+      ]),
+    ).toEqual({ releaseId: 'rel_v1' })
+  })
 })
 
 describe('unavailableDoGuardRefusal', () => {

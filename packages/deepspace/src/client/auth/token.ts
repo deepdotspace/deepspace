@@ -9,8 +9,14 @@
 // Token is fetched via same-origin /api/auth/token — the app's worker (or Vite proxy)
 // routes this to the auth-worker. No cross-origin requests needed.
 
+import { isPausedResponse, markAppAvailable, markAppPaused } from '../platform/app-availability'
+
 let cachedToken: string | null = null
 let tokenExpiry = 0
+
+function unexpiredCachedToken(): string | null {
+  return cachedToken && Date.now() < tokenExpiry ? cachedToken : null
+}
 
 function extractExpiry(token: string): number {
   try {
@@ -45,11 +51,18 @@ export async function getAuthToken(): Promise<string | null> {
       headers: { 'Content-Type': 'application/json' },
     })
 
+    // A paused app's answer is the platform's, not a verdict on the session:
+    // keep the token we have. Any answer from the app itself means it runs.
+    if (await isPausedResponse(res)) {
+      markAppPaused()
+      return unexpiredCachedToken()
+    }
     if (!res.ok) {
       cachedToken = null
       tokenExpiry = 0
       return null
     }
+    markAppAvailable()
 
     const data = (await res.json()) as { token?: string | null }
     if (!data.token) {

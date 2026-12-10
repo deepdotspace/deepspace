@@ -230,6 +230,9 @@ export function listDeepSpaceAgentModels(
 }
 
 export interface ResolvedDeepSpaceAgentModel {
+  /** The catalog id, the same value as `DeepSpaceAIModel.id` (what `listDeepSpaceAgentModels` returns). */
+  id: string
+  /** Same as `id`; kept for existing callers. */
   modelId: string
   provider: DeepSpaceAIProvider
   model: DeepSpaceAIModel
@@ -244,5 +247,5 @@ export function resolveDeepSpaceAgentModel(
   const resolvedId = modelId === undefined ? profile.defaultModel : modelId
   const model = getDeepSpaceAIModel(resolvedId)
   if (!model || !model.agentProfiles.includes(profileId)) return null
-  return { modelId: model.id, provider: model.provider, model, profile }
+  return { id: model.id, modelId: model.id, provider: model.provider, model, profile }
 }

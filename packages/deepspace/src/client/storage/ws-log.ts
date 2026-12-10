@@ -8,7 +8,8 @@ import { debugLog } from '../debug'
 let activeCount = 0
 
 export function wsLog(
-  event: 'connecting' | 'connected' | 'disconnected' | 'closing',
+  /** `held`: the app is paused and the dispatcher holds the socket. */
+  event: 'connecting' | 'connected' | 'held' | 'disconnected' | 'closing',
   label: string,
 ) {
   if (event === 'connected') activeCount++

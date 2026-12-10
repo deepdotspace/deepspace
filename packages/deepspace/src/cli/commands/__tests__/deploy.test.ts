@@ -341,6 +341,13 @@ describe('pre-build deploy refusals', () => {
     expect(ownerJwtMissingRefusal({ onBehalf: { ownerJwtLive: true } })).toBeNull()
   })
 
+  it('lets a collaborator deploy after a rotation (a warning, not a refusal)', () => {
+    // The deploy restores the identity token; the platform answers with a warning.
+    expect(
+      ownerJwtMissingRefusal({ onBehalf: { ownerJwtLive: true, ownerTokenRevoked: true }, registeredHost: 'app.app.space' }),
+    ).toBeNull()
+  })
+
   it('sees a rename when the wrangler name no longer matches the served host', () => {
     expect(pendingRename('old-name.app.space', 'new-name')).toEqual({
       fromHost: 'old-name.app.space',

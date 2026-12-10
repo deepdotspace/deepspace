@@ -4,6 +4,16 @@ import { resolve } from 'path'
 export default defineConfig({
   resolve: {
     alias: [
+      // Feature sources import the scaffolded app's ui kit. Resolve it to the
+      // base template's copy so a feature test can vi.mock it (Vite has to
+      // resolve an import before a mock can replace it).
+      {
+        find: /^@\/components\/ui$/,
+        replacement: resolve(
+          __dirname,
+          '../create-deepspace/templates/base/src/components/ui/index.ts',
+        ),
+      },
       // Mirror tsup.config.ts — source files import via the '@' alias.
       { find: '@', replacement: resolve(__dirname, 'src') },
       // Feature-source tests import the same public surface installed apps do.

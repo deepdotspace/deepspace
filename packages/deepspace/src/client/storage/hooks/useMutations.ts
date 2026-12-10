@@ -6,9 +6,9 @@
  * or uses the nearest RecordScope context during registry transitions.
  */
 
-import { useCallback, useContext, useMemo } from 'react'
-import { RecordContext, useRecordAuth } from '../context'
-import { useScopeRegistry } from '../ScopeRegistry'
+import { useCallback, useMemo } from 'react'
+import { useRecordAuth } from '../context'
+import { useCollectionScope } from './useCollectionScope'
 import { RecordRoomNotReadyError, WriteCancelledError } from '../errors'
 import { MSG } from '@/shared/protocol/constants'
 
@@ -35,6 +35,19 @@ import { MSG } from '@/shared/protocol/constants'
  * await remove(id)
  * ```
  */
+export interface ConfirmedWriteOptions {
+  /**
+   * Before the room's first connection a confirmed write normally rejects
+   * with `not_ready`. With `waitForReady`, it waits up to this many
+   * milliseconds (`true` = 10 seconds) for the room and then sends: for
+   * actions a user can take right after the page loads ("New project").
+   */
+  waitForReady?: boolean | number
+}
+
+const waitMs = (options?: ConfirmedWriteOptions): number =>
+  options?.waitForReady === true ? 10_000 : typeof options?.waitForReady === 'number' ? Math.max(0, options.waitForReady) : 0
+
 export function useMutations<T = unknown>(collection: string): {
   /** True once the collection's RecordRoom can accept writes. Disable the
    *  control on it (`disabled={!ready}`) rather than early-returning from
@@ -55,29 +68,13 @@ export function useMutations<T = unknown>(collection: string): {
    *  changed or scope unmounted, or was made after the scope unmounted. Unsent
    *  writes can wait offline indefinitely; a sent write is not retried after
    *  the server can forget its outcome (just under a day). */
-  createConfirmed: (data: T) => Promise<string>
-  putConfirmed: (recordId: string, data: Partial<T>) => Promise<void>
-  removeConfirmed: (recordId: string) => Promise<void>
+  createConfirmed: (data: T, options?: ConfirmedWriteOptions) => Promise<string>
+  putConfirmed: (recordId: string, data: Partial<T>, options?: ConfirmedWriteOptions) => Promise<void>
+  removeConfirmed: (recordId: string, options?: ConfirmedWriteOptions) => Promise<void>
 } {
-  // Resolve through the registry and retain the nearest scope during navigation.
-  const registry = useScopeRegistry()
-  const recordCtx = useContext(RecordContext)
+  const { sendMessage, sendConfirmed, ready } = useCollectionScope(collection, 'useMutations')
   // Stable wrapper from RecordProvider — safe in a dependency array.
   const onWriteError = useRecordAuth()?.onWriteError
-
-  const scopeEntry = registry?.resolve(collection) ?? null
-
-  // Prefer RecordContext when this scope handles the collection (avoids stale ScopeRegistry during navigation)
-  const preferLocal = recordCtx?.registeredCollections?.has(collection) ?? false
-  const sendMessage = preferLocal ? recordCtx!.sendMessage : (scopeEntry?.sendMessage ?? recordCtx?.sendMessage)
-  const sendConfirmed = preferLocal ? recordCtx!.sendConfirmed : (scopeEntry?.sendConfirmed ?? recordCtx?.sendConfirmed)
-  const ready = preferLocal ? recordCtx!.ready : (scopeEntry?.ready ?? recordCtx?.ready ?? false)
-
-  if (!sendMessage || !sendConfirmed) {
-    throw new Error(
-      `useMutations('${collection}'): No scope found. Wrap this hook in a RecordScope that registers the collection.`,
-    )
-  }
 
   // A write refused for readiness never reaches the server, so `onWriteError`
   // (the one surface an app can observe a rejected fire-and-forget write on)
@@ -103,9 +100,9 @@ export function useMutations<T = unknown>(collection: string): {
   // holds them through a reconnect and sends them in order, so a write made
   // while `ready` is briefly false still lands.
   const confirm = useCallback(
-    async (payload: Record<string, unknown>, type: string): Promise<void> => {
+    async (payload: Record<string, unknown>, type: string, waitForReadyMs = 0): Promise<void> => {
       try {
-        await sendConfirmed({ type, payload: { collection, ...payload } })
+        await sendConfirmed({ type, payload: { collection, ...payload } }, undefined, waitForReadyMs)
       } catch (error) {
         if (error instanceof RecordRoomNotReadyError) throw reportNotReady()
         if (error instanceof WriteCancelledError) {
@@ -150,20 +147,23 @@ export function useMutations<T = unknown>(collection: string): {
   )
 
   const createConfirmed = useCallback(
-    async (data: T): Promise<string> => {
+    async (data: T, options?: ConfirmedWriteOptions): Promise<string> => {
       const recordId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`
-      await confirm({ recordId, data }, MSG.PUT)
+      await confirm({ recordId, data }, MSG.PUT, waitMs(options))
       return recordId
     },
     [confirm],
   )
 
   const putConfirmed = useCallback(
-    (recordId: string, data: Partial<T>) => confirm({ recordId, data }, MSG.PUT),
+    (recordId: string, data: Partial<T>, options?: ConfirmedWriteOptions) => confirm({ recordId, data }, MSG.PUT, waitMs(options)),
     [confirm],
   )
 
-  const removeConfirmed = useCallback((recordId: string) => confirm({ recordId }, MSG.DELETE), [confirm])
+  const removeConfirmed = useCallback(
+    (recordId: string, options?: ConfirmedWriteOptions) => confirm({ recordId }, MSG.DELETE, waitMs(options)),
+    [confirm],
+  )
 
   // Memoize the return object so consumers get a stable reference.
   // Without this, every render produces a new object, which breaks any

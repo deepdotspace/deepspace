@@ -47,6 +47,11 @@ describe('parseServerError', () => {
       title: `Viewers can't edit Notes`,
       isPermissionError: true,
     })
+    expect(
+      parseServerError(
+        'UPDATE REFUSED: this caller may update but not read the record in team-codes, so a refused change gives no reason',
+      ),
+    ).toMatchObject({ title: "This change to Team Codes wasn't saved", isPermissionError: true })
     expect(parseServerError('boom')).toEqual({
       title: 'Error',
       detail: 'boom',

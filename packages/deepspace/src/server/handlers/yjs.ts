@@ -106,6 +106,9 @@ export function getYjsDocKey(collection: string, recordId: string, fieldName: st
 /**
  * Get or create a Y.Doc for a record field.
  * Loads from database if exists, creates new if not.
+ *
+ * For reading. Changes made directly on the returned doc are not saved (it
+ * has no `update` listener); change a field document with `changeYjsDoc`.
  */
 export function getOrCreateYjsDoc(ctx: YjsContext, docKey: YjsDocKey): Y.Doc {
   // Return cached doc if available
@@ -128,14 +131,43 @@ export function getOrCreateYjsDoc(ctx: YjsContext, docKey: YjsDocKey): Y.Doc {
     }
   }
 
-  // Set up auto-save on updates
-  const saveDoc = (): void => {
-    saveYjsDoc(ctx.sql, docKey, doc!)
-  }
-  doc.on('update', saveDoc)
-
   ctx.yjsDocs.set(docKey, doc)
   return doc
+}
+
+/**
+ * The one way to change a field document: runs `change` on it, stores the
+ * result, and returns the update it made for the caller to relay (null when
+ * nothing changed). Saving happens here, never in a Yjs `update` listener: a
+ * listener that throws leaves Yjs unable to emit updates for that document
+ * again. When the save fails the in-memory copy is dropped (the next access
+ * reloads what storage holds) and this throws, so nothing unsaved is relayed
+ * or reported saved.
+ */
+export function changeYjsDoc(
+  ctx: YjsContext,
+  docKey: YjsDocKey,
+  change: (doc: Y.Doc) => void,
+): Uint8Array | null {
+  const doc = getOrCreateYjsDoc(ctx, docKey)
+  const updates: Uint8Array[] = []
+  const collect = (update: Uint8Array) => updates.push(update)
+  doc.on('update', collect)
+  try {
+    change(doc)
+  } finally {
+    doc.off('update', collect)
+  }
+  if (updates.length === 0) return null
+  try {
+    saveYjsDoc(ctx.sql, docKey, doc)
+  } catch (error) {
+    console.error(`Failed to save Yjs doc ${docKey}: ${loggableError(error)}`)
+    ctx.yjsDocs.delete(docKey)
+    doc.destroy()
+    throw error
+  }
+  return updates.length === 1 ? updates[0] : Y.mergeUpdates(updates)
 }
 
 /** Destroy and evict a document once no live connection subscribes to it. */
@@ -247,24 +279,10 @@ export function handleYjsJoin(
     ws.serializeAttachment(attachment)
   }
 
-  // Send sync messages
-  const docKeyBytes = new TextEncoder().encode(docKey)
-  const encoder1 = createEncoder()
-  writeVarUint(encoder1, MSG_YJS_SYNC)
-  writeVarUint8Array(encoder1, docKeyBytes)
-  writeVarUint(encoder1, MSG_SYNC_STEP1)
-  writeVarUint8Array(encoder1, Y.encodeStateVector(doc))
-  ctx.sendBinary(ws, toUint8Array(encoder1))
-
+  // Ask for what the client has, and send what the server has.
+  ctx.sendBinary(ws, syncFrame(docKey, MSG_SYNC_STEP1, Y.encodeStateVector(doc)))
   const fullState = Y.encodeStateAsUpdate(doc)
-  if (fullState.length > 1) {
-    const encoder2 = createEncoder()
-    writeVarUint(encoder2, MSG_YJS_SYNC)
-    writeVarUint8Array(encoder2, docKeyBytes)
-    writeVarUint(encoder2, MSG_SYNC_STEP2)
-    writeVarUint8Array(encoder2, fullState)
-    ctx.sendBinary(ws, toUint8Array(encoder2))
-  }
+  if (fullState.length > 1) ctx.sendBinary(ws, syncFrame(docKey, MSG_SYNC_STEP2, fullState))
 
   ctx.send(ws, {
     type: MSG.YJS_JOIN,
@@ -313,98 +331,84 @@ export function handleYjsBinaryMessage(
 ): void {
   const decoder = createDecoder(data)
   const messageType = readVarUint(decoder)
+  if (messageType !== MSG_YJS_AWARENESS && messageType !== MSG_YJS_SYNC) return
+  // The doc key is `collection:recordId:fieldName`; a recordId may contain colons.
+  const docKey = new TextDecoder().decode(readVarUint8Array(decoder)) as YjsDocKey
+  const target = parseYjsDocKey(docKey)
+  if (!target || !hasYjsSubscription(attachment, target)) return
+  if (messageType === MSG_YJS_AWARENESS) relayYjsAwareness(ctx, ws, attachment, docKey, readVarUint8Array(decoder))
+  else handleYjsSync(ctx, ws, attachment, { key: docKey, ...target }, decoder)
+}
 
-  // Handle awareness messages (ephemeral — relay only, no persistence)
-  if (messageType === MSG_YJS_AWARENESS) {
-    const docKeyBytes = readVarUint8Array(decoder)
-    const docKey = new TextDecoder().decode(docKeyBytes) as YjsDocKey
-    const payload = readVarUint8Array(decoder)
-
-    const parsed = parseYjsDocKey(docKey)
-    if (!parsed) return
-
-    if (!hasYjsSubscription(attachment, parsed)) return
-
-    // Capture this document's awareness clientId for leave/disconnect cleanup.
-    if (attachment.awarenessClientIds?.[docKey] === undefined) {
-      try {
-        const pd = createDecoder(payload)
-        const count = readVarUint(pd)
-        if (count > 0) {
-          attachment.awarenessClientIds ??= {}
-          attachment.awarenessClientIds[docKey] = readVarUint(pd)
-          ws.serializeAttachment(attachment)
-        }
-      } catch {
-        /* best-effort */
+/** Awareness is ephemeral: relayed, never stored. */
+function relayYjsAwareness(
+  ctx: YjsContext,
+  ws: WebSocket,
+  attachment: ConnectionAttachment,
+  docKey: YjsDocKey,
+  payload: Uint8Array,
+): void {
+  // Remember this document's awareness clientId for leave/disconnect cleanup.
+  if (attachment.awarenessClientIds?.[docKey] === undefined) {
+    try {
+      const peek = createDecoder(payload)
+      if (readVarUint(peek) > 0) {
+        attachment.awarenessClientIds ??= {}
+        attachment.awarenessClientIds[docKey] = readVarUint(peek)
+        ws.serializeAttachment(attachment)
       }
+    } catch {
+      /* best-effort */
     }
+  }
+  broadcastAwareness(ctx, docKey, payload, ws)
+}
 
-    broadcastAwareness(ctx, docKey, payload, ws)
+/**
+ * Sync step 1 answers with what the client lacks; step 2 and updates are the
+ * client's changes, applied and relayed when it may write the record.
+ */
+function handleYjsSync(
+  ctx: YjsContext,
+  ws: WebSocket,
+  attachment: ConnectionAttachment,
+  doc: { key: YjsDocKey; collection: string; recordId: string },
+  decoder: ReturnType<typeof createDecoder>,
+): void {
+  const syncType = readVarUint(decoder)
+  if (syncType === MSG_SYNC_STEP1) {
+    // Loaded from storage if not in memory (a hibernation wake-up).
+    const diff = Y.encodeStateAsUpdate(getOrCreateYjsDoc(ctx, doc.key), readVarUint8Array(decoder))
+    ctx.sendBinary(ws, syncFrame(doc.key, MSG_SYNC_STEP2, diff))
     return
   }
-
-  if (messageType !== MSG_YJS_SYNC) return
-
-  // Parse doc key (format: collection:recordId:fieldName)
-  // Note: recordId may contain colons (e.g., "shape:notepad-xxx")
-  // So we split on first colon for collection, last colon for fieldName
-  const docKeyBytes = readVarUint8Array(decoder)
-  const docKey = new TextDecoder().decode(docKeyBytes) as YjsDocKey
-
-  const parsed = parseYjsDocKey(docKey)
-  if (!parsed) return
-  const { collection, recordId } = parsed
-
-  // Verify subscription
-  if (!hasYjsSubscription(attachment, parsed)) return
-
-  // Load doc from SQLite if not in memory (handles DO hibernation wake-up)
-  const doc = getOrCreateYjsDoc(ctx, docKey)
-
-  const syncType = readVarUint(decoder)
-
-  switch (syncType) {
-    case MSG_SYNC_STEP1: {
-      // Client requests sync - respond with diff based on their state vector
-      const clientStateVector = readVarUint8Array(decoder)
-      const diff = Y.encodeStateAsUpdate(doc, clientStateVector)
-
-      const encoder = createEncoder()
-      writeVarUint(encoder, MSG_YJS_SYNC)
-      writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-      writeVarUint(encoder, MSG_SYNC_STEP2)
-      writeVarUint8Array(encoder, diff)
-      ctx.sendBinary(ws, toUint8Array(encoder))
-      break
-    }
-
-    case MSG_SYNC_STEP2:
-    case MSG_SYNC_UPDATE: {
-      // Client sends update - system collections permissive, others check permission
-      if (!SYSTEM_COLLECTIONS.has(collection)) {
-        const syncSchema = ctx.schemaRegistry.get(collection)
-        if (!syncSchema) return
-        const record = getRecord(ctx.sql, collection, recordId, syncSchema)
-        if (!record) return
-        if (
-          !canUpdate(
-            syncSchema,
-            attachment.role,
-            { ...record, recordId },
-            attachment.userId,
-            ctx.getPermissionContext(),
-          )
-        )
-          return
-      }
-
-      const update = readVarUint8Array(decoder)
-      Y.applyUpdate(doc, update, 'client')
-      broadcastYjsUpdate(ctx, docKey, update, ws)
-      break
-    }
+  if (syncType !== MSG_SYNC_STEP2 && syncType !== MSG_SYNC_UPDATE) return
+  if (!mayWriteYjsField(ctx, attachment, doc)) return
+  const update = readVarUint8Array(decoder)
+  let applied: Uint8Array | null
+  try {
+    applied = changeYjsDoc(ctx, doc.key, (yDoc) => Y.applyUpdate(yDoc, update, 'client'))
+  } catch {
+    ctx.send(ws, { type: MSG.ERROR, payload: { error: 'This change could not be saved; reload to resync.' } })
+    return
   }
+  if (applied) broadcastYjsUpdate(ctx, doc.key, applied, ws)
+}
+
+/** System collections are open to every member; others need update permission on the record. */
+function mayWriteYjsField(
+  ctx: YjsContext,
+  attachment: ConnectionAttachment,
+  { collection, recordId }: { collection: string; recordId: string },
+): boolean {
+  if (SYSTEM_COLLECTIONS.has(collection)) return true
+  const schema = ctx.schemaRegistry.get(collection)
+  const record = schema ? getRecord(ctx.sql, collection, recordId, schema) : null
+  return (
+    schema !== undefined &&
+    record !== null &&
+    canUpdate(schema, attachment.role, { ...record, recordId }, attachment.userId, ctx.getPermissionContext())
+  )
 }
 
 /**
@@ -416,28 +420,7 @@ export function broadcastYjsUpdate(
   update: Uint8Array,
   excludeWs: WebSocket | null,
 ): void {
-  const parsed = parseYjsDocKey(docKey)
-  if (!parsed) return
-
-  // Build message once
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_YJS_SYNC)
-  writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-  writeVarUint(encoder, MSG_SYNC_UPDATE)
-  writeVarUint8Array(encoder, update)
-  const message = toUint8Array(encoder)
-
-  // Send to all other subscribers
-  for (const ws of ctx.state.getWebSockets()) {
-    if (ws === excludeWs) continue
-
-    const attachment = ws.deserializeAttachment() as ConnectionAttachment | null
-    if (!attachment) continue
-
-    if (hasYjsSubscription(attachment, parsed)) {
-      ctx.sendBinary(ws, message)
-    }
-  }
+  sendToSubscribers(ctx, docKey, syncFrame(docKey, MSG_SYNC_UPDATE, update), excludeWs)
 }
 
 /**
@@ -450,26 +433,36 @@ export function broadcastAwareness(
   payload: Uint8Array,
   excludeWs: WebSocket | null,
 ): void {
-  const parsed = parseYjsDocKey(docKey)
-  if (!parsed) return
-
-  // Build message once
   const encoder = createEncoder()
   writeVarUint(encoder, MSG_YJS_AWARENESS)
   writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
   writeVarUint8Array(encoder, payload)
-  const message = toUint8Array(encoder)
+  sendToSubscribers(ctx, docKey, toUint8Array(encoder), excludeWs)
+}
 
-  // Send to all other subscribers
+/** A sync frame: the message type, the doc key, the sync step and its payload. */
+function syncFrame(docKey: YjsDocKey, syncType: number, payload: Uint8Array): Uint8Array {
+  const encoder = createEncoder()
+  writeVarUint(encoder, MSG_YJS_SYNC)
+  writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
+  writeVarUint(encoder, syncType)
+  writeVarUint8Array(encoder, payload)
+  return toUint8Array(encoder)
+}
+
+/** Send one frame to every subscriber of a doc except `excludeWs`. */
+function sendToSubscribers(
+  ctx: YjsContext,
+  docKey: YjsDocKey,
+  frame: Uint8Array,
+  excludeWs: WebSocket | null,
+): void {
+  const target = parseYjsDocKey(docKey)
+  if (!target) return
   for (const ws of ctx.state.getWebSockets()) {
     if (ws === excludeWs) continue
-
     const attachment = ws.deserializeAttachment() as ConnectionAttachment | null
-    if (!attachment) continue
-
-    if (hasYjsSubscription(attachment, parsed)) {
-      ctx.sendBinary(ws, message)
-    }
+    if (attachment && hasYjsSubscription(attachment, target)) ctx.sendBinary(ws, frame)
   }
 }
 

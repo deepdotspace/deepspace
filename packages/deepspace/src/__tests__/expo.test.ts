@@ -209,6 +209,39 @@ describe('DeepSpace Expo client', () => {
       expect(fetcher).toHaveBeenCalledTimes(1)
     })
 
+    it('reports a paused app, then a running one, to the availability it was given', async () => {
+      const { createDeepSpaceExpoClient } = await import('../expo')
+      const fresh = jwt({ sub: 'user-1', exp: nowSeconds() + 300 })
+      const paused503 = () =>
+        new Response(JSON.stringify({ error: 'This app is paused.', code: 'app_paused' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      const responses = [paused503(), new Response(JSON.stringify({ accessToken: fresh }), { status: 200 })]
+      const fetcher = vi.fn(async () => responses.shift() ?? paused503())
+      const report = { paused: vi.fn(), available: vi.fn() }
+      const { storage } = memoryStorage({ sessionToken: 's', accessToken: jwt({ sub: 'user-1', exp: nowSeconds() - 1 }) })
+      const client = createDeepSpaceExpoClient(
+        { baseUrl: 'https://tasks.app.space/', storage, storageKey: 'session', fetch: fetcher as unknown as typeof fetch },
+        report,
+      )
+
+      await expect(client.refresh()).resolves.toBeNull()
+      expect(report.paused).toHaveBeenCalledTimes(1)
+      expect(report.available).not.toHaveBeenCalled()
+
+      await expect(client.refresh()).resolves.toBe(fresh)
+      expect(report.available).toHaveBeenCalledTimes(1)
+
+      // A client given nowhere to report still refreshes the same way.
+      const alone = await clientWith(
+        { sessionToken: 's', accessToken: jwt({ sub: 'user-1', exp: nowSeconds() - 1 }) },
+        vi.fn(async () => paused503()) as unknown as typeof fetch,
+      )
+      await expect(alone.client.refresh()).resolves.toBeNull()
+      expect(alone.values.has('session')).toBe(true)
+    })
+
     it('keeps the old bearer through a transient failure only while it is unexpired', async () => {
       const failing = vi.fn(async () => new Response('{}', { status: 503 }))
       const nearlyExpired = jwt({ sub: 'user-1', exp: nowSeconds() + 10 })

@@ -282,42 +282,46 @@ export interface DeepSpaceAgentDiagnosticContext {
   modelId?: string
 }
 
+/** At most this many entries: the context line plus the error chain. */
+const MAX_ERROR_DETAILS = 8
+
 /** Preserve safe structured provider diagnostics in bounded Worker logs. */
 export function deepSpaceAgentErrorSummary(
   error: unknown,
   context: DeepSpaceAgentDiagnosticContext = {},
 ): string {
-  const details: string[] = []
-  const contextFields = [
-    context.profile ? `profile=${context.profile}` : undefined,
-    context.provider ? `provider=${safeLogToken(context.provider)}` : undefined,
-    context.modelId ? `model=${safeLogToken(context.modelId)}` : undefined,
-  ].filter((part): part is string => Boolean(part))
-  if (contextFields.length > 0) details.push(contextFields.join(' '))
+  const details = [contextSummary(context)].filter((part) => part !== '')
   for (const current of errorChain(error)) {
-    if (details.length >= 8) break
-    if (typeof current === 'object' && current !== null) {
-      const record = current as Record<string, unknown>
-      const parts = [
-        typeof record.name === 'string'
-          ? `name=${safeLogToken(record.name)}`
-          : current instanceof Error
-            ? `name=${safeLogToken(current.name)}`
-            : undefined,
-        safeErrorMessage(current, record),
-        typeof record.statusCode === 'number' ? `status=${record.statusCode}` : undefined,
-        typeof record.code === 'string' ? `code=${safeLogToken(record.code)}` : undefined,
-        typeof record.requestId === 'string'
-          ? `requestId=${safeLogToken(record.requestId)}`
-          : undefined,
-        ...safeProviderResponseMetadata(record.responseBody),
-      ].filter((part): part is string => Boolean(part))
-      details.push(parts.join(' ') || Object.prototype.toString.call(current))
-      continue
-    }
-    details.push(String(current))
+    if (details.length >= MAX_ERROR_DETAILS) break
+    details.push(describeError(current))
   }
   return details.join(' <- ') || 'Unknown error'
+}
+
+function contextSummary({ profile, provider, modelId }: DeepSpaceAgentDiagnosticContext): string {
+  return [
+    profile ? `profile=${profile}` : undefined,
+    provider ? `provider=${safeLogToken(provider)}` : undefined,
+    modelId ? `model=${safeLogToken(modelId)}` : undefined,
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+function describeError(current: unknown): string {
+  if (typeof current !== 'object' || current === null) return String(current)
+  const record = current as Record<string, unknown>
+  const name =
+    typeof record.name === 'string' ? record.name : current instanceof Error ? current.name : undefined
+  const parts = [
+    name === undefined ? undefined : `name=${safeLogToken(name)}`,
+    safeErrorMessage(current, record),
+    typeof record.statusCode === 'number' ? `status=${record.statusCode}` : undefined,
+    typeof record.code === 'string' ? `code=${safeLogToken(record.code)}` : undefined,
+    typeof record.requestId === 'string' ? `requestId=${safeLogToken(record.requestId)}` : undefined,
+    ...safeProviderResponseMetadata(record.responseBody),
+  ].filter(Boolean)
+  return parts.join(' ') || Object.prototype.toString.call(current)
 }
 
 function safeErrorMessage(current: object, record: Record<string, unknown>): string | undefined {
@@ -342,13 +346,33 @@ function safeProviderResponseMetadata(responseBody: unknown): string[] {
           ? error.type
           : undefined
     const requestId = typeof parsed.request_id === 'string' ? parsed.request_id : undefined
+    const message = typeof error?.message === 'string' ? error.message : ''
     return [
       code ? `upstreamCode=${safeLogToken(code)}` : undefined,
       requestId ? `upstreamRequestId=${safeLogToken(requestId)}` : undefined,
+      providerHint(code, message),
     ].filter((part): part is string => Boolean(part))
   } catch {
     return []
   }
+}
+
+/**
+ * Providers answer region and policy blocks with codes that read like auth
+ * failures (`forbidden`, `permission_error`). Name the usual cause so a
+ * developer checks where the request came from before rotating keys.
+ */
+function providerHint(code: string | undefined, message: string): string | undefined {
+  const text = `${code ?? ''} ${message}`.toLowerCase()
+  // The providers' own wording for a location block, not any mention of a
+  // "region" (a model or bucket region in an unrelated error).
+  if (/unsupported_country|unsupported_region|country, region,? or territory|not (available|supported) in your (country|region|location)/.test(text)) {
+    return 'hint=provider_region_blocked (the provider refuses the region the request reached Cloudflare from; callers there see the same, deployed or not)'
+  }
+  if (code === 'forbidden' || code === 'permission_error' || code === 'permission_denied') {
+    return 'hint=provider_refused (often a region or account policy block rather than a bad key; compare with a call from another region)'
+  }
+  return undefined
 }
 
 function safeLogToken(value: string): string {

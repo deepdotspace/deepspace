@@ -144,7 +144,7 @@ const put = defineDeepspaceCommand({
     // A chunked upload can run for minutes. Report each part as it lands —
     // the spinner already knows to print one static line per phase when
     // stdout is not a TTY, so an agent log gets progress without repaint noise.
-    const spinner = args.json ? null : createSpinner()
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
     let started = false
     const result = await uploadAppFile(
       PLATFORM_URL,
@@ -153,7 +153,7 @@ const put = defineDeepspaceCommand({
       localPath,
       key,
       (sent, total, part, parts) => {
-        if (parts === 1 || !spinner) return
+        if (parts === 1) return
         if (!started) {
           spinner.start(`Uploading ${key} in ${parts} parts`)
           started = true
@@ -164,7 +164,7 @@ const put = defineDeepspaceCommand({
       },
       scope,
     ).finally(() => {
-      if (started) spinner?.stop()
+      if (started) spinner.stop()
     })
 
     if (!args.json) {

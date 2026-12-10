@@ -118,7 +118,7 @@ describe('collections the room does not serve', () => {
     }
   })
 
-  it('keeps the prefix the scaffolded documents probe matches on', async () => {
+  it('answers an unknown collection with the code the scaffolded documents probe reads', async () => {
     const ctx = makeContext()
 
     const result = await callTool(ctx, 'records.get', {
@@ -126,9 +126,9 @@ describe('collections the room does not serve', () => {
       recordId: 'doc-1',
     })
 
-    // templates/base/src/server/realtime-routes.ts does exactly this test to
-    // decide "this app has no documents collection" rather than "lookup failed".
-    expect(result.error?.startsWith('Schema not registered for collection: documents')).toBe(true)
+    // templates/base/src/server/realtime-routes.ts reads this code to decide
+    // "this app has no documents collection" rather than "lookup failed".
+    expect(result).toMatchObject({ success: false, code: 'unknown_collection' })
   })
 
   it('still reports a genuinely empty known collection as success', async () => {

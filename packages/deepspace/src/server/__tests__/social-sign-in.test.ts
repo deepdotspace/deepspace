@@ -34,7 +34,7 @@ describe('socialSignInStart', () => {
       'https://auth.example.test/login/social?provider=github&returnTo=https%3A%2F%2Fexample.app.space',
     )
     expect(setCookies(response)).toEqual([
-      `${SIGN_IN_RETURN_COOKIE}=%2Fprojects%2F1%3Ftab%3Dfiles; Path=/api/auth/oauth-complete; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+      `${SIGN_IN_RETURN_COOKIE}=%2Fprojects%2F1%3Ftab%3Dfiles; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
     ])
   })
 
@@ -48,7 +48,7 @@ describe('socialSignInStart', () => {
       const response = socialSignInStart(new Request(`${APP}/api/auth/social-redirect?provider=google${next}`), env)
       expect(response.status).toBe(302)
       expect(setCookies(response)).toEqual([
-        `${SIGN_IN_RETURN_COOKIE}=; Path=/api/auth/oauth-complete; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+        `${SIGN_IN_RETURN_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
       ])
     }
   })
@@ -80,7 +80,7 @@ describe('socialSignInComplete', () => {
     expect(response.status).toBe(302)
     expect(response.headers.get('location')).toBe(`${APP}/projects/1?tab=files`)
     expect(setCookies(response)).toEqual([
-      `${SIGN_IN_RETURN_COOKIE}=; Path=/api/auth/oauth-complete; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
+      `${SIGN_IN_RETURN_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,
       `${SESSION_COOKIE}=session-token; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`,
     ])
   })

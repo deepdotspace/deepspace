@@ -71,11 +71,11 @@ describe('boolean columns', () => {
   it('reads back true/false, on number and text storage, and keeps an unparsed value', () => {
     const ctx = makeContext([skills])
     expect(
-      putRecord(ctx, 'skills', 'a', { title: 'A', enabled: false, pinned: true }, 'u', 'admin')
+      putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'skills', recordId: 'a', data: { title: 'A', enabled: false, pinned: true } })
         .success,
     ).toBe(true)
     expect(
-      putRecord(ctx, 'skills', 'b', { title: 'B', pinned: 'maybe' }, 'u', 'admin').success,
+      putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'skills', recordId: 'b', data: { title: 'B', pinned: 'maybe' } }).success,
     ).toBe(true)
 
     const a = getRecord(ctx.sql, 'skills', 'a', skills)!.data
@@ -90,33 +90,20 @@ describe('boolean columns', () => {
 
   it('filters by true and by the legacy 1 alike, on the query and on live updates', () => {
     const ctx = makeContext([skills])
-    putRecord(ctx, 'skills', 'on', { title: 'on', enabled: true }, 'u', 'admin')
-    putRecord(ctx, 'skills', 'off', { title: 'off', enabled: false }, 'u', 'admin')
+    putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'skills', recordId: 'on', data: { title: 'on', enabled: true } })
+    putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'skills', recordId: 'off', data: { title: 'off', enabled: false } })
 
     for (const value of [true, 1]) {
-      const rows = executeQuery(
-        ctx,
-        { collection: 'skills', where: { enabled: value } },
-        'u',
-        'admin',
-      )
+      const rows = executeQuery(ctx, { collection: 'skills', where: { enabled: value } }, { userId: 'u', role: 'admin', rbac: true })
       expect(rows.map((r) => r.recordId)).toEqual(['on'])
     }
-    const off = executeQuery(ctx, { collection: 'skills', where: { enabled: false } }, 'u', 'admin')
+    const off = executeQuery(ctx, { collection: 'skills', where: { enabled: false } }, { userId: 'u', role: 'admin', rbac: true })
     expect(off.map((r) => r.recordId)).toEqual(['off'])
 
     const live = getRecord(ctx.sql, 'skills', 'on', skills)!
     const record = { recordId: 'on', data: live.data, createdBy: live.createdBy }
     const matches = (value: unknown) =>
-      recordMatchesSubscription(
-        record,
-        'skills',
-        { collection: 'skills', where: { enabled: value } },
-        'u',
-        'admin',
-        skills,
-        noopPermissionContext,
-      )
+      recordMatchesSubscription({ collection: 'skills', record: record }, { collection: 'skills', where: { enabled: value } }, { userId: 'u', role: 'admin' }, skills, noopPermissionContext)
     expect(matches(true)).toBe(true)
     expect(matches(1)).toBe(true)
     expect(matches(false)).toBe(false)
@@ -124,14 +111,14 @@ describe('boolean columns', () => {
 
   it('treats re-sending a stored boolean as unchanged (writableFields, immutable)', () => {
     const ctx = makeContext([skills])
-    putRecord(ctx, 'skills', 's', { title: 'S', builtIn: true }, 'u', 'admin')
+    putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'skills', recordId: 's', data: { title: 'S', builtIn: true } })
 
     // A client saving its typed form state: `builtIn` is outside the member's
     // writableFields and immutable, but `true` is what is stored.
-    const echo = putRecord(ctx, 'skills', 's', { title: 'S2', builtIn: true }, 'u', 'member')
+    const echo = putRecord(ctx, { userId: 'u', role: 'member', rbac: true }, { collection: 'skills', recordId: 's', data: { title: 'S2', builtIn: true } })
     expect(echo.success).toBe(true)
 
-    const flip = putRecord(ctx, 'skills', 's', { builtIn: false }, 'u', 'member')
+    const flip = putRecord(ctx, { userId: 'u', role: 'member', rbac: true }, { collection: 'skills', recordId: 's', data: { builtIn: false } })
     expect(flip.success).toBe(false)
   })
 
@@ -139,11 +126,11 @@ describe('boolean columns', () => {
     // Code written while reads returned 1/0 echoes them back. That was an
     // unchanged value before booleans decoded, and must stay one now.
     const ctx = makeContext([skills])
-    putRecord(ctx, 'skills', 's', { title: 'S', builtIn: true }, 'u', 'admin')
+    putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'skills', recordId: 's', data: { title: 'S', builtIn: true } })
 
-    const echo = putRecord(ctx, 'skills', 's', { title: 'S2', builtIn: 1 }, 'u', 'member')
+    const echo = putRecord(ctx, { userId: 'u', role: 'member', rbac: true }, { collection: 'skills', recordId: 's', data: { title: 'S2', builtIn: 1 } })
     expect(echo.success, echo.success ? '' : echo.error).toBe(true)
-    const flip = putRecord(ctx, 'skills', 's', { builtIn: 0 }, 'u', 'member')
+    const flip = putRecord(ctx, { userId: 'u', role: 'member', rbac: true }, { collection: 'skills', recordId: 's', data: { builtIn: 0 } })
     expect(flip.success).toBe(false)
   })
 
@@ -158,15 +145,15 @@ describe('boolean columns', () => {
       permissions: { '*': { read: true, create: true, update: true, delete: true } },
     }
     const ctx = makeContext([tasks])
-    putRecord(ctx, 'tasks', 't', { title: 'T', done: true }, 'u', 'admin')
+    putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'tasks', recordId: 't', data: { title: 'T', done: true } })
     expect(getRecord(ctx.sql, 'tasks', 't', tasks)!.data.touchedAt).toBeDefined()
 
     // A restamp would overwrite the marker.
     ctx.sql.exec(`UPDATE c_tasks SET col_touchedat = 'marker' WHERE _row_id = ?`, 't')
-    expect(putRecord(ctx, 'tasks', 't', { title: 'T2', done: 1 }, 'u', 'admin').success).toBe(true)
+    expect(putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'tasks', recordId: 't', data: { title: 'T2', done: 1 } }).success).toBe(true)
     expect(getRecord(ctx.sql, 'tasks', 't', tasks)!.data.touchedAt).toBe('marker')
 
-    putRecord(ctx, 'tasks', 't', { done: false }, 'u', 'admin')
+    putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'tasks', recordId: 't', data: { done: false } })
     expect(getRecord(ctx.sql, 'tasks', 't', tasks)!.data.touchedAt).not.toBe('marker')
   })
 })

@@ -13,13 +13,15 @@
  * drifted three ways before being unified. Do not fork it again.
  */
 
-import { recordMatchesWhere, reconnectDelayMs } from './record-matching'
+import { recordMatchesWhere, reconnectDelay, STABLE_CONNECTION_MS } from './record-matching'
 import { RecordRoomNotReadyError, WriteCancelledError, WriteUnconfirmedError } from './errors'
 import { parseServerError } from './serverErrors'
 import type { CollectionSchema, Query } from '../../shared/types'
 import type { RoomUser, RoomConnectionState, RecordData } from './types'
 import { CONFIRMED_WRITE_RETRY_MS, MSG } from '../../shared/protocol/constants'
 import { appOrigin } from '../platform/origin'
+import { createAppHold } from '../platform/app-availability'
+import { APP_WAIT_PARAM } from '../../shared/protocol/app-availability'
 
 // WebSocket readyState per spec — avoids touching the global WebSocket
 // object for constants (tests inject WebSocketImpl; node may lack a global).
@@ -115,6 +117,8 @@ interface PendingWrite {
   unanswered: number
   /** Null until it first leaves this client; unsent offline work can still wait. */
   firstSentAt: { wall: number; monotonic: number } | null
+  /** A write made before the room's first ready: rejects as not-ready when this fires first. */
+  readyTimer?: ReturnType<typeof setTimeout> | null
 }
 
 /**
@@ -124,8 +128,17 @@ interface PendingWrite {
  */
 export const MAX_UNANSWERED_SENDS = 3
 
-function randomPart(): string {
-  return Math.random().toString(36).slice(2, 10).padEnd(8, '0')
+/**
+ * A write's request id. `crypto.randomUUID` where the runtime has it; Hermes
+ * (Expo, through deepspace/native) has no `crypto` global and browsers on an
+ * insecure origin (a LAN IP in dev) have no `randomUUID`, so those fall back
+ * to a time-prefixed random id, as before.
+ */
+export function newRequestId(): string {
+  const cryptoApi = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto
+  if (typeof cryptoApi?.randomUUID === 'function') return cryptoApi.randomUUID()
+  const randomPart = () => Math.random().toString(36).slice(2, 10).padEnd(8, '0')
+  return `${Date.now().toString(36)}-${randomPart()}${randomPart()}`
 }
 
 export class RecordSocket {
@@ -139,7 +152,10 @@ export class RecordSocket {
   private writable = false
   /** The room has been ready under the current identity; until then a write is refused, not queued. */
   private hasBeenReady = false
+  /** Closes since a connection last stayed up STABLE_CONNECTION_MS (see reconnectDelay). */
   private reconnectAttempt = 0
+  /** When the current socket's room accepted it (USER_INFO), or null. */
+  private readySince: number | null = null
   private reconnectTimeout: ReturnType<typeof setTimeout> | null = null
   private heartbeat: ReturnType<typeof setInterval> | null = null
   /** Any inbound frame proves the peer is answering. */
@@ -159,6 +175,9 @@ export class RecordSocket {
   // tag while OPEN forces a reconnect so the server sees the new identity.
   private identityTag: string | undefined
   private destroyed = false
+  /** The dispatcher holds this socket while the app is paused
+   *  (platform/app-availability.ts). */
+  private readonly hold = createAppHold()
 
   constructor(private readonly config: RecordSocketConfig) {
     this.subscriptions = config.subscriptions ?? new Map()
@@ -169,41 +188,10 @@ export class RecordSocket {
   // ── lifecycle ─────────────────────────────────────────────────────────────
 
   async connect(identityTag?: string): Promise<void> {
-    if (this.destroyed) return
-    const { config } = this
-    const newIdentity = identityTag !== undefined && identityTag !== this.identityTag
-    // Writes made as another identity never go out as this one.
-    if (newIdentity && this.identityTag !== undefined) this.forgetIdentity()
-
-    if (this.ws?.readyState === WS_OPEN) {
-      if (newIdentity) {
-        // Identity changed mid-connection (e.g. anonymous → signed-in): the
-        // server derives identity from the connection's JWT, so reconnect.
-        config.log?.('reconnecting with new identity', config.roomId)
-        this.teardownSocket()
-      } else {
-        return
-      }
-    }
-    if (this.ws?.readyState === WS_CONNECTING) return
-
-    if (this.reconnectTimeout) {
-      clearTimeout(this.reconnectTimeout)
-      this.reconnectTimeout = null
-    }
-
+    if (this.destroyed || !this.prepareConnect(identityTag)) return
+    this.clearReconnect()
     const myToken = ++this.connectToken
-
-    const params = new URLSearchParams()
-    // Identity is derived server-side from the verified JWT — any
-    // client-supplied identity params would be stripped at the worker edge,
-    // so the token is the only identity we send.
-    try {
-      const token = await config.getToken()
-      if (token) params.set('token', token)
-    } catch {
-      /* token fetch failed — connect tokenless; the server decides */
-    }
+    const token = await this.fetchToken()
 
     // A teardown or newer connect() raced in while we awaited the token —
     // bail so we don't open (and leak) a socket the caller already tore
@@ -213,58 +201,122 @@ export class RecordSocket {
     // Only an explicit tag overwrites the remembered identity — a bare
     // connect() (visibility retry, scheduled reconnect) keeps the last one.
     if (identityTag !== undefined) this.identityTag = identityTag
+    this.openSocket(this.socketUrl(token))
+  }
 
+  /**
+   * Settle the identity before connecting. Writes made as another identity
+   * never go out as this one. False when there is nothing to do: the open
+   * socket already serves this identity, or one is opening.
+   */
+  private prepareConnect(identityTag: string | undefined): boolean {
+    const newIdentity = identityTag !== undefined && identityTag !== this.identityTag
+    if (newIdentity && this.identityTag !== undefined) this.forgetIdentity()
+    if (this.ws?.readyState === WS_OPEN) {
+      if (!newIdentity) return false
+      // Identity changed mid-connection (e.g. anonymous → signed-in): the
+      // server derives identity from the connection's JWT, so reconnect.
+      this.config.log?.('reconnecting with new identity', this.config.roomId)
+      this.teardownSocket()
+    }
+    return this.ws?.readyState !== WS_CONNECTING
+  }
+
+  /** Null when there is none or fetching it failed: the server decides what a tokenless socket may do. */
+  private async fetchToken(): Promise<string | null> {
+    try {
+      return (await this.config.getToken()) || null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Identity is derived server-side from the verified JWT — any
+   * client-supplied identity params would be stripped at the worker edge, so
+   * the token is the only identity we send.
+   */
+  private socketUrl(token: string | null): string {
+    const { config } = this
+    const params = new URLSearchParams()
+    if (token) params.set('token', token)
+    // Held, not refused, while the app is paused: the dispatcher closes the
+    // socket with a code once it runs again (platform/app-availability.ts).
+    params.set(APP_WAIT_PARAM, '1')
     // http(s) → ws(s); an explicit ws(s) base passes through unchanged.
     const baseUrl = (config.wsUrl ?? appOrigin()).replace(/^http/, 'ws')
     const pathPrefix = config.wsPathPrefix ?? '/ws'
-    const url = `${baseUrl}${pathPrefix}/${config.roomId}?${params.toString()}`
+    return `${baseUrl}${pathPrefix}/${config.roomId}?${params.toString()}`
+  }
 
+  private openSocket(url: string): void {
+    const { config } = this
     config.log?.('connecting', config.roomId)
     const WS = config.WebSocketImpl ?? WebSocket
     const ws = new WS(url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
-
-    ws.onopen = () => {
-      config.log?.('connected', config.roomId)
-      config.listeners.onStatus('connected')
-      this.startHeartbeat(ws)
-      // Re-subscribe every active query. After a plain socket drop the
-      // server has no memory of our subscriptions and sends no RESUBSCRIBE
-      // (that only fires on membership changes) — without this, a
-      // reconnected client silently stops receiving live updates.
-      this.resubscribeAll(ws)
-    }
-
+    ws.onopen = () => this.handleOpen(ws)
     ws.onmessage = (event) => this.handleMessage(event)
-
-    // Code-agnostic on purpose: EVERY close reconnects, including clean/1000
-    // and server-initiated 1012 ('state-refresh', sent by
-    // BaseRoom.disconnectAllSockets after an out-of-band server-side write).
-    // We must NOT special-case "clean" closes as terminal — that would strand
-    // a client on stale data after the server kicked it to force a resync.
-    // The reconnect's onopen re-subscribes every active query, so fresh
-    // QUERY_RESULTs replace the stale store contents (full resync).
-    ws.onclose = () => {
-      this.stopHeartbeat()
-      config.log?.('disconnected', config.roomId)
-      config.listeners.onStatus('disconnected')
-      config.listeners.onReady(false)
-      this.ws = null
-      this.holdWrites()
-      // Queries show loading (not silently-stale data) until the reconnect
-      // resubscribes and fresh results land.
-      for (const queryKey of this.subscriptions.values()) {
-        config.store.resetToLoading(queryKey)
-      }
-      const attempt = this.reconnectAttempt
-      const delay = reconnectDelayMs(attempt)
-      config.log?.('scheduling reconnect', { roomId: config.roomId, attempt, delayMs: delay })
-      this.reconnectAttempt = attempt + 1
-      this.reconnectTimeout = setTimeout(() => void this.connect(this.identityTag), delay)
-    }
-
+    ws.onclose = (event: CloseEvent | undefined) => this.handleClose(event)
     ws.onerror = () => {}
+  }
+
+  private handleOpen(ws: WebSocket): void {
+    const { config } = this
+    config.log?.('connected', config.roomId)
+    config.listeners.onStatus('connected')
+    this.startHeartbeat(ws)
+    // Re-subscribe every active query. After a plain socket drop the
+    // server has no memory of our subscriptions and sends no RESUBSCRIBE
+    // (that only fires on membership changes) — without this, a
+    // reconnected client silently stops receiving live updates.
+    this.resubscribeAll(ws)
+  }
+
+  /**
+   * Code-agnostic on purpose: EVERY close reconnects, including clean/1000
+   * and server-initiated 1012 ('state-refresh', sent by
+   * BaseRoom.disconnectAllSockets after an out-of-band server-side write).
+   * We must NOT special-case "clean" closes as terminal — that would strand
+   * a client on stale data after the server kicked it to force a resync.
+   * The reconnect's onopen re-subscribes every active query, so fresh
+   * QUERY_RESULTs replace the stale store contents (full resync).
+   * The one exception is an app that cannot run: the dispatcher's codes for
+   * a paused or missing app say when to come back (`this.hold`).
+   */
+  private handleClose(event: CloseEvent | undefined): void {
+    const { config } = this
+    if (this.readySince !== null && Date.now() - this.readySince >= STABLE_CONNECTION_MS) this.reconnectAttempt = 0
+    this.readySince = null
+    this.stopHeartbeat()
+    config.log?.('disconnected', config.roomId)
+    config.listeners.onStatus('disconnected')
+    config.listeners.onReady(false)
+    this.ws = null
+    this.holdWrites()
+    // Queries show loading (not silently-stale data) until the reconnect
+    // resubscribes and fresh results land.
+    for (const queryKey of this.subscriptions.values()) {
+      config.store.resetToLoading(queryKey)
+    }
+    // A paused or gone app: no retry loop. The dispatcher's code, or the
+    // availability re-check, says when it is worth connecting again.
+    const after = this.hold.closed(event)
+    if (after === 'wait') {
+      config.log?.('waiting for the app', config.roomId)
+      this.hold.wait(() => {
+        this.reconnectAttempt = 0
+        void this.connect(this.identityTag)
+      })
+      return
+    }
+    if (after === 'now') this.reconnectAttempt = 0
+    const attempt = this.reconnectAttempt
+    const delay = after === 'now' ? 0 : reconnectDelay(attempt)
+    config.log?.('scheduling reconnect', { roomId: config.roomId, attempt, delayMs: delay })
+    this.reconnectAttempt = attempt + 1
+    this.reconnectTimeout = setTimeout(() => void this.connect(this.identityTag), delay)
   }
 
   /**
@@ -305,6 +357,7 @@ export class RecordSocket {
       clearTimeout(this.reconnectTimeout)
       this.reconnectTimeout = null
     }
+    this.hold.stopWaiting()
   }
 
   /**
@@ -361,6 +414,7 @@ export class RecordSocket {
   /** Close without firing onclose — prevents the zombie-reconnect. */
   private teardownSocket(): void {
     this.stopHeartbeat()
+    this.hold.end()
     this.holdWrites()
     const ws = this.ws
     if (!ws) return
@@ -393,23 +447,35 @@ export class RecordSocket {
    * with `WriteUnconfirmedError` when it leaves the write unanswered on
    * MAX_UNANSWERED_SENDS connections or a resend would outlive the server ledger;
    * with `RecordRoomNotReadyError` before
-   * the room was ever ready; and with `WriteCancelledError` when the identity
+   * the room was ever ready (or, with `waitForReadyMs`, when it isn't ready
+   * within that time); and with `WriteCancelledError` when the identity
    * changes or the socket is torn down before the write was sent.
    */
   sendConfirmed(
     message: { type: string; payload: Record<string, unknown> },
     timeoutMs = 10000,
+    waitForReadyMs = 0,
   ): Promise<unknown> {
     if (this.destroyed) return Promise.reject(new WriteCancelledError())
-    if (!this.hasBeenReady) return Promise.reject(new RecordRoomNotReadyError())
+    if (!this.hasBeenReady && waitForReadyMs <= 0) return Promise.reject(new RecordRoomNotReadyError())
     // Unique per user for as long as the room's ledger remembers it (a day).
-    const requestId = `${Date.now().toString(36)}-${randomPart()}${randomPart()}`
+    const requestId = newRequestId()
     return new Promise((resolve, reject) => {
       const write: PendingWrite = {
         message, resolve, reject, timeoutMs,
-        timer: null, unanswered: 0, firstSentAt: null,
+        timer: null, unanswered: 0, firstSentAt: null, readyTimer: null,
       }
       this.outbox.set(requestId, write)
+      if (!this.hasBeenReady) {
+        // Hold it for the first connection; give up (not-ready) after the wait.
+        write.readyTimer = setTimeout(() => {
+          write.readyTimer = null
+          if (this.hasBeenReady || !this.outbox.has(requestId)) return
+          this.outbox.delete(requestId)
+          reject(new RecordRoomNotReadyError())
+        }, waitForReadyMs)
+        return
+      }
       if (this.writable) this.transmit(requestId, write)
     })
   }
@@ -458,6 +524,7 @@ export class RecordSocket {
   private dropWrites(): void {
     for (const write of this.outbox.values()) {
       if (write.timer) clearTimeout(write.timer)
+      if (write.readyTimer) clearTimeout(write.readyTimer)
       write.reject(write.firstSentAt === null ? new WriteCancelledError() : new WriteUnconfirmedError())
     }
     this.outbox.clear()
@@ -473,6 +540,10 @@ export class RecordSocket {
     this.writable = true
     this.hasBeenReady = true
     for (const [requestId, write] of this.outbox) {
+      if (write.readyTimer) {
+        clearTimeout(write.readyTimer)
+        write.readyTimer = null
+      }
       if (write.timer === null) this.transmit(requestId, write)
     }
   }
@@ -527,6 +598,15 @@ export class RecordSocket {
     // return before the parse below.
     if (event.data === 'pong') return
 
+    // The app is paused and the dispatcher holds this socket: the room is not
+    // here. Writes stay queued; the dispatcher closes the socket when the app
+    // runs again, and the reconnect resubscribes and sends them.
+    if (this.hold.frame(event.data, (code) => this.ws?.close(code))) {
+      this.config.log?.('app paused; socket held', this.config.roomId)
+      this.config.listeners.onStatus('disconnected')
+      return
+    }
+
     if (event.data instanceof ArrayBuffer) {
       this.binaryHandlers.forEach((h) => h(event.data as ArrayBuffer))
       return
@@ -539,124 +619,109 @@ export class RecordSocket {
       console.error('[RecordSocket] Failed to parse message')
       return
     }
+    const handler = Object.hasOwn(this.messageHandlers, msg.type) ? this.messageHandlers[msg.type] : undefined
+    handler?.(msg.payload)
+  }
 
-    const { type, payload } = msg
-    const { store, listeners } = this.config
-
-    switch (type) {
-      case MSG.USER_INFO: {
-        const { role } = payload as { role: string }
-        listeners.onRole(role)
-        listeners.onReady(true)
-        this.reconnectAttempt = 0
-        // Auto-request the user list as part of the connection handshake.
-        this.sendMessage({ type: MSG.USER_LIST, payload: {} })
-        this.flushWrites()
-        break
-      }
-
-      case MSG.USER_LIST:
-        listeners.onUsers((payload as { users: RoomUser[] }).users)
-        break
-
-      case MSG.QUERY_RESULT: {
-        const { subscriptionId, records } = payload as {
-          subscriptionId: string
-          records: RecordData[]
-        }
+  /** One handler per server message type; unknown types are ignored. */
+  private readonly messageHandlers: Record<string, (payload: unknown) => void> = {
+    [MSG.USER_INFO]: (payload) => {
+      this.config.listeners.onRole((payload as { role: string }).role)
+      this.config.listeners.onReady(true)
+      this.readySince = Date.now()
+      // The user list is part of the connection handshake.
+      this.sendMessage({ type: MSG.USER_LIST, payload: {} })
+      this.flushWrites()
+    },
+    [MSG.USER_LIST]: (payload) => this.config.listeners.onUsers((payload as { users: RoomUser[] }).users),
+    [MSG.QUERY_RESULT]: (payload) => {
+      const { subscriptionId, records } = payload as { subscriptionId: string; records: RecordData[] }
+      const queryKey = this.subscriptions.get(subscriptionId)
+      if (queryKey !== undefined) this.config.store.setQueryResult(queryKey, records)
+    },
+    [MSG.RECORD_CHANGE]: (payload) => this.applyRecordChange(payload as RecordChangePayload),
+    [MSG.ERROR]: (payload) => {
+      const { subscriptionId, error } = payload as { subscriptionId?: string; error: string }
+      const { store, listeners } = this.config
+      if (subscriptionId) {
         const queryKey = this.subscriptions.get(subscriptionId)
-        if (queryKey !== undefined) store.setQueryResult(queryKey, records)
-        break
+        if (queryKey !== undefined) store.setError(queryKey, error)
+        return
       }
+      const parsed = parseServerError(error)
+      if (parsed.isPermissionError) listeners.onPermissionError?.(parsed.title, parsed.detail)
+      else listeners.onValidationError?.(parsed.title, parsed.detail)
+    },
+    [MSG.YJS_JOIN]: (payload) => {
+      const { collection, recordId, fieldName, canWrite } = payload as {
+        collection: string
+        recordId: string
+        fieldName: string
+        canWrite: boolean
+      }
+      this.yjsJoinHandlers.get(`${collection}:${recordId}:${fieldName}`)?.forEach((h) => h(canWrite))
+    },
+    [MSG.ACK]: (payload) => {
+      const { requestId, success, error, ...rest } = payload as {
+        requestId: string
+        success: boolean
+        error?: string
+        [key: string]: unknown
+      }
+      const write = this.outbox.get(requestId)
+      if (!write) return
+      if (write.timer) clearTimeout(write.timer)
+      this.outbox.delete(requestId)
+      if (success) write.resolve(rest)
+      else write.reject(new Error(error || 'Mutation rejected'))
+    },
+    [MSG.LIST_SCHEMAS]: (payload) => this.config.listeners.onSchemas?.((payload as { schemas?: CollectionSchema[] }).schemas ?? []),
+    // Team membership changed: re-subscribe every active query.
+    [MSG.RESUBSCRIBE]: () => {
+      if (this.ws?.readyState === WS_OPEN) this.resubscribeAll(this.ws)
+    },
+  }
 
-      case MSG.RECORD_CHANGE: {
-        const { collection, record, changeType } = payload as {
-          collection: string
-          record: RecordData
-          changeType: 'create' | 'update' | 'delete'
-        }
-        for (const [subscriptionId, queryKey] of this.subscriptions) {
-          try {
-            const query = JSON.parse(queryKey) as Query
-            if (query.collection !== collection) continue
-            if (query.orderBy !== undefined || query.limit !== undefined) {
-              this.sendMessage({
-                type: MSG.SUBSCRIBE,
-                payload: { subscriptionId, query },
-              })
-              continue
-            }
-            const matches = recordMatchesWhere(record, query.where)
-            const exists = store.hasRecord(queryKey, record.recordId)
-            if (changeType === 'delete') {
-              if (exists) store.applyChange(queryKey, record, 'delete')
-            } else if (changeType === 'create') {
-              if (matches) store.applyChange(queryKey, record, 'create')
-            } else {
-              if (matches && exists) store.applyChange(queryKey, record, 'update')
-              else if (matches && !exists) store.applyChange(queryKey, record, 'create')
-              else if (!matches && exists) store.applyChange(queryKey, record, 'delete')
-            }
-          } catch {
-            /* skip invalid query keys */
-          }
-        }
-        break
+  /**
+   * A record changed: apply it to every subscription on its collection. An
+   * ordered or limited query can't be patched in place (the record may move
+   * in or out of the page), so it is re-subscribed instead.
+   */
+  private applyRecordChange({ collection, record, changeType }: RecordChangePayload): void {
+    const { store } = this.config
+    for (const [subscriptionId, queryKey] of this.subscriptions) {
+      let query: Query
+      try {
+        query = JSON.parse(queryKey) as Query
+      } catch {
+        continue
       }
-
-      case MSG.ERROR: {
-        const { subscriptionId, error } = payload as { subscriptionId?: string; error: string }
-        if (subscriptionId) {
-          const queryKey = this.subscriptions.get(subscriptionId)
-          if (queryKey !== undefined) store.setError(queryKey, error)
-        } else {
-          const parsed = parseServerError(error)
-          if (parsed.isPermissionError) listeners.onPermissionError?.(parsed.title, parsed.detail)
-          else listeners.onValidationError?.(parsed.title, parsed.detail)
-        }
-        break
+      if (query.collection !== collection) continue
+      if (query.orderBy !== undefined || query.limit !== undefined) {
+        this.sendMessage({ type: MSG.SUBSCRIBE, payload: { subscriptionId, query } })
+        continue
       }
-
-      case MSG.YJS_JOIN: {
-        const { collection, recordId, fieldName, canWrite } = payload as {
-          collection: string
-          recordId: string
-          fieldName: string
-          canWrite: boolean
-        }
-        const docKey = `${collection}:${recordId}:${fieldName}`
-        this.yjsJoinHandlers.get(docKey)?.forEach((h) => h(canWrite))
-        break
-      }
-
-      case MSG.ACK: {
-        const { requestId, success, error, ...rest } = payload as {
-          requestId: string
-          success: boolean
-          error?: string
-          [key: string]: unknown
-        }
-        const write = this.outbox.get(requestId)
-        if (write) {
-          if (write.timer) clearTimeout(write.timer)
-          this.outbox.delete(requestId)
-          if (success) write.resolve(rest)
-          else write.reject(new Error(error || 'Mutation rejected'))
-        }
-        break
-      }
-
-      case MSG.LIST_SCHEMAS: {
-        const { schemas } = payload as { schemas: CollectionSchema[] }
-        listeners.onSchemas?.(schemas ?? [])
-        break
-      }
-
-      case MSG.RESUBSCRIBE: {
-        // Team membership changed — re-subscribe all active queries.
-        if (this.ws?.readyState === WS_OPEN) this.resubscribeAll(this.ws)
-        break
-      }
+      const change = subscriptionChange(changeType, recordMatchesWhere(record, query.where), store.hasRecord(queryKey, record.recordId))
+      if (change) store.applyChange(queryKey, record, change)
     }
   }
+}
+
+interface RecordChangePayload {
+  collection: string
+  record: RecordData
+  changeType: ChangeType
+}
+
+type ChangeType = 'create' | 'update' | 'delete'
+
+/**
+ * What a record change does to one subscription: whether the record matches
+ * its filter now, and whether the subscription holds it already, decide it.
+ */
+export function subscriptionChange(changeType: ChangeType, matches: boolean, held: boolean): ChangeType | null {
+  if (changeType === 'delete') return held ? 'delete' : null
+  if (changeType === 'create') return matches ? 'create' : null
+  if (matches) return held ? 'update' : 'create'
+  return held ? 'delete' : null
 }

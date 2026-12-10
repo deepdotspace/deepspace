@@ -10,10 +10,12 @@ import {
   BUILD_INJECTED_APP_ID_MIGRATION_ID,
   COMPOSIO_USER_BILLING_MIGRATION_ID,
   FILES_SESSION_COOKIE_READS_MIGRATION_ID,
+  INTEGRATION_ALLOWLIST_MIGRATION_ID,
   INTEGRATIONS_SIGN_IN_MIGRATION_ID,
   JOB_VISIBILITY_MIGRATION_ID,
   PUBLIC_PAGE_SEO_MIGRATION_ID,
   ROUTE_PARAM_LOOKUPS_MIGRATION_ID,
+  SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,
   SECURE_ROOM_BOUNDARIES_MIGRATION_ID,
   SDK_ACTION_TOOLS_MIGRATION_ID,
   SIGN_IN_RETURN_MIGRATION_ID,
@@ -111,7 +113,7 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     description: "Give each signed-in user their own Composio connection instead of the owner's",
     files: ['src/integrations.ts', 'src/server/action-routes.ts, when server actions call Composio'],
     guidance:
-      "Only for apps that call Composio through /api/integrations or a server action's `tools.integration`. Add `composio: { billing: 'user' }` next to `google` in src/integrations.ts. Without it the proxy forwards the owner's token, so every user connects and acts on the owner's account; users who already connected must reconnect afterwards, and their old connections stay filed under the owner. If server actions call Composio, also have `callIntegration` in src/server/action-routes.ts send `x-app-identity-token: env.APP_IDENTITY_TOKEN` and `x-app-id: env.DEEPSPACE_APP_ID` on Composio calls when the token is set, as the /api/integrations proxy does; without them an action looks for the user's connection in a different namespace and reports it as not connected. Clean up the old connections from the app's server code, since the CLI looks in a different namespace: call `callComposio(env, 'list-connections', {}, { authToken: env.APP_OWNER_JWT })`, then `callComposio(env, 'disconnect', { connectedAccountId }, { authToken: env.APP_OWNER_JWT })` for every connection it returns. The list does not say who made each connection, so the owner's own are removed too; the owner reconnects afterwards. Server code that acts for a user in the background uses `callComposio(env, endpoint, params, { asUser })` from 'deepspace/worker'.",
+      "Only for apps that call Composio through /api/integrations or a server action's `tools.integration`. Add `composio: { billing: 'user' }` next to `google` in src/integrations.ts. Without it the proxy forwards the owner's token, so every user connects and acts on the owner's account; users who already connected must reconnect afterwards, and their old connections stay filed under the owner. If server actions call Composio, also have `callIntegration` in src/server/action-routes.ts send `x-app-identity-token: env.APP_IDENTITY_TOKEN` and `x-app-id: env.DEEPSPACE_APP_ID` on Composio calls when the token is set, as the /api/integrations proxy does; without them an action looks for the user's connection in a different namespace and reports it as not connected. Clean up the old connections from a server action the owner runs while signed in to the app, since the CLI looks in a different namespace and the platform refuses the app's own token (APP_OWNER_JWT) on connected accounts: call `callComposio(env, 'list-connections', {}, { authToken: callerJwt })`, then `callComposio(env, 'disconnect', { connectedAccountId }, { authToken: callerJwt })` for every connection it returns. The list does not say who made each connection, so the owner's own are removed too; the owner reconnects afterwards. Server code that acts for a user in the background uses `callComposio(env, endpoint, params, { asUser })` from 'deepspace/worker'.",
   },
   {
     id: ROUTE_PARAM_LOOKUPS_MIGRATION_ID,
@@ -140,6 +142,21 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     files: ['src/server/http-routes.ts', 'any custom sign-in button'],
     guidance:
       "Recommended; nothing breaks without it, but a signed-in person keeps landing on the page hardcoded in oauth-complete. In http-routes.ts, make the `/api/auth/social-redirect` route `(c) => socialSignInStart(c.req.raw, c.env)`, and in `/api/auth/oauth-complete`, after the `redirect_uri` branch that calls nativeAuthCallback, return `socialSignInComplete(c.req.raw, c.env, { home: '/home' })`, both from 'deepspace/worker'. Set `home` to the app's signed-in landing page (`/` when the app's home is there); it is used only when sign-in started without a page to return to. `signIn.social(...)` and `<AuthOverlay />` now send the starting page as `next`. Custom GitHub or Google buttons should call `signIn.social({ provider })` from 'deepspace', which navigates through social-redirect; remove any `fetch` or form post to `/api/auth/sign-in/social`, which can never finish because the provider returns to the auth host.",
+  },
+  {
+    id: INTEGRATION_ALLOWLIST_MIGRATION_ID,
+    description:
+      'Security: run only the integrations src/integrations.ts lists, and revoke an owner token that may have leaked',
+    files: ['src/server/http-routes.ts', 'src/integrations.ts'],
+    guidance:
+      "Apply promptly; any signed-in visitor could run an unlisted integration on the owner's credits. Apply 2026-11-route-param-lookups first. In http-routes.ts, in /api/integrations/:name/:endpoint, read the entry with `integrationConfig(integrations, name)` (own keys, then a `'*'` entry) instead of `lookupOwn`, and return 404 when the path or the entry is missing. Build the forwarded headers with `integrationHeaders(c.env, billingMode, callerJwt, contentType)` and answer 401 (user billing) or 503 (developer billing, no APP_OWNER_JWT yet) when it returns null; both helpers come from 'deepspace/worker'. Check `provider` with `SAFE_PATH_SEGMENT` in the OAuth disconnect route. Then list every integration the app calls in src/integrations.ts (`useVoiceAgent` needs 'openai-realtime'), or add `'*': { billing: 'user' }` to keep allowing unlisted ones on the caller's credits. If the app was deployed before 2026-11-16 with `actions[name]` in action-routes.ts, any signed-in user could have read its env, APP_OWNER_JWT included: run `deepspace app rotate-credentials` and redeploy, and rotate any provider keys the app keeps in its secrets.",
+  },
+  {
+    id: SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,
+    description:
+      'Optional: a theme focus ring that is never clipped or left behind by a mouse click, and popups that keep their clicks',
+    files: ['src/styles.css', 'src/main.tsx', 'src/themes.css', 'src/lib/utils.ts', 'src/components/ui/*'],
+    guidance: `Optional; record it as applied or not applicable. Follow https://github.com/deepdotspace/deepspace/blob/v${sdkPackage.version}/docs/migrations/scaffold-focus-and-popups.md. In short: import \`deepspace/focus.css\` in src/styles.css after the theme and remove the app's own focus outline rules, call \`installFocusSource()\` from \`deepspace/focus\` in src/main.tsx, keep each theme's ring and fills at 3:1 contrast, drop the components' own focus rings (\`focus-ring-none\` where focus shows another way, the ring 2px outside on Checkbox and Switch), stop click propagation out of portal popups with \`containClick\`, and keep long text from widening DialogContent.`,
   },
 ]
 

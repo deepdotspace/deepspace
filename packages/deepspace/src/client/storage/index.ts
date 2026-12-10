@@ -13,7 +13,7 @@ export type { ScopeEntry } from './ScopeRegistry'
 // Core hooks
 export { useUser } from './hooks/useUser'
 export { useQuery } from './hooks/useQuery'
-export { useMutations } from './hooks/useMutations'
+export { useMutations, type ConfirmedWriteOptions } from './hooks/useMutations'
 export { RecordRoomNotReadyError, WriteCancelledError, WriteUnconfirmedError } from './errors'
 export { useUsers } from './hooks/useUsers'
 export { useYjsField, useYjsText, type UseYjsFieldResult, type UseYjsTextResult } from './hooks/useYjs'
@@ -33,6 +33,7 @@ export { usePresenceRoom, type UsePresenceRoomResult, type PresencePeerClient } 
 
 // Connection status
 export { type ConnectionStatus, toConnectionStatus } from './connection-status'
+export { useAppAvailability, type AppAvailability } from './hooks/useAppAvailability'
 
 // File uploads (R2)
 export { useR2Files } from './useR2Files'

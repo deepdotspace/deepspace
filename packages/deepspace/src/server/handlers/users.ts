@@ -207,6 +207,18 @@ export function getAllUserRecords(sql: SqlStorage, schemaRegistry?: SchemaRegist
   })
 }
 
+export interface UserRegistration {
+  userId: string
+  name: string
+  email: string
+  imageUrl?: string
+  /** Global admin, canvas owner or app owner: always 'admin'. */
+  isAdmin: boolean
+  /** The role of a first registration that isn't an admin. Default: the
+   *  users schema's `defaultRole`, else 'member'. */
+  defaultRole?: string
+}
+
 /**
  * Register or update a user in the c_users table.
  *
@@ -216,76 +228,55 @@ export function getAllUserRecords(sql: SqlStorage, schemaRegistry?: SchemaRegist
  * Role derivation (in order of priority):
  * 1. isAdmin=true (global admin, canvas owner, or app owner) → always 'admin'
  * 2. Existing role in users collection (preserved)
- * 3. Default role (configurable per-app, defaults to 'member')
+ * 3. `defaultRole`, else the users schema's `defaultRole`, else 'member'
+ *    (the one default the socket join and `users.register` share)
  *
  * This allows each miniapp to define its own role hierarchy while
  * ensuring admins and owners always have full access.
  */
-export async function registerUser(
+export function registerUser(
   sql: SqlStorage,
-  userId: string,
-  name: string,
-  email: string,
-  imageUrl: string | undefined,
-  isAdmin: boolean,
-  defaultRole: string = 'viewer',
-  schemaRegistry?: SchemaRegistry
-): Promise<User> {
+  registration: UserRegistration,
+  schemaRegistry?: SchemaRegistry,
+): User {
+  const { userId, name, imageUrl, isAdmin } = registration
+  const defaultRole = registration.defaultRole ?? schemaRegistry?.get('users')?.defaultRole ?? 'member'
   const now = new Date().toISOString()
   // One spelling for the one column invites resolve on: the documents
   // feature's owner-only lookup queries `where: { email }` on the trimmed,
   // lowercased address, so every writer must store it that way. The auth
   // plane already lowercases; this keeps app-side `users.register` callers
   // and legacy claims consistent with it.
-  const normalizedEmail = email.trim().toLowerCase()
-
-  // Get existing user record
+  const email = registration.email.trim().toLowerCase()
   const existing = getUserRecord(sql, userId, schemaRegistry)
+  const role = isAdmin ? 'admin' : existing?.data.role || defaultRole
 
-  // Derive role:
-  // 1. DeepSpace global admins are ALWAYS admin
-  // 2. Otherwise, preserve existing role
-  // 3. Fall back to default role
-  let role: string
-  if (isAdmin) {
-    role = 'admin'
-  } else if (existing?.data.role) {
-    role = existing.data.role
-  } else {
-    role = defaultRole
-  }
-
-  if (existing) {
-    // Update existing user - only update system-managed columns.
-    // When connecting with token-only (no profile), name='Anonymous' and email=''.
-    // Don't overwrite real values with defaults.
-    const updatedEmail = normalizedEmail || existing.data.email
-    const updatedName = (name && name !== 'Anonymous') ? name : existing.data.name
-    const updatedImageUrl = imageUrl ?? existing.data.imageUrl
-
+  if (!existing) {
     sql.exec(
-      `UPDATE c_users SET col_email = ?, col_name = ?, col_imageurl = ?, col_role = ?, col_lastseenat = ?, _updated_at = ? WHERE _row_id = ?`,
-      updatedEmail, updatedName, updatedImageUrl ?? null, role, now, nextUserUpdatedAt(sql, userId), userId
+      `INSERT INTO c_users (_row_id, _created_by, _created_at, _updated_at, col_email, col_name, col_imageurl, col_role, col_createdat, col_lastseenat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      userId, userId, now, now, email, name, imageUrl ?? null, role, now, now
     )
-
-    return {
-      id: userId,
-      email: updatedEmail,
-      name: updatedName,
-      imageUrl: updatedImageUrl,
-      role,
-      createdAt: existing.data.createdAt,
-      lastSeenAt: now
-    }
+    return { id: userId, email, name, imageUrl, role, createdAt: now, lastSeenAt: now }
   }
 
-  // Create new user record
+  // Only system-managed columns change. A token-only connection (no profile)
+  // arrives as name 'Anonymous' and email ''; those defaults never overwrite
+  // stored values.
+  const stored = existing.data
+  const user: User = {
+    id: userId,
+    email: email || stored.email,
+    name: name && name !== 'Anonymous' ? name : stored.name,
+    imageUrl: imageUrl ?? stored.imageUrl,
+    role,
+    createdAt: stored.createdAt,
+    lastSeenAt: now,
+  }
   sql.exec(
-    `INSERT INTO c_users (_row_id, _created_by, _created_at, _updated_at, col_email, col_name, col_imageurl, col_role, col_createdat, col_lastseenat) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    userId, userId, now, now, normalizedEmail, name, imageUrl ?? null, role, now, now
+    `UPDATE c_users SET col_email = ?, col_name = ?, col_imageurl = ?, col_role = ?, col_lastseenat = ?, _updated_at = ? WHERE _row_id = ?`,
+    user.email, user.name, user.imageUrl ?? null, role, now, nextUserUpdatedAt(sql, userId), userId
   )
-
-  return { id: userId, email: normalizedEmail, name, imageUrl, role, createdAt: now, lastSeenAt: now }
+  return user
 }
 
 type UserRow = { recordId: string; data: UserRecord; createdBy: string }
@@ -314,11 +305,8 @@ type PublicIdentity = {
  */
 function rosterFor(
   ctx: UserContext,
-  schema: CollectionSchema,
-  records: UserRow[],
-  publicRoster: PublicIdentity[],
-  userId: string,
-  role: string,
+  { schema, records, publicRoster }: Roster,
+  { userId, role }: Pick<ConnectionAttachment, 'userId' | 'role'>,
 ): Array<Record<string, unknown>> {
   // No identity at all (the tools API without `X-User-Id`) is the same
   // statement as an anonymous socket: not someone the directory is for.
@@ -370,10 +358,23 @@ export function rosterForCaller(
   userId: string,
   role: string,
 ): Array<Record<string, unknown>> {
+  const roster = readRoster(ctx)
+  return roster ? rosterFor(ctx, roster, { userId, role }) : []
+}
+
+/** The users table, read and projected once for every viewer it is shown to. */
+interface Roster {
+  schema: CollectionSchema
+  records: UserRow[]
+  publicRoster: PublicIdentity[]
+}
+
+/** Null when the room has no users schema, so no directory. */
+function readRoster(ctx: UserContext): Roster | null {
   const schema = ctx.schemaRegistry.get('users')
-  if (!schema) return []
+  if (!schema) return null
   const records = getAllUserRecords(ctx.sql, ctx.schemaRegistry)
-  return rosterFor(ctx, schema, records, publicIdentities(records), userId, role)
+  return { schema, records, publicRoster: publicIdentities(records) }
 }
 
 /** Handle user list requests without bypassing the users collection's privacy boundary. */
@@ -398,21 +399,14 @@ export function broadcastUserList(
   ctx: UserContext,
   except?: WebSocket | ReadonlySet<WebSocket>,
 ): void {
-  const schema = ctx.schemaRegistry.get('users')
-  if (!schema) return
+  const roster = readRoster(ctx)
+  if (!roster) return
   const skip = except instanceof Set ? except : new Set(except ? [except] : [])
-  const records = getAllUserRecords(ctx.sql, ctx.schemaRegistry)
-  const publicRoster = publicIdentities(records)
   for (const other of ctx.state.getWebSockets()) {
     if (skip.has(other)) continue
     const attachment = other.deserializeAttachment() as ConnectionAttachment | null
     if (!attachment) continue
-    ctx.send(other, {
-      type: MSG.USER_LIST,
-      payload: {
-        users: rosterFor(ctx, schema, records, publicRoster, attachment.userId, attachment.role),
-      },
-    })
+    ctx.send(other, { type: MSG.USER_LIST, payload: { users: rosterFor(ctx, roster, attachment) } })
   }
 }
 
@@ -436,18 +430,13 @@ export function handleUserUpdate(
   const existing = getUserRecord(ctx.sql, attachment.userId, ctx.schemaRegistry)
   if (!existing) return
 
-  // systemUpdate=true: lastSeenAt is a system-managed column. broadcastChange
+  // A system write: lastSeenAt is a system-managed column. broadcastChange
   // fires automatically for useQuery('users') subscribers; the roster needs
   // no push for a timestamp.
   putRecord(
     ctx,
-    'users',
-    attachment.userId,
-    { lastSeenAt: new Date().toISOString() },
-    attachment.userId,
-    'admin',
-    true,
-    true,
+    { userId: attachment.userId, role: 'admin', rbac: false },
+    { collection: 'users', recordId: attachment.userId, data: { lastSeenAt: new Date().toISOString() }, system: true },
   )
 }
 

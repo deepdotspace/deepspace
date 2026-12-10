@@ -6,9 +6,8 @@
  * or uses the nearest RecordScope context during registry transitions.
  */
 
-import { useEffect, useCallback, useRef, useMemo, useContext, useSyncExternalStore } from 'react'
-import { RecordContext } from '../context'
-import { useScopeRegistry } from '../ScopeRegistry'
+import { useEffect, useCallback, useId, useMemo, useSyncExternalStore } from 'react'
+import { useCollectionScope } from './useCollectionScope'
 import type { Query, RecordData } from '../types'
 import { MSG } from '@/shared/protocol/constants'
 
@@ -38,30 +37,12 @@ export function useQuery<T = unknown>(
   status: 'loading' | 'ready' | 'error'
   error?: string
 } {
-  // Resolve through the registry and retain the nearest scope during navigation.
-  const registry = useScopeRegistry()
-  const recordCtx = useContext(RecordContext)
-
-  const scopeEntry = registry?.resolve(collection) ?? null
-
-  // Prefer RecordContext when this scope handles the collection (avoids stale ScopeRegistry during navigation)
-  const preferLocal = recordCtx?.registeredCollections?.has(collection) ?? false
-  const store = preferLocal ? recordCtx!.store : (scopeEntry?.store ?? recordCtx?.store)
-  const sendMessage = preferLocal
-    ? recordCtx!.sendMessage
-    : (scopeEntry?.sendMessage ?? recordCtx?.sendMessage)
-  const registerSub = preferLocal
-    ? recordCtx!.registerSubscription
-    : (scopeEntry?.registerSubscription ?? recordCtx?.registerSubscription)
-  const unregisterSub = preferLocal
-    ? recordCtx!.unregisterSubscription
-    : (scopeEntry?.unregisterSubscription ?? recordCtx?.unregisterSubscription)
-
-  if (!store || !sendMessage || !registerSub || !unregisterSub) {
-    throw new Error(
-      `useQuery('${collection}'): No scope found. Wrap this hook in a RecordScope that registers the collection.`,
-    )
-  }
+  const {
+    store,
+    sendMessage,
+    registerSubscription: registerSub,
+    unregisterSubscription: unregisterSub,
+  } = useCollectionScope(collection, 'useQuery')
 
   const optionsKey = JSON.stringify(options ?? null)
 
@@ -82,13 +63,10 @@ export function useQuery<T = unknown>(
 
   const queryKey = useMemo(() => JSON.stringify(query), [query])
 
-  const subscriptionIdRef = useRef<string>(
-    `sub-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-  )
+  // Unique among this page's mounted queries for as long as this one is.
+  const subscriptionId = `sub-${useId()}`
 
   useEffect(() => {
-    const subscriptionId = subscriptionIdRef.current
-
     const isFirst = store.initQuery(queryKey)
 
     if (isFirst) {
@@ -106,7 +84,7 @@ export function useQuery<T = unknown>(
         unregisterSub(activeSubId)
       }
     }
-  }, [queryKey, query, store, sendMessage, registerSub, unregisterSub, collection])
+  }, [queryKey, query, store, sendMessage, registerSub, unregisterSub, subscriptionId])
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => store.subscribe(queryKey, onStoreChange),

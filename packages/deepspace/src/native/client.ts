@@ -1,6 +1,8 @@
 /**
  * `createDeepSpaceExpoClient` as `deepspace/native` exports it: the Expo
- * client, plus one test aid for debug builds.
+ * client, reporting a paused app to the availability store this bundle's
+ * sockets read (docs/platform/app-pausing.md), plus one test aid for debug
+ * builds.
  *
  * Simulator tests can't drive Google's sign-in page, so a debug build on iOS
  * accepts a DeepSpace session token as the launch argument
@@ -17,6 +19,7 @@ import {
   type DeepSpaceExpoClientOptions,
   type ExpoAuthStorage,
 } from '../expo'
+import { markAppAvailable, markAppPaused } from '../client/platform/app-availability'
 
 export const LAUNCH_ARGUMENT_SESSION_TOKEN = 'DeepSpaceSessionToken'
 
@@ -33,5 +36,8 @@ function launchArgumentStorage(): ExpoAuthStorage | undefined {
 }
 
 export function createDeepSpaceExpoClient(options: DeepSpaceExpoClientOptions): DeepSpaceExpoClient {
-  return createExpoClient({ ...options, storage: options.storage ?? launchArgumentStorage() })
+  return createExpoClient(
+    { ...options, storage: options.storage ?? launchArgumentStorage() },
+    { paused: markAppPaused, available: markAppAvailable },
+  )
 }

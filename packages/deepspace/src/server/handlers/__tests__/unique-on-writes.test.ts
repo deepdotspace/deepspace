@@ -55,14 +55,29 @@ describe('uniqueOn record writes', () => {
   it('returns a stable duplicate result when an update collides with another row', () => {
     const ctx = makeContext()
     expect(
-      putRecord(ctx, 'votes', 'vote-1', { pollId: 'poll-1', userId: 'user-1' }, 'admin', 'admin'),
+      putRecord(
+        ctx,
+        { userId: 'admin', role: 'admin', rbac: true },
+        { collection: 'votes', recordId: 'vote-1', data: { pollId: 'poll-1', userId: 'user-1' } },
+      ),
     ).toMatchObject({ success: true })
     expect(
-      putRecord(ctx, 'votes', 'vote-2', { pollId: 'poll-1', userId: 'user-2' }, 'admin', 'admin'),
+      putRecord(
+        ctx,
+        { userId: 'admin', role: 'admin', rbac: true },
+        { collection: 'votes', recordId: 'vote-2', data: { pollId: 'poll-1', userId: 'user-2' } },
+      ),
     ).toMatchObject({ success: true })
 
-    expect(putRecord(ctx, 'votes', 'vote-2', { userId: 'user-1' }, 'admin', 'admin')).toEqual({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'admin', role: 'admin', rbac: true },
+        { collection: 'votes', recordId: 'vote-2', data: { userId: 'user-1' } },
+      ),
+    ).toEqual({
       success: false,
+      code: 'duplicate',
       error: 'Duplicate: a record with pollId=poll-1, userId=user-1 already exists in votes',
     })
     expect(getRecord(ctx.sql, 'votes', 'vote-2', schema)?.data.userId).toBe('user-2')
@@ -73,15 +88,22 @@ describe('uniqueOn record writes', () => {
     expect(
       putRecord(
         ctx,
-        'votes',
-        'vote-1',
-        { pollId: 'poll-1', userId: 'user-1', choice: 'a' },
-        'admin',
-        'admin',
+        { userId: 'admin', role: 'admin', rbac: true },
+        {
+          collection: 'votes',
+          recordId: 'vote-1',
+          data: { pollId: 'poll-1', userId: 'user-1', choice: 'a' },
+        },
       ),
     ).toMatchObject({ success: true })
 
-    expect(putRecord(ctx, 'votes', 'vote-1', { choice: 'b' }, 'admin', 'admin')).toMatchObject({
+    expect(
+      putRecord(
+        ctx,
+        { userId: 'admin', role: 'admin', rbac: true },
+        { collection: 'votes', recordId: 'vote-1', data: { choice: 'b' } },
+      ),
+    ).toMatchObject({
       success: true,
     })
     expect(getRecord(ctx.sql, 'votes', 'vote-1', schema)?.data.choice).toBe('b')

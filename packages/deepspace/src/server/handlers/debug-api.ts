@@ -254,7 +254,7 @@ function handleDebugQuery(ctx: DebugApiContext, url: URL): Response {
   }
 
   // Execute with specified role (override user's actual role for testing)
-  const records = executeQuery(ctx, query, userId, role)
+  const records = executeQuery(ctx, query, { userId, role, rbac: true })
 
   return Response.json({
     query,

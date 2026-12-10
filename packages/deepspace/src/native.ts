@@ -73,6 +73,7 @@ export { usePresence } from './client/storage/hooks/usePresence'
 export { RecordRoomNotReadyError, WriteCancelledError, WriteUnconfirmedError } from './client/storage/errors'
 export { accountRoomId } from './shared/account-room'
 export { type ConnectionStatus, toConnectionStatus } from './client/storage/connection-status'
+export { useAppAvailability, type AppAvailability } from './client/storage/hooks/useAppAvailability'
 export type {
   Query,
   RecordData,

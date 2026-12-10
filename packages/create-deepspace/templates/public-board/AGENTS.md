@@ -4,6 +4,10 @@ The app lives at `/` under `src/pages/(app)/`. There is no marketing landing pag
 Read https://docs.deep.space/llms.txt and relevant Markdown pages for SDK
 guidance. Use native HTTP, shell, and browser tools; no skill or plugin is required.
 
+Before building, skim `node_modules/deepspace/PITFALLS.md`: the cases that
+surprise people (cascade deletes, charged async jobs, writes right after page
+load, CSS layers, agent tool errors, scripted tests) and the pattern for each.
+
 Anonymous visitors use the `viewer` role. Exact role rules take precedence over `*`.
 This template deliberately allows anyone with the URL to read, add, and complete ideas.
 It is for public content. Robots exclusion is not access control or spam protection.

@@ -19,6 +19,7 @@ import {
 } from './expo-url'
 import { jwtClaims } from './expo-jwt'
 import { DeepSpaceExpoError, DeepSpaceSignInCancelledError } from './expo-errors'
+import { APP_PAUSED_TYPE } from './shared/protocol/app-availability'
 
 export type ExpoAuthProvider = 'google' | (string & {})
 
@@ -84,8 +85,25 @@ const defaultStorage: ExpoAuthStorage = {
 /** Refresh a stored bearer this long before its `exp`, so a socket never opens with a token about to lapse. */
 const ACCESS_TOKEN_REFRESH_MARGIN_MS = 30_000
 
-export function createDeepSpaceExpoClient(options: DeepSpaceExpoClientOptions): DeepSpaceExpoClient {
-  return new DeepSpaceExpoClient(options)
+/**
+ * Where a client reports whether the app runs (docs/platform/app-pausing.md).
+ * `deepspace/native` passes the availability store its sockets read; a client
+ * from `deepspace/expo` alone reports nowhere, so that bundle carries no copy
+ * of the store. Internal, not part of the public API.
+ * @internal
+ */
+export interface ExpoAppAvailabilityReport {
+  /** A token refresh met the platform's 503 for a paused app. */
+  paused(): void
+  /** A token refresh got the app's own answer. */
+  available(): void
+}
+
+export function createDeepSpaceExpoClient(
+  options: DeepSpaceExpoClientOptions,
+  /** @internal */ availability?: ExpoAppAvailabilityReport,
+): DeepSpaceExpoClient {
+  return new DeepSpaceExpoClient(options, availability)
 }
 
 export class DeepSpaceExpoClient {
@@ -104,7 +122,10 @@ export class DeepSpaceExpoClient {
   private storageWrites: Promise<void> = Promise.resolve()
   private readonly listeners = new Set<DeepSpaceExpoSessionListener>()
 
-  constructor(options: DeepSpaceExpoClientOptions) {
+  constructor(
+    options: DeepSpaceExpoClientOptions,
+    /** @internal */ private readonly availability?: ExpoAppAvailabilityReport,
+  ) {
     if (!options.baseUrl) throw new Error('DeepSpace Expo client requires baseUrl')
     this.baseUrl = normalizeExpoBaseUrl(options.baseUrl)
     this.redirectUri = options.redirectUri ?? Linking.createURL('auth/callback')
@@ -216,12 +237,15 @@ export class DeepSpaceExpoClient {
       const next = await this.json<{ accessToken?: string; token?: string }>(this.paths.token, { method: 'POST', body: JSON.stringify({ sessionToken: session.sessionToken }) })
       const accessToken = next.accessToken ?? next.token
       if (!accessToken) throw new Error('DeepSpace did not issue an access token')
+      // The app answered, so it runs (a paused one gets the platform's 503).
+      this.availability?.available()
       if (!current()) return null
       const refreshed = { ...session, accessToken }
       await this.saveSession(refreshed)
       return generation === this.sessionGeneration && this.session === refreshed ? accessToken : null
     } catch (error) {
       if (current() && error instanceof DeepSpaceExpoError && error.status === 401) await this.clearSession()
+      if (error instanceof DeepSpaceExpoError && isAppPausedError(error)) this.availability?.paused()
       return null
     }
   }
@@ -376,6 +400,12 @@ export function defaultStorageKey(baseUrl: string): string {
     encoded += /[A-Za-z0-9.-]/.test(char) ? char : `_${char.codePointAt(0)!.toString(16)}_`
   }
   return `deepspace.session.${encoded}`
+}
+
+/** The platform's 503 for a paused app (docs/platform/app-pausing.md). */
+function isAppPausedError(error: DeepSpaceExpoError): boolean {
+  if (error.status !== 503 || typeof error.body !== 'object' || error.body === null) return false
+  return (error.body as { code?: unknown }).code === APP_PAUSED_TYPE
 }
 
 /**

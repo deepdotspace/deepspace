@@ -7,10 +7,12 @@
  * This worker is the only authorization boundary. `resolveAuth` establishes
  * *who* is calling; everything after it runs with that identity and no further
  * checks. The tools handed to an action (`createActionTools` from
- * 'deepspace/worker') reach the record room with **per-record RBAC off**: the
- * `userId` they carry is the identity they act *as*, not a permission the room
- * enforces. `tools.query`/`tools.update`/`tools.remove`/`tools.deleteWhere`
- * will therefore read and write any collection, including other users' rows.
+ * 'deepspace/worker') reach the record room with `X-App-Action: 'true'`, which
+ * turns **per-record RBAC off**: the `userId` they carry is the identity they
+ * act *as*, not a permission the room enforces. `tools.query`, `tools.update`
+ * (with or without `ifMatch` or `ifUpdatedAt`), `tools.remove` and
+ * `tools.deleteWhere` will therefore read and write any collection, including
+ * other users' rows.
  *
  * So an action that takes a record id from `params` and passes it to `tools.*`
  * has authorized nothing. Check ownership yourself — load the record and
@@ -60,10 +62,10 @@ export function registerActionRoutes(app: Hono<AppContext>, resolveAuth: Resolve
     // The name is a decoded path segment, so it is quoted, never interpolated raw.
     console.info(`[action] ${JSON.stringify(c.req.param('name'))} caller=${auth.userId}`)
     const name = c.req.param('name')
-    // Own keys only: `actions[name]` also finds `constructor` (Object), which
-    // returns the handler argument, env secrets included, as the response.
+    // Own keys only: `actions.constructor` is Object, which would return the
+    // handler argument (env secrets included) as the response.
     const action = lookupOwn(actions, name)
-    if (!action) return c.json({ error: 'Action not found' }, 404)
+    if (typeof action !== 'function') return c.json({ error: 'Action not found' }, 404)
     const params = await c.req.json<Record<string, unknown>>()
     const tools = createActionTools(c.env, { userId: auth.userId, callerJwt, integrations })
     const result = await action({ userId: auth.userId, params, tools, env: c.env, callerJwt })

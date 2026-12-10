@@ -9,12 +9,9 @@
  */
 
 import { useState, useMemo } from 'react'
-import { useUser } from 'deepspace'
-import { useUsers } from 'deepspace'
-import { useQuery } from 'deepspace'
-import { useMutations } from 'deepspace'
-import { Button, Modal, Badge, EmptyState } from '@/components/ui'
-import { ROLES, type Role } from 'deepspace'
+import { ROLES, useMutations, useQuery, useUser, useUsers } from 'deepspace'
+import { ClipboardCheck, Plus } from 'lucide-react'
+import { Button, Modal, Badge, EmptyState, useToast } from '@/components/ui'
 import { DIFFICULTY, DIFFICULTY_CONFIG, GRADE, GRADE_CONFIG, type Difficulty, type Grade, type BadgeVariant } from '../components/tasks/tasks-constants'
 
 // Tailwind color classes for buttons (semantic colors)
@@ -93,7 +90,7 @@ function CreateChallengeModal({ isOpen, onClose, onCreate }: CreateChallengeModa
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               placeholder="Challenge title"
-              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring"
+              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground"
               autoFocus
             />
           </div>
@@ -104,16 +101,20 @@ function CreateChallengeModal({ isOpen, onClose, onCreate }: CreateChallengeModa
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Describe the challenge..."
               rows={3}
-              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring resize-none"
+              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground resize-none"
             />
           </div>
           <div>
             <label className="block text-sm font-medium text-muted-foreground mb-2">Difficulty</label>
             <div className="flex gap-2">
-              {Object.entries(DIFFICULTY_CONFIG).map(([key, config]) => (
+              {Object.values(DIFFICULTY).map((key) => {
+                const config = DIFFICULTY_CONFIG[key]
+                return (
                 <button
                   key={key}
-                  onClick={() => setDifficulty(key as Difficulty)}
+                  type="button"
+                  aria-pressed={difficulty === key}
+                  onClick={() => setDifficulty(key)}
                   className={`flex-1 px-3 py-2 rounded-lg text-sm font-medium transition-all border ${buttonColorClasses[config.color ?? 'default']} ${
                     difficulty === key
                       ? 'border-primary/30 bg-primary/20'
@@ -122,7 +123,8 @@ function CreateChallengeModal({ isOpen, onClose, onCreate }: CreateChallengeModa
                 >
                   {config.title} ({config.points} pts)
                 </button>
-              ))}
+                )
+              })}
             </div>
           </div>
         </div>
@@ -179,7 +181,7 @@ function SubmitModal({ isOpen, onClose, onSubmit, challenge }: SubmitModalProps)
               value={url}
               onChange={(e) => setUrl(e.target.value)}
               placeholder="https://..."
-              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring"
+              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground"
             />
           </div>
           <div>
@@ -189,7 +191,7 @@ function SubmitModal({ isOpen, onClose, onSubmit, challenge }: SubmitModalProps)
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Describe your solution..."
               rows={3}
-              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring resize-none"
+              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground resize-none"
             />
           </div>
         </div>
@@ -252,10 +254,14 @@ function GradeModal({ isOpen, onClose, onGrade, challenge }: GradeModalProps) {
           <div>
             <label className="block text-sm font-medium text-muted-foreground mb-2">Grade</label>
             <div className="flex gap-2">
-              {Object.entries(GRADE_CONFIG).map(([key, config]) => (
+              {Object.values(GRADE).map((key) => {
+                const config = GRADE_CONFIG[key]
+                return (
                 <button
                   key={key}
-                  onClick={() => setGrade(key as Grade)}
+                  type="button"
+                  aria-pressed={grade === key}
+                  onClick={() => setGrade(key)}
                   className={`flex-1 px-3 py-2 rounded-lg text-sm font-medium transition-all border ${buttonColorClasses[config.color ?? 'default']} ${
                     grade === key
                       ? 'border-primary/30 bg-primary/20'
@@ -264,7 +270,8 @@ function GradeModal({ isOpen, onClose, onGrade, challenge }: GradeModalProps) {
                 >
                   {config.title}
                 </button>
-              ))}
+                )
+              })}
             </div>
           </div>
           <div>
@@ -274,7 +281,7 @@ function GradeModal({ isOpen, onClose, onGrade, challenge }: GradeModalProps) {
               onChange={(e) => setFeedback(e.target.value)}
               placeholder="Provide feedback..."
               rows={3}
-              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground focus:outline-none focus:ring-ring resize-none"
+              className="w-full px-3 py-2 bg-transparent border border-border rounded-lg text-foreground placeholder-muted-foreground resize-none"
             />
           </div>
         </div>
@@ -291,9 +298,35 @@ function GradeModal({ isOpen, onClose, onGrade, challenge }: GradeModalProps) {
 // Challenge Card
 // ============================================================================
 
+type ChallengeRecord = { recordId: string; data: Challenge; createdAt: string }
+
+/** Difficulty and grade arrive as record strings; only known values pick a config. */
+function isDifficulty(value: string): value is Difficulty {
+  return (Object.values(DIFFICULTY) as string[]).includes(value)
+}
+
+function isGrade(value: string | undefined): value is Grade {
+  return value !== undefined && (Object.values(GRADE) as string[]).includes(value)
+}
+
+function challengeStatus(data: Challenge, currentUserId: string | undefined): { label: string; color: BadgeVariant } {
+  if (isGrade(data.grade)) {
+    const config = GRADE_CONFIG[data.grade]
+    return { label: config.title, color: config.color ?? 'default' }
+  }
+  if (data.grade) return { label: 'Graded', color: 'default' }
+  if (data.submitted) return { label: 'Submitted', color: 'info' }
+  if (data.claimedById) {
+    return { label: data.claimedById === currentUserId ? 'Claimed by you' : 'Claimed', color: 'warning' }
+  }
+  return { label: 'Available', color: 'success' }
+}
+
 interface ChallengeCardProps {
-  challenge: { recordId: string; data: Challenge; createdAt: string }
+  challenge: ChallengeRecord
   currentUserId?: string
+  /** Members claim and submit; admins grade. */
+  canClaim: boolean
   isAdmin: boolean
   getUserName: (id: string) => string
   onClaim: () => void
@@ -302,37 +335,11 @@ interface ChallengeCardProps {
   onGrade: () => void
 }
 
-function ChallengeCard({
-  challenge,
-  currentUserId,
-  isAdmin,
-  getUserName,
-  onClaim,
-  onUnclaim,
-  onSubmit,
-  onGrade,
-}: ChallengeCardProps) {
+function ChallengeCard({ challenge, currentUserId, getUserName, ...actions }: ChallengeCardProps) {
   const { data } = challenge
-  const difficultyConfig = DIFFICULTY_CONFIG[data.difficulty as Difficulty] ?? DIFFICULTY_CONFIG[DIFFICULTY.MEDIUM]
-  const gradeConfig = data.grade ? GRADE_CONFIG[data.grade as Grade] : null
-
-  const isClaimed = !!data.claimedById
-  const isClaimedByMe = data.claimedById === currentUserId
-  const isSubmitted = data.submitted
-  const isGraded = !!data.grade
-
-  // Determine status
-  let status: 'available' | 'claimed' | 'submitted' | 'graded' = 'available'
-  if (isGraded) status = 'graded'
-  else if (isSubmitted) status = 'submitted'
-  else if (isClaimed) status = 'claimed'
-
-  const statusConfig: Record<typeof status, { label: string; color: BadgeVariant }> = {
-    available: { label: 'Available', color: 'success' },
-    claimed: { label: isClaimedByMe ? 'Claimed by you' : 'Claimed', color: 'warning' },
-    submitted: { label: 'Submitted', color: 'info' },
-    graded: { label: gradeConfig?.title ?? 'Graded', color: gradeConfig?.color ?? 'default' },
-  }
+  const difficulty = DIFFICULTY_CONFIG[isDifficulty(data.difficulty) ? data.difficulty : DIFFICULTY.MEDIUM]
+  const status = challengeStatus(data, currentUserId)
+  const claimedBySomeoneElse = data.claimedById && data.claimedById !== currentUserId
 
   return (
     <div className="p-4 bg-card/60 rounded-xl border border-border">
@@ -340,8 +347,8 @@ function ChallengeCard({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 mb-1">
             <h3 className="font-medium text-foreground truncate">{data.title}</h3>
-            <Badge variant={difficultyConfig.color} size="sm">
-              {difficultyConfig.title}
+            <Badge variant={difficulty.color} size="sm">
+              {difficulty.title}
             </Badge>
           </div>
           <p className="text-sm text-muted-foreground line-clamp-2">{data.description}</p>
@@ -354,8 +361,8 @@ function ChallengeCard({
 
       {/* Status */}
       <div className="flex items-center justify-between mb-3">
-        <Badge variant={statusConfig[status].color} size="sm">{statusConfig[status].label}</Badge>
-        {isClaimed && !isClaimedByMe && (
+        <Badge variant={status.color} size="sm">{status.label}</Badge>
+        {claimedBySomeoneElse && (
           <span className="text-xs text-muted-foreground">
             by {getUserName(data.claimedById!)}
           </span>
@@ -363,33 +370,152 @@ function ChallengeCard({
       </div>
 
       {/* Feedback (if graded) */}
-      {isGraded && data.feedback && (
+      {data.grade && data.feedback && (
         <div className="p-2 bg-muted/40 rounded-lg mb-3 border border-border/30">
           <p className="text-xs text-muted-foreground mb-1">Feedback</p>
           <p className="text-sm text-muted-foreground">{data.feedback}</p>
         </div>
       )}
 
-      {/* Actions */}
-      <div className="flex gap-2">
-        {/* Claim/Unclaim */}
-        {!isClaimed && !isAdmin && (
-          <Button size="sm" onClick={onClaim}>Claim</Button>
-        )}
-        {isClaimedByMe && !isSubmitted && (
-          <>
-            <Button size="sm" onClick={onSubmit}>Submit</Button>
-            <Button size="sm" variant="secondary" onClick={onUnclaim}>Unclaim</Button>
-          </>
-        )}
-
-        {/* Admin: Grade */}
-        {isAdmin && isSubmitted && !isGraded && (
-          <Button size="sm" onClick={onGrade}>Grade</Button>
-        )}
-      </div>
+      <ChallengeActions data={data} currentUserId={currentUserId} {...actions} />
     </div>
   )
+}
+
+function ChallengeActions({
+  data,
+  currentUserId,
+  canClaim,
+  isAdmin,
+  onClaim,
+  onUnclaim,
+  onSubmit,
+  onGrade,
+}: Omit<ChallengeCardProps, 'challenge' | 'getUserName'> & { data: Challenge }) {
+  const claimedByMe = Boolean(currentUserId) && data.claimedById === currentUserId
+  return (
+    <div className="flex gap-2">
+      {canClaim && !data.claimedById && <Button size="sm" onClick={onClaim}>Claim</Button>}
+      {claimedByMe && !data.submitted && (
+        <>
+          <Button size="sm" onClick={onSubmit}>Submit</Button>
+          <Button size="sm" variant="secondary" onClick={onUnclaim}>Unclaim</Button>
+        </>
+      )}
+      {isAdmin && data.submitted && !data.grade && <Button size="sm" onClick={onGrade}>Grade</Button>}
+    </div>
+  )
+}
+
+// ============================================================================
+// Filters
+// ============================================================================
+
+type FilterId = 'all' | 'available' | 'mine' | 'pending'
+
+interface ChallengeFilter {
+  id: FilterId
+  label: string
+  adminOnly?: boolean
+  matches: (data: Challenge, userId: string | undefined) => boolean
+  emptyTitle: string
+  /** The empty-state line; `null` falls back to the create / nothing-yet line. */
+  emptyDescription: string | null
+}
+
+const FILTERS: ChallengeFilter[] = [
+  {
+    id: 'all',
+    label: 'All',
+    matches: () => true,
+    emptyTitle: 'No challenges yet',
+    emptyDescription: null,
+  },
+  {
+    id: 'available',
+    label: 'Available',
+    matches: (data) => !data.claimedById,
+    emptyTitle: 'No available challenges',
+    emptyDescription: 'All challenges have been claimed',
+  },
+  {
+    id: 'mine',
+    label: 'My Claims',
+    matches: (data, userId) => Boolean(userId) && data.claimedById === userId,
+    emptyTitle: 'No claimed challenges',
+    emptyDescription: "You haven't claimed any challenges yet",
+  },
+  {
+    id: 'pending',
+    label: 'Pending Review',
+    adminOnly: true,
+    matches: (data) => data.submitted && !data.grade,
+    emptyTitle: 'No challenges pending review',
+    emptyDescription: null,
+  },
+]
+
+// ============================================================================
+// Writes
+// ============================================================================
+
+/** Every challenge write; each needs a signed-in user and reports its own failure. */
+function useChallengeWrites(userId: string | undefined) {
+  const toast = useToast()
+  const { create, put } = useMutations<Challenge>('challenges')
+
+  const attempt = async (title: string, write: (userId: string) => Promise<unknown>) => {
+    if (!userId) return
+    try {
+      await write(userId)
+    } catch (err) {
+      toast.error(title, err instanceof Error ? err.message : undefined)
+    }
+  }
+
+  return {
+    create: (title: string, description: string, difficulty: Difficulty) =>
+      attempt('Challenge not created', (createdById) =>
+        create({
+          title,
+          description,
+          difficulty,
+          points: DIFFICULTY_CONFIG[difficulty].points,
+          submitted: false,
+          createdById,
+        }),
+      ),
+    claim: (challenge: ChallengeRecord) =>
+      attempt('Challenge not claimed', (claimedById) => put(challenge.recordId, { ...challenge.data, claimedById })),
+    unclaim: (challenge: ChallengeRecord) =>
+      attempt('Challenge not released', () =>
+        put(challenge.recordId, {
+          ...challenge.data,
+          // Empty strings are normalized to SQL NULL by the record writer. The
+          // read model omits null database fields, so this also keeps Challenge's
+          // optional-string shape honest.
+          claimedById: '',
+        }),
+      ),
+    submit: (challenge: ChallengeRecord, url: string, notes: string) =>
+      attempt('Submission not saved', () =>
+        put(challenge.recordId, {
+          ...challenge.data,
+          submitted: true,
+          submissionUrl: url,
+          submissionNotes: notes,
+        }),
+      ),
+    grade: (challenge: ChallengeRecord, grade: Grade, feedback: string) =>
+      attempt('Grade not saved', (gradedById) =>
+        put(challenge.recordId, {
+          ...challenge.data,
+          grade,
+          feedback: feedback || undefined,
+          gradedById,
+        }),
+      ),
+  }
 }
 
 // ============================================================================
@@ -399,97 +525,29 @@ function ChallengeCard({
 export default function TasksPage({ className }: TasksPageProps) {
   const { user } = useUser()
   const { users } = useUsers()
-  const userRole = (user?.role ?? ROLES.VIEWER) as Role
-  const isAdmin = user?.role === 'admin'
-  const canCreate = userRole === ROLES.MEMBER || isAdmin
+  const isAdmin = user?.role === ROLES.ADMIN
+  const isMember = user?.role === ROLES.MEMBER
+  const canCreate = isMember || isAdmin
 
   const [showCreateModal, setShowCreateModal] = useState(false)
-  const [submitChallenge, setSubmitChallenge] = useState<{ recordId: string; data: Challenge } | null>(null)
-  const [gradeChallenge, setGradeChallenge] = useState<{ recordId: string; data: Challenge } | null>(null)
-  const [filter, setFilter] = useState<'all' | 'available' | 'mine' | 'pending'>('all')
+  const [submitChallenge, setSubmitChallenge] = useState<ChallengeRecord | null>(null)
+  const [gradeChallenge, setGradeChallenge] = useState<ChallengeRecord | null>(null)
+  const [filterId, setFilterId] = useState<FilterId>('all')
+  const filter = FILTERS.find((f) => f.id === filterId) ?? FILTERS[0]
 
-  // Query all challenges
   const { records: challenges, status } = useQuery<Challenge>('challenges', {
     orderBy: 'createdAt',
     orderDir: 'desc',
   })
+  const writes = useChallengeWrites(user?.id)
 
-  const { create, put } = useMutations<Challenge>('challenges')
+  const userNames = useMemo(() => new Map(users.map((u) => [u.id, u.name])), [users])
+  const getUserName = (userId: string) => userNames.get(userId) ?? 'Unknown'
 
-  // Get user name helper
-  const getUserName = (userId: string) => {
-    const u = users.find(usr => usr.id === userId)
-    return u?.name ?? 'Unknown'
-  }
-
-  // Filter challenges
-  const filteredChallenges = useMemo(() => {
-    return challenges.filter(c => {
-      switch (filter) {
-        case 'available':
-          return !c.data.claimedById
-        case 'mine':
-          return c.data.claimedById === user?.id
-        case 'pending':
-          return c.data.submitted && !c.data.grade
-        default:
-          return true
-      }
-    })
-  }, [challenges, filter, user?.id])
-
-  // Handlers
-  const handleCreate = async (title: string, description: string, difficulty: Difficulty) => {
-    await create({
-      title,
-      description,
-      difficulty,
-      points: DIFFICULTY_CONFIG[difficulty].points,
-      submitted: false,
-      createdById: user!.id,
-    })
-  }
-
-  const handleClaim = async (challenge: { recordId: string; data: Challenge }) => {
-    await put(challenge.recordId, {
-      ...challenge.data,
-      claimedById: user!.id,
-    })
-  }
-
-  const handleUnclaim = async (challenge: { recordId: string; data: Challenge }) => {
-    await put(challenge.recordId, {
-      ...challenge.data,
-      // Empty strings are normalized to SQL NULL by the record writer. The
-      // read model omits null database fields, so this also keeps Challenge's
-      // optional-string shape honest.
-      claimedById: '',
-    })
-  }
-
-  const handleSubmit = async (url: string, notes: string) => {
-    if (!submitChallenge) return
-    await put(submitChallenge.recordId, {
-      ...submitChallenge.data,
-      submitted: true,
-      submissionUrl: url,
-      submissionNotes: notes,
-    })
-    setSubmitChallenge(null)
-  }
-
-  const handleGrade = async (grade: Grade, feedback: string) => {
-    if (!gradeChallenge) return
-    await put(gradeChallenge.recordId, {
-      ...gradeChallenge.data,
-      grade,
-      feedback: feedback || undefined,
-      gradedById: user!.id,
-    })
-    setGradeChallenge(null)
-  }
-
-  const isLoading = status === 'loading'
+  const filteredChallenges = useMemo(
+    () => challenges.filter((c) => filter.matches(c.data, user?.id)),
+    [challenges, filter, user?.id],
+  )
 
   return (
     <div className={`h-full bg-background overflow-y-auto ${className ?? ''}`}>
@@ -506,9 +564,7 @@ export default function TasksPage({ className }: TasksPageProps) {
 
             {canCreate && (
               <Button onClick={() => setShowCreateModal(true)}>
-                <svg className="w-4 h-4 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                </svg>
+                <Plus className="w-4 h-4 mr-2" aria-hidden />
                 New Challenge
               </Button>
             )}
@@ -516,17 +572,19 @@ export default function TasksPage({ className }: TasksPageProps) {
 
           {/* Filters */}
           <div className="flex gap-1 mt-4">
-            {(['all', 'available', 'mine', ...(isAdmin ? ['pending'] as const : [])] as const).map(f => (
+            {FILTERS.filter((f) => !f.adminOnly || isAdmin).map((f) => (
               <button
-                key={f}
-                onClick={() => setFilter(f as 'all' | 'available' | 'mine' | 'pending')}
+                key={f.id}
+                type="button"
+                onClick={() => setFilterId(f.id)}
+                aria-pressed={filterId === f.id}
                 className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors border ${
-                  filter === f
+                  filterId === f.id
                     ? 'bg-primary/20 text-primary border-primary/30'
                     : 'text-muted-foreground hover:text-foreground hover:bg-muted/60 border-transparent'
                 }`}
               >
-                {f === 'all' ? 'All' : f === 'available' ? 'Available' : f === 'mine' ? 'My Claims' : 'Pending Review'}
+                {f.label}
               </button>
             ))}
           </div>
@@ -535,39 +593,31 @@ export default function TasksPage({ className }: TasksPageProps) {
 
       {/* Content */}
       <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {isLoading ? (
+        {status === 'loading' ? (
           <div className="flex items-center justify-center py-16">
             <div className="w-8 h-8 border-2 border-primary/20 border-t-primary rounded-full animate-spin" />
           </div>
         ) : filteredChallenges.length === 0 ? (
           <EmptyState
-            title={filter === 'all' ? 'No challenges yet' : `No ${filter} challenges`}
+            title={filter.emptyTitle}
             description={
-              filter === 'available'
-                ? 'All challenges have been claimed'
-                : filter === 'mine'
-                  ? "You haven't claimed any challenges yet"
-                  : canCreate
-                    ? 'Create the first challenge to get started'
-                    : 'No challenges have been created yet'
+              filter.emptyDescription ??
+              (canCreate ? 'Create the first challenge to get started' : 'No challenges have been created yet')
             }
-            icon={
-              <svg className="w-12 h-12" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
-              </svg>
-            }
+            icon={<ClipboardCheck className="w-12 h-12" strokeWidth={1.5} aria-hidden />}
           />
         ) : (
           <div className="grid gap-4 sm:grid-cols-2">
-            {filteredChallenges.map(challenge => (
+            {filteredChallenges.map((challenge) => (
               <ChallengeCard
                 key={challenge.recordId}
                 challenge={challenge}
                 currentUserId={user?.id}
+                canClaim={isMember}
                 isAdmin={isAdmin}
                 getUserName={getUserName}
-                onClaim={() => handleClaim(challenge)}
-                onUnclaim={() => handleUnclaim(challenge)}
+                onClaim={() => void writes.claim(challenge)}
+                onUnclaim={() => void writes.unclaim(challenge)}
                 onSubmit={() => setSubmitChallenge(challenge)}
                 onGrade={() => setGradeChallenge(challenge)}
               />
@@ -580,20 +630,24 @@ export default function TasksPage({ className }: TasksPageProps) {
       <CreateChallengeModal
         isOpen={showCreateModal}
         onClose={() => setShowCreateModal(false)}
-        onCreate={handleCreate}
+        onCreate={(title, description, difficulty) => void writes.create(title, description, difficulty)}
       />
 
       <SubmitModal
         isOpen={!!submitChallenge}
         onClose={() => setSubmitChallenge(null)}
-        onSubmit={handleSubmit}
+        onSubmit={(url, notes) => {
+          if (submitChallenge) void writes.submit(submitChallenge, url, notes)
+        }}
         challenge={submitChallenge}
       />
 
       <GradeModal
         isOpen={!!gradeChallenge}
         onClose={() => setGradeChallenge(null)}
-        onGrade={handleGrade}
+        onGrade={(grade, feedback) => {
+          if (gradeChallenge) void writes.grade(gradeChallenge, grade, feedback)
+        }}
         challenge={gradeChallenge}
       />
     </div>

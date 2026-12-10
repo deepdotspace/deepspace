@@ -14,6 +14,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { getAuthToken } from '../../auth'
+import { createAppHold, withAppWaitFlag } from '../../platform/app-availability'
 import { MSG } from '@/shared/protocol/constants'
 import {
   clientBuild,
@@ -112,6 +113,8 @@ export function useCronMonitor(roomId: string): UseCronMonitorResult {
     let ws: WebSocket | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let alive = true
+    // Held by the dispatcher while the app is paused (platform/app-availability.ts).
+    const hold = createAppHold()
 
     const drainPending = (result: CronMutationResult) => {
       for (const resolve of pendingRef.current.values()) resolve(result)
@@ -120,12 +123,14 @@ export function useCronMonitor(roomId: string): UseCronMonitorResult {
 
     const connect = async () => {
       if (!alive) return
+      hold.stopWaiting()
 
       const token = await getAuthToken()
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const baseUrl = `${protocol}//${window.location.host}`
       const url = new URL(`/ws/cron/${encodeURIComponent(roomId)}`, baseUrl)
       if (token) url.searchParams.set('token', token)
+      withAppWaitFlag(url)
 
       ws = new WebSocket(url.toString())
       wsRef.current = ws
@@ -133,6 +138,11 @@ export function useCronMonitor(roomId: string): UseCronMonitorResult {
       ws.onopen = () => setConnected(true)
 
       ws.onmessage = (event) => {
+        if (hold.frame(event.data, (code) => ws?.close(code))) {
+          wsRef.current = null
+          setConnected(false)
+          return
+        }
         dispatch<ServerMessage>(event.data, {
           [MSG.AUTH]: (p) => {
             setCanWrite(p.canWrite)
@@ -163,7 +173,7 @@ export function useCronMonitor(roomId: string): UseCronMonitorResult {
         })
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event?: CloseEvent) => {
         wsRef.current = null
         setConnected(false)
         // Reset to the safe default so a reconnect with a degraded role
@@ -171,7 +181,10 @@ export function useCronMonitor(roomId: string): UseCronMonitorResult {
         // new AUTH frame lands. See useCanvas onclose for the rationale.
         setCanWrite(false)
         drainPending({ ok: false, reason: 'not_connected' })
-        if (alive) reconnectTimer = setTimeout(connect, 1000)
+        const after = hold.closed(event)
+        if (!alive) return
+        if (after === 'wait') hold.wait(() => void connect())
+        else reconnectTimer = setTimeout(connect, after === 'now' ? 0 : 1000)
       }
 
       ws.onerror = () => ws?.close()
@@ -182,6 +195,7 @@ export function useCronMonitor(roomId: string): UseCronMonitorResult {
     return () => {
       alive = false
       if (reconnectTimer) clearTimeout(reconnectTimer)
+      hold.end()
       drainPending({ ok: false, reason: 'not_connected' })
       ws?.close()
       wsRef.current = null

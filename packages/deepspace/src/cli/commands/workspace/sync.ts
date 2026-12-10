@@ -15,12 +15,14 @@ import {
 } from './analysis'
 import {
   APP_ARG,
+  assertCheckoutUnlessFinished,
   assertExplicitWorkspaceId,
-  assertSelectedWorkspaceCheckout,
+  dropWorkspaceAction,
   inferWorkspaceId,
   pushWorkspaceRef,
   resolveTarget,
   workspaceNotActiveRefusal,
+  type Target,
 } from './runtime'
 
 export const syncWorkspaceCommand = defineDeepspaceCommand({
@@ -40,95 +42,47 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
   async run({ args }) {
     const workspaceArg = typeof args.workspace === 'string' ? args.workspace : undefined
     assertExplicitWorkspaceId(workspaceArg)
-    const spinner = args.json ? null : createSpinner()
-    spinner?.start('Preparing workspace sync…')
-    const { appDir, appId, token, api } = await resolveTarget(
-      typeof args.app === 'string' ? args.app : undefined,
-    )
+    const spinner = createSpinner({ quiet: Boolean(args.json) })
+    spinner.start('Preparing workspace sync…')
+    const target = await resolveTarget(typeof args.app === 'string' ? args.app : undefined)
+    const { appDir, appId, token, api } = target
     const id = inferWorkspaceId(appDir, workspaceArg)
-    // A FINISHED workspace outranks a checkout mismatch — the mismatch's
-    // attach action refuses on a finished workspace, so it would be a dead
-    // end (same precedence land applies). Guarded read: the mismatch is a
-    // purely local determination, and a network blip must surface it.
-    try {
-      assertSelectedWorkspaceCheckout(appDir, id, ['deepspace', 'workspace', 'sync'])
-    } catch (mismatch) {
-      const current = await api
-        .getWorkspace(id)
-        .then((r) => r.view)
-        .catch(() => null)
-      if (current && current.workspace.status !== 'active') {
-        spinner?.stop('Workspace finished.')
-        throw workspaceNotActiveRefusal(id, current.workspace.status, {
-          cwd: appDir,
-          argv: ['deepspace', 'workspace', 'drop', id, '--app', appId],
-        })
-      }
-      throw mismatch
-    }
+    await assertCheckoutUnlessFinished(target, id, ['deepspace', 'workspace', 'sync'], () =>
+      spinner.stop('Workspace finished.'),
+    )
     const headOid = resolveCommit(appDir, 'HEAD')
     if (!headOid) {
       throw new Refusal('The workspace has no commits yet — commit first, then sync.', 'no_commits')
     }
 
-    spinner?.message(`Syncing ${id}…`)
+    spinner.message(`Syncing ${id}…`)
     const [{ view: before }, refs] = await Promise.all([
       api.getWorkspace(id),
       api.getRefs().catch(() => null),
     ])
     if (before.workspace.status !== 'active') {
-      spinner?.stop('Workspace finished.')
+      spinner.stop('Workspace finished.')
       // Routed to `drop`, the one verb that resolves a leftover checkout —
       // "create a new workspace" is not a step this state admits.
-      throw workspaceNotActiveRefusal(id, before.workspace.status, {
-        cwd: appDir,
-        argv: ['deepspace', 'workspace', 'drop', id, '--app', appId],
-      })
+      throw workspaceNotActiveRefusal(id, before.workspace.status, dropWorkspaceAction(target, id))
     }
     // The divergence refusal below hands back `git pull --no-rebase`, which
     // needs an identity to write the merge commit — hence the token.
     ensureSpaceRemote(appDir, appId, undefined, token)
     pushWorkspaceRef(appDir, token, before.workspace.ref, headOid, before.tipOid)
 
-    // Keep advisory overlap math current without turning a transient fetch into a sync failure.
-    try {
-      fetchTrunk(appDir, token, refs?.head ?? null)
-    } catch {
-      // localTrunkOid can use the existing tracking ref.
-    }
-
-    const trunkOid = localTrunkOid(appDir, refs)
-    const line = lineChangedPaths(appDir, before.workspace.baseOid, headOid, trunkOid)
-    const changedPaths = line?.paths
-    const trunkOverlap = line ? trunkOverlapPaths(appDir, line.diffBase, trunkOid, line.paths) : []
-    const overlaps =
-      changedPaths && changedPaths.length > 0
-        ? overlapsWith(changedPaths, await loadWorkspaceLines(appDir, token, api, trunkOid), id)
-        : []
-
+    const { changedPaths, trunkOverlap, overlaps } = await syncOverlaps(target, id, {
+      baseOid: before.workspace.baseOid,
+      headOid,
+      trunkHead: refs?.head ?? null,
+      refs,
+    })
     const upToDate = headOid === before.tipOid
     const view = upToDate ? before : (await api.syncWorkspace(id, { headOid })).view
     const dirty = statusFiles(appDir)
-    spinner?.stop(
-      upToDate
-        ? `Already synced — ${id} is up to date at ${headOid.slice(0, 10)}${dirty.length > 0 ? ` (${dirty.length} uncommitted file(s) remain unpublished)` : ''}.`
-        : changedPaths !== undefined
-          ? `Synced ${id} → ${headOid.slice(0, 10)} (${changedPaths.length} ${changedPaths.length === 1 ? 'file' : 'files'} vs base).`
-          : `Synced ${id} → ${headOid.slice(0, 10)} (base not present locally — no overlap report).`,
-    )
+    spinner.stop(syncStopLine(id, headOid, { upToDate, dirty, changedPaths }))
     printOverlaps(overlaps, args.json)
-    if (!args.json && trunkOverlap.length > 0) {
-      p.log.warn(
-        `Trunk already changed ${trunkOverlap.length} file(s) you also touch — landed work you haven't merged: ` +
-          `${trunkOverlap.slice(0, 5).join(', ')}${trunkOverlap.length > 5 ? ` (+${trunkOverlap.length - 5} more)` : ''}. ` +
-          `Merge trunk before landing (\`deepspace workspace status\` shows the full picture).`,
-      )
-    }
-    if (!args.json && dirty.length > 0) {
-      p.log.warn(
-        `${dirty.length} uncommitted ${dirty.length === 1 ? 'file' : 'files'} NOT synced — commit them to this workspace branch (WIP commits are fine — they land with the merge).`,
-      )
-    }
+    if (!args.json) reportSyncWarnings(trunkOverlap, dirty)
     return {
       data: {
         status: upToDate ? 'up_to_date' : 'synced',
@@ -143,3 +97,59 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
     }
   },
 })
+
+/**
+ * Advisory overlap math, kept current without turning a transient fetch into
+ * a sync failure (the local trunk tracking ref still answers). `changedPaths`
+ * is undefined when the base is not present locally.
+ */
+async function syncOverlaps(
+  { appDir, token, api }: Target,
+  id: string,
+  line: { baseOid: string; headOid: string; trunkHead: string | null; refs: Parameters<typeof localTrunkOid>[1] },
+) {
+  try {
+    fetchTrunk(appDir, token, line.trunkHead)
+  } catch {
+    // localTrunkOid can use the existing tracking ref.
+  }
+  const trunkOid = localTrunkOid(appDir, line.refs)
+  const changed = lineChangedPaths(appDir, line.baseOid, line.headOid, trunkOid)
+  const changedPaths = changed?.paths
+  const trunkOverlap = changed ? trunkOverlapPaths(appDir, changed.diffBase, trunkOid, changed.paths) : []
+  const overlaps =
+    changedPaths && changedPaths.length > 0
+      ? overlapsWith(changedPaths, await loadWorkspaceLines(appDir, token, api, trunkOid), id)
+      : []
+  return { changedPaths, trunkOverlap, overlaps }
+}
+
+function syncStopLine(
+  id: string,
+  headOid: string,
+  { upToDate, dirty, changedPaths }: { upToDate: boolean; dirty: string[]; changedPaths: string[] | undefined },
+): string {
+  if (upToDate) {
+    const unpublished = dirty.length > 0 ? ` (${dirty.length} uncommitted file(s) remain unpublished)` : ''
+    return `Already synced — ${id} is up to date at ${headOid.slice(0, 10)}${unpublished}.`
+  }
+  if (changedPaths === undefined) {
+    return `Synced ${id} → ${headOid.slice(0, 10)} (base not present locally — no overlap report).`
+  }
+  return `Synced ${id} → ${headOid.slice(0, 10)} (${changedPaths.length} ${changedPaths.length === 1 ? 'file' : 'files'} vs base).`
+}
+
+function reportSyncWarnings(trunkOverlap: string[], dirty: string[]): void {
+  if (trunkOverlap.length > 0) {
+    p.log.warn(
+      `Trunk already changed ${trunkOverlap.length} file(s) you also touch — landed work you haven't merged: ` +
+        `${trunkOverlap.slice(0, 5).join(', ')}${trunkOverlap.length > 5 ? ` (+${trunkOverlap.length - 5} more)` : ''}. ` +
+        `Merge trunk before landing (\`deepspace workspace status\` shows the full picture).`,
+    )
+  }
+  if (dirty.length > 0) {
+    p.log.warn(
+      `${dirty.length} uncommitted ${dirty.length === 1 ? 'file' : 'files'} NOT synced — commit them to this workspace branch (WIP commits are fine — they land with the merge).`,
+    )
+  }
+}

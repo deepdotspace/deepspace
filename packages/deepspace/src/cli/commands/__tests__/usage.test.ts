@@ -7,6 +7,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { formatCredits, formatUsd, renderSummary, type UsageSummary } from '../usage'
+import { formatOwedCredits } from '../../lib/cli-format'
 
 const emptyBucket = { allocation: 0, used: 0, remaining: 0 }
 
@@ -53,6 +54,20 @@ describe('formatCredits', () => {
   it('rounds and adds thousands separators at 10 and above', () => {
     expect(formatCredits(442.3)).toBe('442')
     expect(formatCredits(4250)).toBe('4,250')
+  })
+})
+
+describe('formatOwedCredits', () => {
+  it('rounds up to the cent, so adding the amount shown clears the debt', () => {
+    expect(formatOwedCredits(12.371)).toBe('12.38')
+    expect(formatOwedCredits(0.001)).toBe('0.01')
+    expect(formatOwedCredits(1250.4)).toBe('1,250.4')
+    expect(formatOwedCredits(7)).toBe('7')
+  })
+
+  it('does not round a float-noise amount up a cent', () => {
+    expect(formatOwedCredits(0.1 + 0.2)).toBe('0.3')
+    expect(formatOwedCredits(12.370000000000001)).toBe('12.37')
   })
 })
 
@@ -148,5 +163,37 @@ describe('renderSummary', () => {
     const out = renderSummary(makeSummary({ usageByIntegration: [] }))
     expect(out).toContain('No integration usage in the last 30 days.')
     expect(out).not.toContain('INTEGRATION')
+  })
+})
+
+describe('renderSummary while the account owes', () => {
+  it('shows what is owed and when the apps pause', () => {
+    const out = renderSummary({
+      ...makeSummary(),
+      balance: -42.5,
+      owed: 42.5,
+      pausesAt: '2026-12-04T20:44:00.000Z',
+    })
+    expect(out).toContain('Owed:     42.5 credits')
+    expect(out).toContain(
+      'Pauses:   your apps will pause at Dec 4, 2026, 8:44 PM UTC unless you add credits',
+    )
+  })
+
+  it('shows the amount owed alone once the grace period is over', () => {
+    const out = renderSummary({ ...makeSummary(), owed: 3, pausesAt: null })
+    expect(out).toContain('Owed:     3 credits')
+    expect(out).not.toContain('Pauses:')
+  })
+
+  it('adds nothing when nothing is owed, or the server predates the fields', () => {
+    for (const summary of [
+      { ...makeSummary(), balance: 10, owed: 0, pausesAt: null },
+      makeSummary(),
+    ]) {
+      const out = renderSummary(summary)
+      expect(out).not.toContain('Owed:')
+      expect(out).not.toContain('Pauses:')
+    }
   })
 })

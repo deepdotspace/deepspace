@@ -40,11 +40,13 @@ export interface AppSourceState {
   registeredHost?: string | null
   /**
    * Present only when the caller is NOT the app's owner: whether the live
-   * version carries the APP_OWNER_JWT an on-behalf deploy has to inherit.
-   * Absent when the platform could not determine it (or predates the field) —
-   * treat absence as unknown and let the commit-time guard answer.
+   * version carries the APP_OWNER_JWT an on-behalf deploy has to inherit
+   * (`ownerJwtLive`, absent when the platform could not determine it), and
+   * whether a credentials rotation revoked that token since the owner last
+   * deployed (`ownerTokenRevoked`). Treat absence as unknown and let the
+   * commit-time guard answer.
    */
-  onBehalf?: { ownerJwtLive: boolean }
+  onBehalf?: { ownerJwtLive?: boolean; ownerTokenRevoked?: boolean }
 }
 
 export async function getAppSource(

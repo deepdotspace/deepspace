@@ -10,6 +10,7 @@ import {
 } from 'node:fs'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { shQuote } from '../../lib/cli-format'
+import { Refusal } from '../../lib/command'
 import { runGit } from '../../lib/git/process'
 import {
   addWorktreeNewBranch,
@@ -118,14 +119,24 @@ export function appDirInWorktree(appDir: string, worktreeRoot: string): string {
   return appRelative ? join(worktreeRoot, appRelative) : worktreeRoot
 }
 
+/** A workspace's local checkout: where it lives, the branch it holds, and whose it is. */
+export interface WorkspaceWorktree {
+  root: string
+  branch: string
+  workspaceId: string
+}
+
+interface WorktreeSetupOptions {
+  /** Injected by tests to fail the ownership marker write. */
+  markManaged?: (worktreeRoot: string, workspaceId: string) => boolean
+}
+
 /** Create a local workspace checkout and apply its standard local setup. */
 export function materializeWorkspaceWorktree(
   appDir: string,
-  worktreeRoot: string,
-  branch: string,
+  { root: worktreeRoot, branch, workspaceId }: WorkspaceWorktree,
   startPoint: string,
-  workspaceId: string,
-  options: { markManaged?: (worktreeRoot: string, workspaceId: string) => boolean } = {},
+  options: WorktreeSetupOptions = {},
 ): void {
   const createdOid = resolveCommit(appDir, startPoint)
   if (!createdOid) throw new Error(`Could not resolve workspace start point ${startPoint}`)
@@ -151,10 +162,8 @@ export function materializeWorkspaceWorktree(
  *  or null on success. */
 export function rematerializeWorkspaceWorktree(
   appDir: string,
-  worktreeRoot: string,
-  branch: string,
-  workspaceId: string,
-  options: { markManaged?: (worktreeRoot: string, workspaceId: string) => boolean } = {},
+  { root: worktreeRoot, branch, workspaceId }: WorkspaceWorktree,
+  options: WorktreeSetupOptions = {},
 ): string | null {
   const added = runGit(appDir, ['worktree', 'add', worktreeRoot, branch], { allowFail: true })
   if (added.status !== 0) {
@@ -319,7 +328,6 @@ export function cleanupWorkspaceLocal(
 ): CleanupOutcome {
   const inspection = inspectWorkspaceCleanup(appDir, id)
   const { branch } = inspection
-  const expectedBranchOid = options.expectedBranchOid ?? inspection.branchOid
   const out: CleanupOutcome = {
     worktreeRemoved: null,
     worktreeRetained: null,
@@ -331,101 +339,123 @@ export function cleanupWorkspaceLocal(
     out.worktreeRetained = inspection.checkout.dir
     return out
   }
+  const expectedBranchOid = options.expectedBranchOid ?? inspection.branchOid
   try {
     const worktrees = listWorktrees(appDir)
     const mainDir = worktrees[0]?.path ?? repoToplevel(appDir)
     const linked = worktrees.find((worktree, index) => index > 0 && worktree.branch === branch)
-    if (linked) {
-      out.worktreeDir = linked.path
-      if (!isManagedWorkspaceWorktree(linked.path, id)) {
-        out.worktreeRetained = linked.path
-        return out
-      }
-      let inside = false
-      try {
-        inside = realpathSync(repoToplevel(appDir)) === realpathSync(linked.path)
-      } catch {
-        inside = false
-      }
-      if (inside) {
-        process.chdir(mainDir)
-        out.mainDir = mainDir
-      }
-      const remove = runGit(mainDir, ['worktree', 'remove', linked.path], { allowFail: true })
-      if (remove.status !== 0) {
-        const reason = remove.stderr.toString('utf-8').trim() || 'unknown git error'
-        // A non-zero exit does NOT mean nothing happened. git's remove_worktree()
-        // calls delete_git_dir() even when the recursive delete failed, so the
-        // worktree can end up deregistered — `.git/worktrees/<name>` and the
-        // checkout's `.git` link both gone — with its files still on disk. Most
-        // common on Windows, where one locked file (a running dev server) blocks
-        // deletion, but reachable on POSIX too (a root-owned file inside the
-        // worktree, a nested mountpoint, an NFS silly-rename). Re-check what
-        // actually remains instead of assuming the removal was refused up front.
-        const registered = listWorktrees(mainDir)
-        // THREE states, not two. listWorktrees returns [] on ANY non-zero git
-        // exit, so an empty list means the probe FAILED, not that the worktree
-        // is gone — the primary worktree is always listed otherwise. Treat
-        // unknown as still-registered: refusing is recoverable, while deleting
-        // a branch out from under a live checkout is not.
-        const stillRegistered =
-          registered.length === 0 ||
-          registered.some((worktree, index) => index > 0 && worktree.path === linked.path)
-        if (stillRegistered) {
-          out.error = `git worktree remove ${linked.path} failed: ${reason}`
-          return out
-        }
-        // The worktree is gone as far as Git is concerned; only file deletion
-        // failed. Clear any half-deleted admin data, then finish the teardown
-        // so the branch does not leak.
-        runGit(mainDir, ['worktree', 'prune'], { allowFail: true })
-        out.worktreeDir = null
-        const leftover = existsSync(linked.path)
-        if (leftover) out.leftoverDir = linked.path
-        // Nothing left on disk either — the removal effectively completed.
-        else out.worktreeRemoved = linked.path
-        // Delete the branch BEFORE composing our own message. deleteWsBranch
-        // reports its failures with `out.error ??=`, so an error set here first
-        // would silently swallow a RETAINED branch — the exact leak this whole
-        // change exists to stop.
-        deleteWsBranch(mainDir, branch, expectedBranchOid, out)
-        if (leftover) {
-          const branchProblem = out.error
-          // Deliberately short, and states only what was checked: the worktree
-          // IS gone from git, the files ARE still there, and `reason` is git's
-          // own words. The path lives in `leftoverDir` (and in git's reason) —
-          // repeating it here is what made this message unreadable.
-          out.error =
-            `git removed the worktree but could not delete its files (${reason})` +
-            (branchProblem ? `. Also: ${branchProblem}` : '')
-        }
-        return out
-      }
-      out.worktreeRemoved = linked.path
-      out.worktreeDir = null
-      deleteWsBranch(mainDir, branch, expectedBranchOid, out)
-      return out
-    }
-    // No linked checkout in the LIST is not the same as none REGISTERED:
-    // listWorktrees drops entries whose directory is gone, so a hand-deleted
-    // worktree (`rm -rf`, a synced folder that vanished) lands here rather
-    // than in the removal arm above. Prune before the branch goes, or git
-    // keeps an administrative registration for a checkout that no longer
-    // exists, still holding a branch that no longer exists — a phantom that
-    // makes `git worktree list` lie and blocks re-creating the path later.
-    // Best-effort like every other repair on this path: a prune that fails
-    // leaves exactly the state we already had.
-    runGit(mainDir, ['worktree', 'prune'], { allowFail: true })
-    if (currentBranch(mainDir) === branch && !switchOffWsBranch(mainDir, trunkBranch)) {
-      out.error = `could not switch off ${branch} to delete it`
-      return out
-    }
-    deleteWsBranch(mainDir, branch, expectedBranchOid, out)
+    const cleanup: BranchCleanup = { mainDir, branch, expectedBranchOid, out }
+    if (linked) removeLinkedWorkspace(cleanup, { appDir, id, path: linked.path })
+    else removeUnlinkedBranch(cleanup, trunkBranch)
     return out
   } catch (err) {
     out.error = err instanceof Error ? err.message : String(err)
     return out
   }
+}
+
+/** One cleanup in progress: the main checkout, the branch, the tip it may delete, and the outcome so far. */
+interface BranchCleanup {
+  mainDir: string
+  branch: string
+  expectedBranchOid: string | null
+  out: CleanupOutcome
+}
+
+function removeLinkedWorkspace(cleanup: BranchCleanup, linked: { appDir: string; id: string; path: string }): void {
+  const { mainDir, out } = cleanup
+  out.worktreeDir = linked.path
+  if (!isManagedWorkspaceWorktree(linked.path, linked.id)) {
+    out.worktreeRetained = linked.path
+    return
+  }
+  // Standing inside the worktree being removed: step out first.
+  if (standingIn(linked.appDir, linked.path)) {
+    process.chdir(mainDir)
+    out.mainDir = mainDir
+  }
+  const remove = runGit(mainDir, ['worktree', 'remove', linked.path], { allowFail: true })
+  if (remove.status !== 0) {
+    afterFailedRemoval(cleanup, linked.path, remove.stderr.toString('utf-8').trim() || 'unknown git error')
+    return
+  }
+  out.worktreeRemoved = linked.path
+  out.worktreeDir = null
+  deleteWsBranch(mainDir, cleanup.branch, cleanup.expectedBranchOid, out)
+}
+
+/** Whether `appDir` is inside the worktree at `path`; false when either can't be resolved. */
+function standingIn(appDir: string, path: string): boolean {
+  try {
+    return realpathSync(repoToplevel(appDir)) === realpathSync(path)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * A non-zero exit does NOT mean nothing happened. git's remove_worktree()
+ * calls delete_git_dir() even when the recursive delete failed, so the
+ * worktree can end up deregistered — `.git/worktrees/<name>` and the
+ * checkout's `.git` link both gone — with its files still on disk. Most
+ * common on Windows, where one locked file (a running dev server) blocks
+ * deletion, but reachable on POSIX too (a root-owned file inside the
+ * worktree, a nested mountpoint, an NFS silly-rename). Re-check what actually
+ * remains instead of assuming the removal was refused up front.
+ */
+function afterFailedRemoval(cleanup: BranchCleanup, path: string, reason: string): void {
+  const { mainDir, out } = cleanup
+  const registered = listWorktrees(mainDir)
+  // THREE states, not two. listWorktrees returns [] on ANY non-zero git exit,
+  // so an empty list means the probe FAILED, not that the worktree is gone —
+  // the primary worktree is always listed otherwise. Treat unknown as
+  // still-registered: refusing is recoverable, while deleting a branch out
+  // from under a live checkout is not.
+  const stillRegistered =
+    registered.length === 0 || registered.some((worktree, index) => index > 0 && worktree.path === path)
+  if (stillRegistered) {
+    out.error = `git worktree remove ${path} failed: ${reason}`
+    return
+  }
+  // The worktree is gone as far as Git is concerned; only file deletion
+  // failed. Clear any half-deleted admin data, then finish the teardown so the
+  // branch does not leak.
+  runGit(mainDir, ['worktree', 'prune'], { allowFail: true })
+  out.worktreeDir = null
+  const leftover = existsSync(path)
+  if (leftover) out.leftoverDir = path
+  // Nothing left on disk either — the removal effectively completed.
+  else out.worktreeRemoved = path
+  // Delete the branch BEFORE composing our own message. deleteWsBranch
+  // reports its failures with `out.error ??=`, so an error set here first
+  // would silently swallow a RETAINED branch.
+  deleteWsBranch(mainDir, cleanup.branch, cleanup.expectedBranchOid, out)
+  if (!leftover) return
+  const branchProblem = out.error
+  // Deliberately short, and states only what was checked: the worktree IS
+  // gone from git, the files ARE still there, and `reason` is git's own
+  // words. The path lives in `leftoverDir`.
+  out.error =
+    `git removed the worktree but could not delete its files (${reason})` +
+    (branchProblem ? `. Also: ${branchProblem}` : '')
+}
+
+/**
+ * No linked checkout in the LIST is not the same as none REGISTERED:
+ * listWorktrees drops entries whose directory is gone, so a hand-deleted
+ * worktree lands here. Prune before the branch goes, or git keeps an
+ * administrative registration for a checkout that no longer exists, still
+ * holding a branch that no longer exists. Best-effort like every other repair
+ * on this path.
+ */
+function removeUnlinkedBranch(cleanup: BranchCleanup, trunkBranch: string | null): void {
+  const { mainDir, branch, out } = cleanup
+  runGit(mainDir, ['worktree', 'prune'], { allowFail: true })
+  if (currentBranch(mainDir) === branch && !switchOffWsBranch(mainDir, trunkBranch)) {
+    out.error = `could not switch off ${branch} to delete it`
+    return
+  }
+  deleteWsBranch(mainDir, branch, cleanup.expectedBranchOid, out)
 }
 
 export function cleanupRefusalMessage(outcome: {
@@ -479,6 +509,19 @@ export function cleanupAction(outcome: {
   // deregistration from the current (main) checkout instead.
   if (outcome.leftoverDir) return { cwd: process.cwd(), argv: ['git', 'worktree', 'list'] }
   return { cwd: process.cwd(), argv: ['git', 'branch', '--list', outcome.branch] }
+}
+
+/** Cleanup that failed after the workspace operation succeeded: exit 2 with the one step left. */
+export function cleanupIncompleteRefusal(
+  outcome: CleanupOutcome & { error: string },
+  extra: Record<string, unknown>,
+): Refusal {
+  const { error, worktreeDir, leftoverDir, branch } = outcome
+  return new Refusal(cleanupRefusalMessage({ error, worktreeDir, leftoverDir, branch }), 'cleanup_incomplete', {
+    actionRequired: true,
+    action: cleanupAction({ worktreeDir, leftoverDir, branch }),
+    extra,
+  })
 }
 
 export function reportCleanupHuman(outcome: CleanupOutcome): void {

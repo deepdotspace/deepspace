@@ -6,6 +6,10 @@ page as Markdown by appending `.md`. The installed package types and CLI
 shell, and browser tools; no skill, plugin, connector, or session restart is
 required. Installing the optional skill is a separate explicit choice.
 
+Before building, skim `node_modules/deepspace/PITFALLS.md`: the cases that
+surprise people (cascade deletes, charged async jobs, writes right after page
+load, CSS layers, agent tool errors, scripted tests) and the pattern for each.
+
 ## About this project
 
 This is a **DeepSpace** app — a real-time collaborative app built on the

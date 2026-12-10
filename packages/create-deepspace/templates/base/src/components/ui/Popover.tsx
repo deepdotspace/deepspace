@@ -1,6 +1,6 @@
 import { Popover as PopoverPrimitive } from '@base-ui/react/popover'
 
-import { cn } from '@/lib/utils'
+import { cn, containClick } from '@/lib/utils'
 
 const Popover = PopoverPrimitive.Root
 const PopoverTrigger = PopoverPrimitive.Trigger
@@ -11,6 +11,8 @@ function PopoverContent({
   side = 'bottom',
   align = 'start',
   sideOffset = 6,
+  onClick,
+  onDoubleClick,
   ...props
 }: PopoverPrimitive.Popup.Props & {
   side?: 'top' | 'bottom' | 'left' | 'right'
@@ -23,10 +25,12 @@ function PopoverContent({
         <PopoverPrimitive.Popup
           data-slot="popover-content"
           className={cn(
-            'bg-popover text-popover-foreground z-50 origin-(--transform-origin) rounded-xl border border-border shadow-lg outline-none',
+            'bg-popover text-popover-foreground z-50 origin-(--transform-origin) rounded-xl border border-border shadow-lg focus-ring-none',
             'data-[open]:animate-in data-[closed]:animate-out data-[closed]:fade-out-0 data-[open]:fade-in-0 data-[closed]:zoom-out-95 data-[open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2',
             className,
           )}
+          onClick={containClick(onClick)}
+          onDoubleClick={containClick(onDoubleClick)}
           {...props}
         />
       </PopoverPrimitive.Positioner>

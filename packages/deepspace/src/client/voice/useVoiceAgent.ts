@@ -1,5 +1,9 @@
 /**
- * useVoiceAgent - managed browser voice on OpenAI Realtime, zero config.
+ * useVoiceAgent - managed browser voice on OpenAI Realtime.
+ *
+ * One line of setup: list the integration in the app's src/integrations.ts,
+ * `'openai-realtime': { billing: 'user' }` (each caller pays for their own
+ * minutes), or the app's integration proxy answers 404.
  *
  * The hook mints a credit-gated ephemeral token via our proxy
  * (`openai-realtime/create-session`), connects the browser to OpenAI over raw
@@ -81,6 +85,64 @@ interface RealtimeEvent {
       output_token_details?: RealtimeTokenDetails
     }
     output?: RealtimeOutputItem[]
+  }
+}
+
+type VoiceUsage = typeof ZERO_USAGE
+
+function parseRealtimeEvent(raw: unknown): RealtimeEvent | null {
+  if (typeof raw !== 'string') return null
+  try {
+    return JSON.parse(raw) as RealtimeEvent
+  } catch {
+    return null
+  }
+}
+
+/** The transcript text an event adds, and whose it is. */
+function transcriptDelta(ev: RealtimeEvent): { role: 'user' | 'assistant'; text: string } | null {
+  switch (ev.type) {
+    case 'response.output_audio_transcript.delta':
+    case 'response.audio_transcript.delta':
+      return { role: 'assistant', text: ev.delta ?? '' }
+    case 'conversation.item.input_audio_transcription.completed':
+      return { role: 'user', text: ev.transcript ?? '' }
+    default:
+      return null
+  }
+}
+
+/** The session's usage after one `response.done`. */
+function addResponseUsage(
+  total: VoiceUsage,
+  usage: NonNullable<RealtimeEvent['response']>['usage'],
+): VoiceUsage {
+  const input = usage?.input_token_details
+  const output = usage?.output_token_details
+  return {
+    inputAudioTokens: total.inputAudioTokens + (input?.audio_tokens ?? 0),
+    outputAudioTokens: total.outputAudioTokens + (output?.audio_tokens ?? 0),
+    inputTextTokens: total.inputTextTokens + (input?.text_tokens ?? 0),
+    outputTextTokens: total.outputTextTokens + (output?.text_tokens ?? 0),
+  }
+}
+
+/** The app's answer to a function call: null without a handler, `{ error }` when it throws. */
+async function runToolCall(
+  onToolCall: UseVoiceAgentOptions['onToolCall'],
+  item: RealtimeOutputItem,
+): Promise<unknown> {
+  if (!onToolCall || !item.name) return null
+  let args: unknown = {}
+  try {
+    args = item.arguments ? JSON.parse(item.arguments) : {}
+  } catch {
+    // Malformed arguments reach the handler as an empty object.
+  }
+  try {
+    return await onToolCall(item.name, args)
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) }
   }
 }
 
@@ -168,22 +230,8 @@ export function useVoiceAgent(options: UseVoiceAgentOptions = {}): UseVoiceAgent
   // Tool-call round-trip: run the dev's handler, send the output back, ask for the
   // next response. Event field names track the current Realtime API; adjust here
   // if OpenAI renames them.
-  const handleToolCall = useCallback(async (item: { name?: string; call_id?: string; arguments?: string }) => {
-    const onToolCall = optsRef.current.onToolCall
-    let output: unknown = null
-    if (onToolCall && item.name) {
-      let args: unknown = {}
-      try {
-        args = item.arguments ? JSON.parse(item.arguments) : {}
-      } catch {
-        args = {}
-      }
-      try {
-        output = await onToolCall(item.name, args)
-      } catch (e) {
-        output = { error: e instanceof Error ? e.message : String(e) }
-      }
-    }
+  const handleToolCall = useCallback(async (item: RealtimeOutputItem) => {
+    const output = await runToolCall(optsRef.current.onToolCall, item)
     const dc = dcRef.current
     if (!dc || dc.readyState !== 'open') return
     dc.send(
@@ -195,43 +243,21 @@ export function useVoiceAgent(options: UseVoiceAgentOptions = {}): UseVoiceAgent
     dc.send(JSON.stringify({ type: 'response.create' }))
   }, [])
 
+  // OpenAI Realtime events are a large, dynamic wire protocol with deeply
+  // nested optional fields; modeled as a loose record and read defensively.
   const handleEvent = useCallback(
     (raw: unknown) => {
-      if (typeof raw !== 'string') return
-      // OpenAI Realtime events are a large, dynamic wire protocol with deeply
-      // nested optional fields; model as a loose record and read fields defensively.
-      let ev: RealtimeEvent
-      try {
-        ev = JSON.parse(raw) as RealtimeEvent
-      } catch {
-        return
-      }
-      switch (ev.type) {
-        case 'response.output_audio_transcript.delta':
-        case 'response.audio_transcript.delta':
-          appendTranscript('assistant', ev.delta ?? '')
-          break
-        case 'conversation.item.input_audio_transcription.completed':
-          appendTranscript('user', ev.transcript ?? '')
-          break
-        case 'output_audio_buffer.started':
-          setIsAgentSpeaking(true)
-          break
-        case 'output_audio_buffer.stopped':
-          setIsAgentSpeaking(false)
-          break
-        case 'response.done': {
-          const u = ev.response?.usage
-          if (u) {
-            usageRef.current.inputAudioTokens += u.input_token_details?.audio_tokens ?? 0
-            usageRef.current.outputAudioTokens += u.output_token_details?.audio_tokens ?? 0
-            usageRef.current.inputTextTokens += u.input_token_details?.text_tokens ?? 0
-            usageRef.current.outputTextTokens += u.output_token_details?.text_tokens ?? 0
-          }
-          for (const item of ev.response?.output ?? []) {
-            if (item?.type === 'function_call') void handleToolCall(item)
-          }
-          break
+      const ev = parseRealtimeEvent(raw)
+      if (!ev) return
+      const delta = transcriptDelta(ev)
+      if (delta) {
+        appendTranscript(delta.role, delta.text)
+      } else if (ev.type === 'output_audio_buffer.started' || ev.type === 'output_audio_buffer.stopped') {
+        setIsAgentSpeaking(ev.type === 'output_audio_buffer.started')
+      } else if (ev.type === 'response.done') {
+        usageRef.current = addResponseUsage(usageRef.current, ev.response?.usage)
+        for (const item of ev.response?.output ?? []) {
+          if (item?.type === 'function_call') void handleToolCall(item)
         }
       }
     },

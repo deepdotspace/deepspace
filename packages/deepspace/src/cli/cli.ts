@@ -45,6 +45,8 @@ import screenshot from './commands/screenshot'
 import testAccounts from './commands/test-accounts'
 import deploy from './commands/deploy'
 import undeploy from './commands/undeploy'
+import rotateCredentials from './commands/rotate-credentials'
+import resume from './commands/resume'
 import whoami from './commands/whoami'
 import apps from './commands/apps'
 import logs from './commands/logs'
@@ -177,7 +179,7 @@ const app = defineCommand({
   meta: {
     name: 'app',
     description:
-      'The app itself: create, init, list, files, source, update, undeploy, transfer, collaborators, domain, usage',
+      'The app itself: create, init, list, files, source, update, undeploy, resume, transfer, collaborators, domain, usage, rotate-credentials',
   },
   subCommands: {
     create,
@@ -185,7 +187,9 @@ const app = defineCommand({
     list: rename(apps, 'list'),
     files: appFiles,
     undeploy,
+    resume,
     transfer,
+    'rotate-credentials': rotateCredentials,
     collaborators,
     domain,
     usage,

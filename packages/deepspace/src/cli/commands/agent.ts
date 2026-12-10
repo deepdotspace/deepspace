@@ -16,7 +16,7 @@ import {
   platformDomainForEnv,
   type DeepSpaceEnvironment,
 } from '../env'
-import { defineDeepspaceCommand, Refusal, type CommandResult } from '../lib/command'
+import { defineDeepspaceCommand, oneSpelling, Refusal, type CommandResult } from '../lib/command'
 import { APP_NAME_RULES } from '../../server/rooms/app-name'
 import { normalizeAgentTargetOrigin } from '../../server/agent-target'
 import { BodyTooLargeError, readBoundedBodyText } from '../../shared/bounded-body'
@@ -159,7 +159,10 @@ export async function resolveAgentInput(opts: {
   inputFile?: string
 }): Promise<unknown> {
   if (opts.input != null && opts.inputFile != null) {
-    throw new Refusal('Pass either --input or --input-file, not both.', 'conflicting_input_args')
+    throw new Refusal(
+      'Pass the input inline (--input or --body) or from a file (--input-file or --body-file), not both.',
+      'conflicting_input_args',
+    )
   }
   let raw = '{}'
   if (opts.input != null) {
@@ -338,21 +341,33 @@ function describeDetail(detail: Record<string, unknown>): string {
   return text.length > MAX_DETAIL_TEXT ? `${text.slice(0, MAX_DETAIL_TEXT)}…` : text
 }
 
+/**
+ * The app's refusal text, redacted, and its structured reason. An app's
+ * structured refusal reason (the admin console attaches one to any refused
+ * call — which of two 409s this is, or a 503's retry guidance) travels with
+ * the refusal, redacted like any app-controlled value. It goes into the human
+ * line as well as the `--json` envelope: agents read text, and every fact the
+ * envelope carries must appear in the sentence too (docs/platform/cli-contract.md).
+ */
+function serverRefusalText(
+  server: Record<string, unknown> | undefined,
+  tokens: string[],
+): { message: string; detail: { extra?: { detail: Record<string, unknown> } } } {
+  const baseMessage =
+    typeof server?.error === 'string' ? redact(server.error, tokens).slice(0, 500) : ''
+  const redactedDetail = isRecord(server?.detail) ? redactValue(server.detail, tokens) : undefined
+  if (!isRecord(redactedDetail)) return { message: baseMessage, detail: {} }
+  const detailText = describeDetail(redactedDetail)
+  return {
+    message: detailText ? `${baseMessage} ${detailText}`.trim() : baseMessage,
+    detail: { extra: { detail: redactedDetail } },
+  }
+}
+
 function httpRefusal(response: { status: number; body: unknown }, tokens: string[]): Refusal {
   const server = isRecord(response.body) ? response.body : undefined
   const code = safeServerCode(server?.code)
-  const baseMessage =
-    typeof server?.error === 'string' ? redact(server.error, tokens).slice(0, 500) : ''
-  // An app's structured refusal reason (the admin console attaches one to any
-  // refused call — which of two 409s this is, or a 503's retry guidance)
-  // travels with the refusal, redacted like any app-controlled value. It goes
-  // into the human line as well as the `--json` envelope: agents read text,
-  // and every fact the envelope carries must appear in the sentence too
-  // (docs/platform/cli-contract.md).
-  const redactedDetail = isRecord(server?.detail) ? redactValue(server.detail, tokens) : undefined
-  const detail = isRecord(redactedDetail) ? { extra: { detail: redactedDetail } } : {}
-  const detailText = isRecord(redactedDetail) ? describeDetail(redactedDetail) : ''
-  const message = detailText ? `${baseMessage} ${detailText}`.trim() : baseMessage
+  const { message, detail } = serverRefusalText(server, tokens)
   if (response.status === 403) {
     return new Refusal(
       message || 'You are not allowed to use this app agent.',
@@ -484,8 +499,11 @@ const invoke = defineDeepspaceCommand({
   args: {
     app: { type: 'positional', description: 'Canonical app name or URL', required: true },
     tool: { type: 'positional', description: 'Tool name', required: true },
-    input: { type: 'string', description: 'Inline JSON tool input' },
-    'input-file': { type: 'string', description: 'JSON input file (use - for stdin)' },
+    input: { type: 'string', alias: 'd', description: 'Inline JSON tool input' },
+    'input-file': { type: 'string', alias: 'f', description: 'JSON input file (use - for stdin)' },
+    // `integrations invoke` spells these --body and --body-file; accept them too.
+    body: { type: 'string', description: 'Same as --input' },
+    'body-file': { type: 'string', description: 'Same as --input-file' },
     timeout: {
       type: 'string',
       description: `Request timeout in milliseconds (default: ${DEFAULT_TIMEOUT_MS})`,
@@ -495,8 +513,8 @@ const invoke = defineDeepspaceCommand({
     return runAgentInvoke({
       app: args.app as string,
       tool: args.tool as string,
-      input: args.input as string | undefined,
-      inputFile: args['input-file'] as string | undefined,
+      input: oneSpelling(args, 'input', 'body'),
+      inputFile: oneSpelling(args, 'input-file', 'body-file'),
       timeout: args.timeout,
       json: args.json,
     })

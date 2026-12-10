@@ -22,11 +22,12 @@ export interface JwtVerifierConfig {
   /** Clock skew tolerance in milliseconds (default: 5000) */
   clockSkewMs?: number
   /**
-   * Machine credentials carry a `scope` claim (`app:<appId>` on an app's
-   * APP_OWNER_JWT, `agent` on agent credentials); sign-in sessions never do.
-   * A scoped token is refused unless this returns true for its scope, so a
-   * route that does not opt in cannot be called with an app's server
-   * credential as if it were the owner signed in.
+   * Which `scope` claims this verifier accepts. A token with a `scope` is a
+   * machine credential, not a person's session: the ten-year `APP_OWNER_JWT`
+   * (`app:<appId>`) baked into every deployed app, or an agent token
+   * (`agent`). Accepted as a session, a leaked app token would act as its
+   * owner everywhere, so by default every scoped token is refused and only
+   * routes built for one opt in.
    */
   acceptScope?: (scope: string) => boolean
 }
@@ -63,5 +64,9 @@ export interface VerifyOutcome {
   result: VerifyResult | null
   debug?: TokenDebugInfo
   error?: unknown
+  /** Set when the token is genuine but carries a `scope` this route does not
+   *  accept (see `acceptScope`), so the route can refuse it by name (403)
+   *  instead of as an invalid token (401). */
+  reason?: 'scope_not_accepted'
 }
 

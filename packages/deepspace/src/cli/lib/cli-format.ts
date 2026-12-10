@@ -75,3 +75,21 @@ export function displayLines(value: string): string {
     .map((line) => displayText(line))
     .join('\n')
 }
+
+/**
+ * Credits accrue in fractions (a small call can be 0.65 credits). Mirrors
+ * the dashboard's CreditsMeter formatting so both surfaces read the same.
+ */
+export function formatCredits(value: number): string {
+  if (value > 0 && value < 1) return '<1'
+  if (value < 10) return value.toFixed(1).replace(/\.0$/, '')
+  return Math.round(value).toLocaleString('en-US')
+}
+
+/**
+ * An amount owed, rounded up to the cent so adding the amount shown always
+ * clears the debt. Matches the pause emails (api-worker app-pausing-emails.ts).
+ */
+export function formatOwedCredits(owed: number): string {
+  return (Math.ceil(owed * 100 - 1e-6) / 100).toLocaleString('en-US', { maximumFractionDigits: 2 })
+}

@@ -55,26 +55,8 @@ describe('user role revocation', () => {
     }
     const schemaRegistry = new SchemaRegistry([usersSchema])
     ensureCollectionTable(sql, usersSchema)
-    await registerUser(
-      sql,
-      'admin',
-      'Admin',
-      'admin@example.test',
-      undefined,
-      true,
-      'member',
-      schemaRegistry,
-    )
-    await registerUser(
-      sql,
-      'target',
-      'Target',
-      'target@example.test',
-      undefined,
-      false,
-      'member',
-      schemaRegistry,
-    )
+    registerUser(sql, { userId: 'admin', name: 'Admin', email: 'admin@example.test', isAdmin: true, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'target', name: 'Target', email: 'target@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
     sql.exec(`UPDATE c_users SET col_privatenote = ? WHERE _row_id = ?`, 'private', 'target')
 
     const adminAttachment: ConnectionAttachment = {
@@ -169,26 +151,8 @@ describe('user list visibility', () => {
     }
     const schemaRegistry = new SchemaRegistry([usersSchema])
     ensureCollectionTable(sql, usersSchema)
-    await registerUser(
-      sql,
-      'admin',
-      'Admin',
-      'admin@example.test',
-      undefined,
-      true,
-      'member',
-      schemaRegistry,
-    )
-    await registerUser(
-      sql,
-      'member',
-      'Member',
-      'member@example.test',
-      'https://example.test/member.png',
-      false,
-      'member',
-      schemaRegistry,
-    )
+    registerUser(sql, { userId: 'admin', name: 'Admin', email: 'admin@example.test', isAdmin: true, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'member', name: 'Member', email: 'member@example.test', imageUrl: 'https://example.test/member.png', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
     sql.exec(`UPDATE c_users SET col_privatenote = ? WHERE _row_id = ?`, 'private', 'member')
 
     const send = vi.fn()
@@ -288,8 +252,8 @@ describe('user list visibility', () => {
     const sql = makeSql(db)
     const schemaRegistry = new SchemaRegistry([BASE_USERS_SCHEMA])
     ensureCollectionTable(sql, BASE_USERS_SCHEMA)
-    await registerUser(sql, 'alice', 'Alice', 'alice@example.test', undefined, false, 'member', schemaRegistry)
-    await registerUser(sql, 'bob', 'Bob', 'bob@example.test', 'https://example.test/bob.png', false, 'member', schemaRegistry)
+    registerUser(sql, { userId: 'alice', name: 'Alice', email: 'alice@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'bob', name: 'Bob', email: 'bob@example.test', imageUrl: 'https://example.test/bob.png', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
 
     const send = vi.fn()
     const ctx: UserContext = {
@@ -339,8 +303,8 @@ describe('user list visibility', () => {
     const sql = makeSql(db)
     const schemaRegistry = new SchemaRegistry([BASE_USERS_SCHEMA])
     ensureCollectionTable(sql, BASE_USERS_SCHEMA)
-    await registerUser(sql, 'alice', 'Alice', 'alice@example.test', undefined, false, 'member', schemaRegistry)
-    await registerUser(sql, 'bob', 'Bob', 'bob@example.test', undefined, false, 'member', schemaRegistry)
+    registerUser(sql, { userId: 'alice', name: 'Alice', email: 'alice@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'bob', name: 'Bob', email: 'bob@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
 
     const send = vi.fn()
     const ctx: UserContext = {
@@ -384,8 +348,8 @@ describe('user list visibility', () => {
     const sql = makeSql(db)
     const schemaRegistry = new SchemaRegistry([closed])
     ensureCollectionTable(sql, closed)
-    await registerUser(sql, 'alice', 'Alice', 'alice@example.test', undefined, false, 'member', schemaRegistry)
-    await registerUser(sql, 'root', 'Root', 'root@example.test', undefined, false, 'admin', schemaRegistry)
+    registerUser(sql, { userId: 'alice', name: 'Alice', email: 'alice@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'root', name: 'Root', email: 'root@example.test', isAdmin: false, defaultRole: 'admin' }, schemaRegistry)
 
     const send = vi.fn()
     const ctx: UserContext = {
@@ -428,8 +392,8 @@ describe('user list visibility', () => {
     const sql = makeSql(db)
     const schemaRegistry = new SchemaRegistry([scoped])
     ensureCollectionTable(sql, scoped)
-    await registerUser(sql, 'alice', 'Alice', 'alice@example.test', undefined, false, 'member', schemaRegistry)
-    await registerUser(sql, 'bob', 'Bob', 'bob@example.test', undefined, false, 'member', schemaRegistry)
+    registerUser(sql, { userId: 'alice', name: 'Alice', email: 'alice@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'bob', name: 'Bob', email: 'bob@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
 
     const send = vi.fn()
     const ctx: UserContext = {
@@ -465,8 +429,8 @@ describe('user list visibility', () => {
     const sql = makeSql(db)
     const schemaRegistry = new SchemaRegistry([BASE_USERS_SCHEMA])
     ensureCollectionTable(sql, BASE_USERS_SCHEMA)
-    await registerUser(sql, 'alice', 'Alice', 'alice@example.test', undefined, false, 'member', schemaRegistry)
-    await registerUser(sql, 'bob', 'Bob', 'bob@example.test', undefined, false, 'member', schemaRegistry)
+    registerUser(sql, { userId: 'alice', name: 'Alice', email: 'alice@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'bob', name: 'Bob', email: 'bob@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
 
     const attachmentFor = (userId: string): ConnectionAttachment => ({
       userId,
@@ -495,6 +459,28 @@ describe('user list visibility', () => {
     expect(target).toBe(alice.ws)
     expect(message.type).toBe('user.list')
     expect(byId(message.payload.users).map((u: Record<string, unknown>) => u.id)).toEqual(['alice', 'bob'])
+
+    db.close()
+  })
+})
+
+describe('first registration role', () => {
+  it("takes the users schema's defaultRole unless the caller names one, and keeps a stored role", () => {
+    const db = new Database(':memory:')
+    const sql = makeSql(db)
+    const usersSchema: CollectionSchema = { ...BASE_USERS_SCHEMA, defaultRole: 'viewer' }
+    const schemaRegistry = new SchemaRegistry([usersSchema])
+    ensureCollectionTable(sql, usersSchema)
+
+    expect(registerUser(sql, { userId: 'a', name: 'A', email: 'a@example.test', isAdmin: false }, schemaRegistry).role).toBe('viewer')
+    expect(
+      registerUser(sql, { userId: 'b', name: 'B', email: 'b@example.test', isAdmin: false, defaultRole: 'editor' }, schemaRegistry).role,
+    ).toBe('editor')
+    // A stored role stands over any default; only admin overrides it.
+    expect(registerUser(sql, { userId: 'a', name: 'A', email: 'a@example.test', isAdmin: false, defaultRole: 'editor' }, schemaRegistry).role).toBe('viewer')
+    expect(registerUser(sql, { userId: 'a', name: 'A', email: 'a@example.test', isAdmin: true }, schemaRegistry).role).toBe('admin')
+    // No users schema configured: members.
+    expect(registerUser(sql, { userId: 'c', name: 'C', email: 'c@example.test', isAdmin: false }).role).toBe('member')
 
     db.close()
   })

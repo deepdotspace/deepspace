@@ -42,22 +42,34 @@ const sockets = vi.hoisted(() => ({
   all: [] as Array<{ listeners: SocketListeners }>,
   /** What sendConfirmed rejects with; null means not_ready. */
   confirmError: null as Error | null,
+  /** Sockets created while this is set hold waiting writes, and accept them once it says so. */
+  holdWaiting: false,
+  acceptOnRoom: null as string | null,
 }))
 vi.mock('../record-socket', async () => {
   const { RecordRoomNotReadyError } = await import('../errors')
   // Never connects, so like the real socket it refuses confirmed writes.
+  const { WriteCancelledError } = await import('../errors')
   class RecordSocket {
     listeners: SocketListeners
-    constructor(opts: { listeners: SocketListeners }) {
+    roomId: string
+    held: Array<(error: Error) => void> = []
+    constructor(opts: { listeners: SocketListeners; roomId: string }) {
       this.listeners = opts.listeners
+      this.roomId = opts.roomId
       sockets.all.push(this)
     }
     connect = async () => {}
-    destroy = () => {}
+    // Like the real socket: waiting writes are cancelled on teardown.
+    destroy = () => this.held.splice(0).forEach((reject) => reject(new WriteCancelledError()))
     resetBackoff = () => {}
     sendMessage = () => {}
     sendBinary = () => {}
-    sendConfirmed = () => Promise.reject(sockets.confirmError ?? new RecordRoomNotReadyError())
+    sendConfirmed = (_message: unknown, _timeout: number, waitMs = 0) => {
+      if (sockets.acceptOnRoom === this.roomId) return Promise.resolve({ ok: true })
+      if (sockets.holdWaiting && waitMs > 0) return new Promise((_resolve, reject) => this.held.push(reject))
+      return Promise.reject(sockets.confirmError ?? new RecordRoomNotReadyError())
+    }
     get isOpen() {
       return false
     }
@@ -234,6 +246,54 @@ describe('not-ready writes reach onWriteError', () => {
       expect(spy.mock.calls[0][0].detail).not.toContain('ready')
     } finally {
       sockets.confirmError = null
+    }
+  })
+
+  it('a write waiting for its room is cancelled, not moved, when the scope changes room', async () => {
+    mutations = null
+    sockets.holdWaiting = true
+    sockets.acceptOnRoom = 'app:second'
+    try {
+      const app = (roomId: string) => (
+        <RecordProvider allowAnonymous>
+          <RecordScope roomId={roomId} schemas={[tasksSchema]}>
+            <MutationProbe />
+          </RecordScope>
+        </RecordProvider>
+      )
+      await render(app('app:first'))
+      const write = mutations!.putConfirmed('t1', { title: 'x' }, { waitForReady: 5000 })
+      const outcome = expect(write).rejects.toBeInstanceOf(WriteCancelledError)
+      // The room changes before the first socket was ever ready: a write made
+      // for app:first must not land in app:second.
+      await render(app('app:second'))
+      await outcome
+    } finally {
+      sockets.holdWaiting = false
+      sockets.acceptOnRoom = null
+    }
+  })
+
+  it('a write waiting for its room moves to the next socket when the same room reconnects', async () => {
+    mutations = null
+    sockets.holdWaiting = true
+    try {
+      const app = (wsUrl: string) => (
+        <RecordProvider allowAnonymous>
+          <RecordScope roomId="app:first" wsUrl={wsUrl} schemas={[tasksSchema]}>
+            <MutationProbe />
+          </RecordScope>
+        </RecordProvider>
+      )
+      await render(app('ws://one.test'))
+      const write = mutations!.putConfirmed('t1', { title: 'x' }, { waitForReady: 5000 })
+      // Same user, same room, new socket: the unsent write is not lost.
+      sockets.acceptOnRoom = 'app:first'
+      await render(app('ws://two.test'))
+      await expect(write).resolves.toBeUndefined()
+    } finally {
+      sockets.holdWaiting = false
+      sockets.acceptOnRoom = null
     }
   })
 

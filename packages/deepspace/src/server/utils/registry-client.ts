@@ -62,6 +62,8 @@ export class RegistryClientError extends Error {
     message: string,
     readonly code: string,
     readonly status: number,
+    /** On `quota_exceeded`: the owner's active-app count the registry refused at. */
+    readonly activeApps?: number,
   ) {
     super(message)
     this.name = 'RegistryClientError'
@@ -88,12 +90,17 @@ export async function callRegistry<T>(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-  const json = (await res.json().catch(() => ({}))) as { error?: string; code?: string }
+  const json = (await res.json().catch(() => ({}))) as {
+    error?: string
+    code?: string
+    activeApps?: unknown
+  }
   if (!res.ok) {
     throw new RegistryClientError(
       json.error ?? `Registry error (${res.status})`,
       json.code ?? 'error',
       res.status,
+      typeof json.activeApps === 'number' ? json.activeApps : undefined,
     )
   }
   return json as T

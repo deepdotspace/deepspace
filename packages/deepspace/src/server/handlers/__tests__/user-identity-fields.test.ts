@@ -49,16 +49,7 @@ async function makeRoom() {
 describe('users.email is owned by the auth plane', () => {
   it('ignores every identity field a client puts on user.update, refreshing only lastSeenAt', async () => {
     const { sql, schemaRegistry, ctx } = await makeRoom()
-    await registerUser(
-      sql,
-      'mallory',
-      'Mallory',
-      'mallory@example.test',
-      undefined,
-      false,
-      'member',
-      schemaRegistry,
-    )
+    registerUser(sql, { userId: 'mallory', name: 'Mallory', email: 'mallory@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
     const attachment: ConnectionAttachment = {
       userId: 'mallory',
       userName: 'Mallory',
@@ -87,44 +78,17 @@ describe('users.email is owned by the auth plane', () => {
 
   it('stores the email lowercased and trimmed on first registration and on refresh', async () => {
     const { sql, schemaRegistry } = await makeRoom()
-    await registerUser(
-      sql,
-      'cap',
-      'Cap',
-      '  Cap@Example.Test\n',
-      undefined,
-      false,
-      'member',
-      schemaRegistry,
-    )
+    registerUser(sql, { userId: 'cap', name: 'Cap', email: '  Cap@Example.Test\n', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
     expect(getUser(sql, 'cap', schemaRegistry)?.email).toBe('cap@example.test')
 
-    await registerUser(
-      sql,
-      'cap',
-      'Cap',
-      'CAP@EXAMPLE.TEST',
-      undefined,
-      false,
-      'member',
-      schemaRegistry,
-    )
+    registerUser(sql, { userId: 'cap', name: 'Cap', email: 'CAP@EXAMPLE.TEST', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
     expect(getUser(sql, 'cap', schemaRegistry)?.email).toBe('cap@example.test')
   })
 
   it('keeps the registered email when a refresh carries none', async () => {
     const { sql, schemaRegistry } = await makeRoom()
-    await registerUser(
-      sql,
-      'keep',
-      'Keep',
-      'keep@example.test',
-      undefined,
-      false,
-      'member',
-      schemaRegistry,
-    )
-    await registerUser(sql, 'keep', 'Anonymous', '', undefined, false, 'member', schemaRegistry)
+    registerUser(sql, { userId: 'keep', name: 'Keep', email: 'keep@example.test', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
+    registerUser(sql, { userId: 'keep', name: 'Anonymous', email: '', isAdmin: false, defaultRole: 'member' }, schemaRegistry)
     expect(getUser(sql, 'keep', schemaRegistry)?.email).toBe('keep@example.test')
   })
 })

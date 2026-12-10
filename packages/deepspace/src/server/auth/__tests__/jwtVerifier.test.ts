@@ -44,9 +44,12 @@ describe('verifyJwt scope', () => {
 
   it("refuses an app's owner token by default", async () => {
     const token = await sign({ scope: 'app:app_demo', app_name: 'app_demo' })
-    const { result, error } = await verifyJwt(config, token)
+    const { result, error, reason } = await verifyJwt(config, token)
     expect(result).toBeNull()
+    expect(reason).toBe('scope_not_accepted')
     expect(String(error)).toMatch(/scope "app:app_demo" is not accepted/)
+    // A forged or expired token is not a refused scope.
+    expect((await verifyJwt(config, `${token}x`)).reason).toBeUndefined()
   })
 
   it('accepts an owner token where the caller opts in with isAppTokenScope', async () => {

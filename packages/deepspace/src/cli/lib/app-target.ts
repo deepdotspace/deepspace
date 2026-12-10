@@ -53,6 +53,15 @@ export interface AppListEntry {
   reservedName?: string | null
   /** When that hold lapses and the name returns to the open pool. */
   reservedUntil?: string | null
+  /** Set while the owner's unpaid balance keeps the app paused. Absent from
+   *  an older deploy worker. */
+  pauseState?: 'pausing' | 'paused' | null
+  pausedAt?: string | null
+}
+
+/** The STATUS a listing prints: a billing pause outranks `active`. */
+export function appStateLabel(app: Pick<AppListEntry, 'status' | 'pauseState'>): string {
+  return app.pauseState ?? app.status
 }
 
 /** A transfer offer addressed to the caller, from `GET /api/apps`. */

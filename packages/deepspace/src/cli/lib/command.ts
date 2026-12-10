@@ -93,6 +93,22 @@ export function unknownOptionNames(parsed: Record<string, unknown>, args: ArgsDe
   return Object.keys(parsed).filter((key) => !known.has(key))
 }
 
+/**
+ * The value of an option two commands spell differently: `integrations
+ * invoke` says `--body`, `agent invoke` says `--input`, and each accepts the
+ * other's spelling. Both are declared as separate options, so the parser
+ * keeps both values, and a call that gives both is refused rather than one
+ * value being dropped.
+ */
+export function oneSpelling(args: Record<string, unknown>, primary: string, other: string): string | undefined {
+  const first = args[primary]
+  const second = args[other]
+  if (typeof first === 'string' && typeof second === 'string') {
+    throw new Refusal(`--${primary} and --${other} are two spellings of one option; pass only one.`, 'conflicting_option')
+  }
+  return typeof first === 'string' ? first : typeof second === 'string' ? second : undefined
+}
+
 /** Parse only option names, without letting required positionals or enum
  * validation hide an unknown option before the executable-wide preflight can
  * report it. */

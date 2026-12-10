@@ -10,7 +10,7 @@
 import { jsonSchema, tool } from 'ai'
 import type { ToolSet } from 'ai'
 import { z } from 'zod/v4'
-import { BUILT_IN_TOOLS, applyAiToolDefaults } from 'deepspace/worker'
+import { BUILT_IN_TOOLS, applyAiToolDefaults, toolDescriptionForModel } from 'deepspace/worker'
 import type { ToolSchema, CollectionSchema } from 'deepspace/worker'
 
 type ToolExecutor = (toolName: string, params: Record<string, unknown>) => Promise<unknown>
@@ -84,7 +84,7 @@ export function buildTools(executor: ToolExecutor): ToolSet {
     if (!ALLOWED_TOOL_NAMES.includes(def.name)) continue
     const safeName = def.name.replace('.', '_')
     tools[safeName] = tool({
-      description: def.description,
+      description: toolDescriptionForModel(def),
       inputSchema: buildInputSchema(def),
       // Apply assistant-only param defaults (e.g. records.query page size) here
       // in the AI tool layer, so internal record readers that hit the tools

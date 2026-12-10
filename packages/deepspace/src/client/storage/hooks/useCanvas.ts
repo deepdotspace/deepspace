@@ -9,6 +9,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { getAuthToken } from '../../auth'
+import { createAppHold, withAppWaitFlag } from '../../platform/app-availability'
 import { wsLog } from '../ws-log'
 import { MSG } from '@/shared/protocol/constants'
 import {
@@ -87,15 +88,19 @@ export function useCanvas(roomId: string): UseCanvasResult {
     let ws: WebSocket | null = null
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let alive = true
+    // Held by the dispatcher while the app is paused (platform/app-availability.ts).
+    const hold = createAppHold()
 
     const connect = async () => {
       if (!alive) return
+      hold.stopWaiting()
 
       const token = await getAuthToken()
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const baseUrl = `${protocol}//${window.location.host}`
       const url = new URL(`/ws/canvas/${encodeURIComponent(roomId)}`, baseUrl)
       if (token) url.searchParams.set('token', token)
+      withAppWaitFlag(url)
 
       wsLog('connecting', `canvas:${roomId}`)
       ws = new WebSocket(url.toString())
@@ -107,6 +112,12 @@ export function useCanvas(roomId: string): UseCanvasResult {
       }
 
       ws.onmessage = (event) => {
+        if (hold.frame(event.data, (code) => ws?.close(code))) {
+          wsLog('held', `canvas:${roomId}`)
+          wsRef.current = null
+          setConnected(false)
+          return
+        }
         // Typed dispatch — handler payloads are narrowed by the SDK's
         // discriminated `ServerMessage` union. Shape/viewport objects
         // on the wire are typed as `unknown` (the protocol layer
@@ -168,7 +179,7 @@ export function useCanvas(roomId: string): UseCanvasResult {
         })
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event?: CloseEvent) => {
         wsLog('disconnected', `canvas:${roomId}`)
         wsRef.current = null
         setConnected(false)
@@ -177,7 +188,10 @@ export function useCanvas(roomId: string): UseCanvasResult {
         // enabled until the new AUTH frame arrives. The fresh server
         // onConnect will re-send AUTH with the current canWrite value.
         setCanWrite(false)
-        if (alive) reconnectTimer = setTimeout(connect, 1000)
+        const after = hold.closed(event)
+        if (!alive) return
+        if (after === 'wait') hold.wait(() => void connect())
+        else reconnectTimer = setTimeout(connect, after === 'now' ? 0 : 1000)
       }
 
       ws.onerror = () => ws?.close()
@@ -189,6 +203,7 @@ export function useCanvas(roomId: string): UseCanvasResult {
       wsLog('closing', `canvas:${roomId}`)
       alive = false
       if (reconnectTimer) clearTimeout(reconnectTimer)
+      hold.end()
       if (ws) {
         ws.onclose = null
         ws.onmessage = null
