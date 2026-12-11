@@ -168,6 +168,10 @@ export function parseMarkdown(source: string, file: string): ParsedMarkdown {
       'h4',
       'h5',
       'h6',
+      // sanitize-html's defaults leave out `img`; without it every Markdown
+      // image is escaped into visible `<img …>` text. Sources still pass
+      // `allowedSchemes`, so `javascript:` and `data:` URLs are dropped.
+      'img',
       'input',
       'label',
       'section',
@@ -199,6 +203,8 @@ export function parseMarkdown(source: string, file: string): ParsedMarkdown {
     allowedSchemes: ['http', 'https', 'mailto'],
     allowProtocolRelative: false,
     disallowedTagsMode: 'escape',
+    // An image whose source was refused would render as a broken-image box.
+    exclusiveFilter: (frame) => frame.tag === 'img' && !frame.attribs.src,
     transformTags: {
       a: (_tagName, attributes) => {
         const external = /^https?:\/\//i.test(attributes.href ?? '')

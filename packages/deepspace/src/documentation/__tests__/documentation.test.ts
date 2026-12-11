@@ -497,6 +497,40 @@ describe('DeepSpace documentation compiler', () => {
     ).toThrowError(DocumentationError)
   })
 
+  it('renders Markdown images as lazy <img> tags and removes images with unsafe sources', () => {
+    const { html, text } = parseMarkdown(
+      [
+        '# Images',
+        '',
+        '![Architecture](https://example.test/architecture.png)',
+        '',
+        '[![Score badge](https://example.test/badge.svg)](https://example.test/score)',
+        '',
+        '![Script](javascript:alert(1))',
+        '',
+        '<img src="javascript:alert(1)" alt="Raw script">',
+        '',
+        '![Inline](data:image/svg+xml;base64,PHN2Zy8+)',
+      ].join('\n'),
+      'images.md',
+    )
+
+    expect(html).toContain(
+      '<p><img src="https://example.test/architecture.png" alt="Architecture" loading="lazy" /></p>',
+    )
+    expect(html).toContain(
+      '<a href="https://example.test/score" target="_blank" rel="noopener noreferrer">' +
+        '<img src="https://example.test/badge.svg" alt="Score badge" loading="lazy" /></a>',
+    )
+    expect(html).not.toContain('&lt;img')
+    expect(text).not.toContain('<img')
+    expect(html).not.toContain('javascript:')
+    expect(html).not.toContain('data:')
+    for (const alt of ['Script', 'Raw script', 'Inline']) {
+      expect(html).not.toContain(`alt="${alt}"`)
+    }
+  })
+
   it('executes trusted MDX and an optional root documentation.tsx without weakening the agent corpus', () => {
     const appDir = fixture(
       { assistant: { access: 'public' } },
@@ -883,8 +917,9 @@ describe('DeepSpace documentation compiler', () => {
     expect(result.manifest.routes).toContain('/caf%C3%A9%20guide')
     expect(result.manifest.resources).toContain('/media/caf%C3%A9%20logo%20wide.png')
     expect(result.manifest.resources).toContain('/caf%C3%A9%20guide.md')
+    // A real tag, not escaped `&lt;img src="…"` text that also contains the path.
     expect(readFileSync(join(result.outputDir, 'index.html'), 'utf8')).toContain(
-      'src="/docs/media/diagram.svg"',
+      '<img src="/docs/media/diagram.svg" alt="Diagram" loading="lazy" />',
     )
   })
 
