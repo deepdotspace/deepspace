@@ -17,7 +17,11 @@ import {
   waitForLiveRelease,
   type ReleaseWait,
 } from '../lib/edge-propagation'
-import { MAX_DEPLOY_ASSET_FILE_BYTES, formatBytes } from '../../shared/app-files'
+import {
+  DEFAULT_MAX_TOTAL_DEPLOY_BYTES,
+  MAX_DEPLOY_ASSET_FILE_BYTES,
+  formatBytes,
+} from '../../shared/app-files'
 import {
   hasWranglerConfig,
   noWranglerConfigMessage,
@@ -60,11 +64,9 @@ const POST_DEPLOY_TOKEN_MIN_VALIDITY_MS = 2 * 60 * 1000
 export default defineCommand({
   meta: {
     name: 'deploy',
-    // The per-file ceiling belongs in --help: it was previously discoverable
-    // only by hitting it, after the build and the push had already run. The
-    // per-deploy total is deliberately absent — it is env-configurable, so any
-    // number stated here would be wrong for some environment.
-    description: `Build and deploy your DeepSpace app (assets: ${formatBytes(MAX_DEPLOY_ASSET_FILE_BYTES)} per file)`,
+    description:
+      `Build and deploy your DeepSpace app (assets: ${formatBytes(MAX_DEPLOY_ASSET_FILE_BYTES)} per file, ` +
+      `${formatBytes(DEFAULT_MAX_TOTAL_DEPLOY_BYTES)} total by default after deduplication)`,
   },
   args: {
     dir: {

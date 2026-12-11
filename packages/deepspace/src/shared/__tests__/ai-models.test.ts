@@ -17,17 +17,19 @@ describe('canonical DeepSpace model catalog', () => {
     const current = DEEPSPACE_AI_MODELS.filter((model: DeepSpaceAIModel) => !model.legacy).map((model) => model.id)
     expect(current).toEqual([
       'claude-opus-5-5',
-      'claude-fable-5-1',
+      'claude-fable-5-2',
       'claude-sonnet-5-5',
       'claude-haiku-5-5',
       'gpt-6-sol',
       'gpt-6-luna',
+      'gpt-6.2-astra',
+      'gpt-6.2-sol',
       'gpt-6-astra',
       'gpt-6.1-sol',
       'gpt-oss-120b',
       'qwen-3.8-27b',
     ])
-    expect(DEEPSPACE_MODEL_CATALOG_PROVENANCE.version).toBe('2026-10-13')
+    expect(DEEPSPACE_MODEL_CATALOG_PROVENANCE.version).toBe('2026-12-09')
     expect(Object.values(DEEPSPACE_MODEL_CATALOG_PROVENANCE.sources)
       .every((source) => source.startsWith('https://'))).toBe(true)
   })
@@ -40,7 +42,7 @@ describe('canonical DeepSpace model catalog', () => {
 
   it('keeps superseded models resolvable but out of pickers', () => {
     const listed = listDeepSpaceAgentModels('application').map((model) => model.id)
-    for (const id of ['claude-opus-5', 'claude-fable-5', 'claude-sonnet-5', 'claude-haiku-4-5', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']) {
+    for (const id of ['claude-fable-5-1', 'claude-opus-5', 'claude-fable-5', 'claude-sonnet-5', 'claude-haiku-4-5', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna']) {
       expect(getDeepSpaceAIModel(id)?.legacy).toBe(true)
       expect(resolveDeepSpaceAgentModel(id, 'application')?.modelId).toBe(id)
       // Same field name as the catalog entry, so a picker and the server agree.
@@ -49,7 +51,7 @@ describe('canonical DeepSpace model catalog', () => {
     }
   })
 
-  it.each(['gpt-6-astra', 'gpt-6.1-sol'])('keeps %s out of the agent loop (its tools need the Responses API)', (id) => {
+  it.each(['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6.1-sol'])('keeps %s out of the agent loop (its tools need the Responses API)', (id) => {
     expect(getDeepSpaceAIModel(id)?.agentSupport).toBe('none')
     expect(resolveDeepSpaceAgentModel(id, 'application')).toBeNull()
   })

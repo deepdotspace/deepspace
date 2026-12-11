@@ -37,7 +37,16 @@ describe('streamDeepSpaceAgent tool-call limit in the AI SDK loop', () => {
       doStream: async (options) => {
         calls.push(options as (typeof calls)[number])
         if (calls.length <= 2) {
-          return modelStep([toolCall(`a${calls.length}`), toolCall(`b${calls.length}`)], 'tool-calls') as never
+          return modelStep(
+            [
+              { type: 'reasoning-start', id: `r${calls.length}`, providerMetadata: { anthropic: { signature: 'sig' } } },
+              { type: 'reasoning-delta', id: `r${calls.length}`, delta: 'Planning.' },
+              { type: 'reasoning-end', id: `r${calls.length}`, providerMetadata: { anthropic: { signature: 'sig' } } },
+              toolCall(`a${calls.length}`),
+              toolCall(`b${calls.length}`),
+            ],
+            'tool-calls',
+          ) as never
         }
         return modelStep(
           [
@@ -64,8 +73,9 @@ describe('streamDeepSpaceAgent tool-call limit in the AI SDK loop', () => {
     expect(execute).toHaveBeenCalledTimes(3)
     expect(calls).toHaveLength(3)
     const final = calls[2]
-    expect(final.tools).toBeUndefined()
     expect(final.toolChoice).toEqual({ type: 'none' })
+    expect(JSON.stringify(calls[1].prompt)).toContain('"reasoning"')
+    expect(JSON.stringify(final.prompt)).not.toContain('"reasoning"')
     expect(JSON.stringify(final.prompt.at(-1))).toContain('You have used all 3 tool calls')
     const saved = (await result.steps).flatMap((step) => step.response.messages)
     expect(JSON.stringify(saved)).not.toContain('You have used all')

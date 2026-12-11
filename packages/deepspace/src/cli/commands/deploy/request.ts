@@ -4,7 +4,7 @@ import { lookupOwn } from '../../../shared/lookup-own'
 import { readFileSync } from 'node:fs'
 import { ApiError } from '../../lib/api'
 import { pauseGuidance } from '../../lib/cli-errors'
-import { fetchWithTransientRetry } from '../../lib/fetch-retry'
+import { fetchWithTransientRetry, isTransientResponse } from '../../lib/fetch-retry'
 import { type CliAction } from '../../lib/output'
 import type { Spinner } from '../../lib/spinner'
 import type { DeployAsset, DeployBundle } from './build'
@@ -575,136 +575,170 @@ export async function uploadDeployAssets(
   )
 }
 
+async function requestAssetPlan(
+  options: UploadDeployAssetsOptions,
+  auth: DeployAuthSession,
+  assets: Map<string, DeployAsset>,
+): Promise<DeployAsset[]> {
+  const { deployUrl, appId } = options
+  const response = await auth.request((bearer) =>
+    postWithRetry(`${deployUrl}/api/deploy/${appId}/asset-plan`, () => ({
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        assets: [...assets.values()].map(({ hash, size }) => ({ hash, size })),
+      }),
+    })).catch((error) => {
+      throw new Error(`Asset plan request failed: ${transferError(error)}. Re-run the deploy to resume.`)
+    }),
+  )
+  const plan = (await response.json().catch(() => null)) as {
+    missing?: string[]
+    error?: string
+    code?: string
+  } | null
+  if (!response.ok) {
+    throw new ApiError(
+      formatDeployWorkerError(response.status, plan?.error, plan?.code, plan ?? {}),
+      response.status,
+      plan?.code ?? 'upload_failed',
+    )
+  }
+  // Only an explicit missing list can confirm a PUT whose reply was lost.
+  if (!Array.isArray(plan?.missing)) {
+    throw new Error('The deploy service returned an invalid asset plan. Re-run the deploy.')
+  }
+  return [...new Set(plan.missing)].map((hash) => {
+    const asset = assets.get(hash)
+    if (!asset) {
+      throw new Error(
+        `The deploy service asked for asset ${hash}, which is not part of this build. ` +
+          'Re-run the deploy. If it persists, report the app id.',
+      )
+    }
+    return asset
+  })
+}
+
+function transferError(error: unknown): string {
+  // Node fetch wraps connection errors in TypeError("fetch failed"). Report the
+  // underlying code without dumping the request, URL, credentials or headers.
+  const cause = error instanceof Error ? error.cause : undefined
+  if (cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string') {
+    return `${errorMessage(error)} (${cause.code})`
+  }
+  return errorMessage(error)
+}
+
+async function uploadAsset(
+  options: UploadDeployAssetsOptions,
+  auth: DeployAuthSession,
+  asset: DeployAsset,
+): Promise<void> {
+  const url = `${options.deployUrl}/api/deploy/${options.appId}/assets/${asset.hash}`
+  // Both a socket disconnect and a gateway error can hide a completed PUT.
+  // Ask about this hash even on the final attempt, before reporting failure.
+  async function storedAfterInterruption(reason: string): Promise<boolean> {
+    try {
+      const missing = await requestAssetPlan(options, auth, new Map([[asset.hash, asset]]))
+      return missing.length === 0
+    } catch (planError) {
+      if (planError instanceof ApiError) throw planError
+      throw new Error(
+        `Upload of ${asset.path} interrupted (${reason}). ` +
+          `Could not confirm storage. ${errorMessage(planError)}`,
+      )
+    }
+  }
+
+  for (let attempt = 1; ; attempt++) {
+    if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, 500))
+    // A whole buffer gives the server the Content-Length it checked in the plan.
+    const body = readFileSync(asset.sourcePath)
+    let response: Response
+    try {
+      response = await auth.request((bearer) =>
+        fetch(url, {
+          method: 'PUT',
+          headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/octet-stream' },
+          body,
+          signal: AbortSignal.timeout(ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS),
+        }),
+      )
+    } catch (error) {
+      if (error instanceof ApiError) throw error
+      if (await storedAfterInterruption(transferError(error))) return
+      if (attempt >= ASSET_UPLOAD_ATTEMPTS) {
+        throw new Error(
+          `Upload of ${asset.path} (${asset.size} bytes) failed after ${attempt} attempts: ` +
+            `${transferError(error)}. Re-run the deploy to resume missing files.`,
+        )
+      }
+      continue
+    }
+    // Consume the small PUT receipt so the connection can serve another file.
+    const receipt = (await response.json().catch(() => null)) as {
+      error?: string
+      code?: string
+    } | null
+    if (response.ok) return
+    if (response.status === 502 || response.status === 504) {
+      if (await storedAfterInterruption(`HTTP ${response.status}`)) return
+    }
+    if (!isTransientResponse(response) || attempt >= ASSET_UPLOAD_ATTEMPTS) {
+      const message = receipt?.error ?? `Upload of ${asset.path} failed: HTTP ${response.status}`
+      throw new ApiError(
+        formatDeployWorkerError(response.status, message, receipt?.code),
+        response.status,
+        receipt?.code ?? 'upload_failed',
+      )
+    }
+  }
+}
+
 async function uploadDeployAssetsWithAuth(
   options: UploadDeployAssetsOptions,
   auth: DeployAuthSession,
 ): Promise<void> {
-  const { deployUrl, appId, assets, spinner } = options
-  // Annotated so `die`'s `never` return still ends control flow here.
-  const output: DeployOutput = options.output
+  const { assets, spinner, output } = options
   const byHash = new Map(assets.map((asset) => [asset.hash, asset]))
-
   spinner.message('Checking which assets are already uploaded...')
-  let planResponse: Response
   try {
-    planResponse = await auth.request((bearer) =>
-      postWithRetry(`${deployUrl}/api/deploy/${appId}/asset-plan`, () => ({
-        method: 'POST',
-        headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          assets: [...byHash.values()].map((asset) => ({ hash: asset.hash, size: asset.size })),
-        }),
-      })),
-    )
-  } catch (error: unknown) {
-    spinner.stop('Deploy failed')
-    if (error instanceof ApiError) {
-      output.die(errorMessage(error), error.code ?? 'upload_failed')
+    const missing = await requestAssetPlan(options, auth, byHash)
+    const total = missing.length
+    if (!total) {
+      p.log.info(`Assets: ${byHash.size} file(s), all already uploaded`)
+      return
     }
-    output.die(`Asset plan failed (network): ${errorMessage(error)}`, 'upload_failed')
-  }
-  const planBody = (await planResponse.json().catch(() => ({}))) as {
-    missing?: string[]
-    error?: string
-    code?: string
-  }
-  if (!planResponse.ok) {
-    spinner.stop('Deploy failed')
-    output.die(
-      formatDeployWorkerError(planResponse.status, planBody.error, planBody.code, planBody),
-      planBody.code ?? 'upload_failed',
+    const missingBytes = missing.reduce((sum, asset) => sum + asset.size, 0)
+    p.log.info(
+      `Assets: ${byHash.size} file(s), uploading ${total} ` +
+        `(${Math.ceil(missingBytes / 1024)} KiB); the rest are already stored`,
     )
-  }
 
-  const missing: DeployAsset[] = []
-  for (const hash of planBody.missing ?? []) {
-    const asset = byHash.get(hash)
-    // The plan can only name content this build declared. Anything else means
-    // the two sides disagree about what is being deployed, and quietly
-    // skipping it would ship an app missing a file.
-    if (!asset) {
-      spinner.stop('Deploy failed')
-      output.die(
-        `The deploy service asked for asset ${hash}, which is not part of this build. ` +
-          'Re-run the deploy; if it persists, report the app id.',
-        'upload_failed',
-      )
-    }
-    missing.push(asset)
-  }
-  if (missing.length === 0) {
-    p.log.info(`Assets: ${byHash.size} file(s), all already uploaded`)
-    return
-  }
-  const missingBytes = missing.reduce((total, asset) => total + asset.size, 0)
-  p.log.info(
-    `Assets: ${byHash.size} file(s), uploading ${missing.length} ` +
-      `(${Math.ceil(missingBytes / 1024)} KiB); the rest are already stored`,
-  )
-
-  // Snapshot the total before the pool starts draining `missing`: `pop()`
-  // removes an asset when a worker CLAIMS it, so `missing.length` counts only
-  // unclaimed work and a denominator derived from it climbs alongside the
-  // numerator (…, 29/29, 30/30).
-  const total = missing.length
-  let uploaded = 0
-  const next = (): DeployAsset | undefined => missing.pop()
-  const worker = async (): Promise<void> => {
-    for (let asset = next(); asset; asset = next()) {
-      const response = await auth.request((bearer) =>
-        postWithRetry(
-          `${deployUrl}/api/deploy/${appId}/assets/${asset.hash}`,
-          () => ({
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${bearer}`,
-              'Content-Type': 'application/octet-stream',
-            },
-            // Read whole, per attempt. The platform matches Content-Length
-            // against the plan before it touches storage, and a stream body
-            // would be sent chunked with no length at all; a retry also needs a
-            // body it can send again.
-            body: readFileSync(asset.sourcePath),
-          }),
-          { attempts: ASSET_UPLOAD_ATTEMPTS, timeoutMs: ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS },
-        ),
-      )
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { error?: string; code?: string }
-        throw new AssetUploadError(
-          body.error ?? `Upload of ${asset.path} failed: HTTP ${response.status}`,
-          body.code ?? 'upload_failed',
-          response.status,
-        )
+    const uploadStarted = Date.now()
+    let uploaded = 0
+    const worker = async (): Promise<void> => {
+      for (let asset = missing.pop(); asset; asset = missing.pop()) {
+        await uploadAsset(options, auth, asset)
+        spinner.message(`Uploading assets — ${++uploaded}/${total}...`)
       }
-      uploaded++
-      spinner.message(`Uploading assets — ${uploaded}/${total}...`)
     }
-  }
-
-  const uploadStarted = Date.now()
-  try {
-    await Promise.all(Array.from({ length: Math.min(UPLOAD_CONCURRENCY, missing.length) }, worker))
+    const workers = Array.from({ length: Math.min(UPLOAD_CONCURRENCY, total) }, worker)
+    try {
+      await Promise.all(workers)
+    } catch (error) {
+      // Stop assigning new work and drain in-flight requests before the CLI
+      // writes the final error or releases this app's deployment lock.
+      missing.length = 0
+      await Promise.allSettled(workers)
+      throw error
+    }
     p.log.info(`Uploaded ${total} file(s) in ${Math.round((Date.now() - uploadStarted) / 1000)}s`)
-  } catch (error: unknown) {
+  } catch (error) {
     spinner.stop('Deploy failed')
-    if (error instanceof AssetUploadError) {
-      output.die(formatDeployWorkerError(error.status, error.message, error.code), error.code)
-    }
-    if (error instanceof ApiError) {
-      output.die(errorMessage(error), error.code ?? 'upload_failed')
-    }
-    output.die(`Asset upload failed (network): ${errorMessage(error)}`, 'upload_failed')
-  }
-}
-
-class AssetUploadError extends Error {
-  constructor(
-    message: string,
-    readonly code: string,
-    readonly status: number,
-  ) {
-    super(message)
+    const code = error instanceof ApiError ? error.code : undefined
+    output.die(errorMessage(error), code ?? 'upload_failed')
   }
 }
 

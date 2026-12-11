@@ -1470,6 +1470,105 @@ describe('uploadDeployAssets', () => {
     }
   })
 
+  it('confirms a lost PUT reply from the ledger before sending the file again', async () => {
+    const { dir, assets } = buildAssets({ 'film.mp4': 'clip', 'stored.txt': 'existing' })
+    const film = assets.find((asset) => asset.path === '/film.mp4')!
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ missing: [film.hash] }))
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(Response.json({ missing: [] }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      await run(assets)
+      expect(fetch).toHaveBeenCalledTimes(3)
+      expect(fetch.mock.calls[1][1].method).toBe('PUT')
+      expect(fetch.mock.calls[2][0]).toMatch(/\/asset-plan$/)
+      expect(JSON.parse(fetch.mock.calls[2][1].body)).toEqual({
+        assets: [{ hash: film.hash, size: film.size }],
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.each(['disconnect', 'gateway error'])(
+    'confirms storage after a %s on both the first and final attempts',
+    async (failure) => {
+      const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
+      const missing = () => Response.json({ missing: [assets[0].hash] })
+      const interrupt = async (status: number) => {
+        if (failure === 'disconnect') throw new TypeError('fetch failed')
+        return new Response('Gateway error', { status })
+      }
+      const fetch = vi.fn()
+        .mockResolvedValueOnce(missing())
+        .mockImplementationOnce(() => interrupt(502))
+        .mockResolvedValueOnce(missing())
+        .mockImplementationOnce(() => interrupt(504))
+        .mockResolvedValueOnce(Response.json({ missing: [] }))
+      vi.stubGlobal('fetch', fetch)
+      try {
+        await run(assets)
+        expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual([
+          'POST', 'PUT', 'POST', 'PUT', 'POST',
+        ])
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it('fails closed when an interrupted upload gets an invalid confirmation', async () => {
+    const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ missing: [assets[0].hash] }))
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(Response.json({})))
+    try {
+      await expect(run(assets)).rejects.toThrow(/film.mp4.*invalid asset plan/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds missing uploads and reports the file and socket error', async () => {
+    const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
+    let attempts = 0
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/asset-plan')) return Response.json({ missing: [assets[0].hash] })
+      attempts++
+      throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } })
+    })
+    try {
+      await expect(run(assets)).rejects.toThrow(/upload_failed: .*film.mp4.*4 bytes.*ECONNRESET.*resume/)
+      expect(attempts).toBe(ASSET_UPLOAD_ATTEMPTS)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('drains in-flight uploads and stops assigning files before reporting a refusal', async () => {
+    const files = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`f${i}.txt`, String(i)]))
+    const { dir, assets } = buildAssets(files)
+    let started = 0
+    let finished = 0
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/asset-plan')) return Response.json({ missing: assets.map((a) => a.hash) })
+      started++
+      if (started === 1) return Response.json({ error: 'refused' }, { status: 403 })
+      await new Promise((resolve) => setImmediate(resolve))
+      finished++
+      return Response.json({ ok: true })
+    })
+    try {
+      await expect(run(assets)).rejects.toThrow(/refused/)
+      expect(started).toBeLessThan(assets.length)
+      expect(finished).toBe(started - 1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('gives replayable asset bodies a generous per-attempt timeout', async () => {
     const { dir, assets } = buildAssets({ 'slow.bin': 'body' })
     const timeoutSpy = vi.spyOn(AbortSignal, 'timeout')

@@ -1,5 +1,24 @@
 # deepspace
 
+## 0.47.0
+
+### Minor Changes
+
+- Integrations and the model catalog move to each provider's current models, priced from the providers' own pricing pages (read 2026-12-09).
+  - `gemini/generate-image` no longer accepts `maxOutputTokens`. Google's image models refuse it (Nano Banana 3 returns an error) or stop before the image (`gemini-3.1-flash-lite-image` returned no image), so it is dropped from requests.
+  - When an agent reaches its tool-call limit, the final reply is sent without the turn's thinking blocks, because Claude Fable 5.2 refuses replayed thinking once the tools are removed.
+  - `gemini/generate-image` adds `gemini-nano-banana-3` (Nano Banana 3, up to 8K) and `gemini-3.1-flash-lite-image` (Nano Banana 2 Lite), the new default. `gemini-2.5-flash-image` works until Google retires it on 2027-03-15, then is refused with HTTP 410 `model_retired` naming `gemini-3.1-flash-lite-image`. The retired `gemini-3.1-flash-image-preview` now names `gemini-nano-banana-3` as its replacement, as Google does.
+  - `openai/chat-completion` defaults to `gpt-6.2-sol`. `gpt-6.2-sol` and `gpt-6.2-astra` bill at their own Standard and Fast rates instead of the worst-case fallback, and join the model catalog for direct generation. `gpt-5`, `gpt-5-pro`, `o3` and `o3-pro`, which OpenAI retires on 2026-12-11, now name `gpt-6.2-sol` as their replacement. `gpt-5.1` and `gpt-5.4-nano` are refused from 2027-04-01.
+  - `openai/generate-image` defaults to `gpt-image-2.6-sunburst`; `gpt-image-2` is refused from 2027-02-10.
+  - `speech/speech-to-text` adds `gpt-transcribe` ($0.0045 a minute), the new default. `whisper-1`, `gpt-4o-transcribe` and `gpt-4o-mini-transcribe` are refused from 2027-02-26. Timestamped formats (`srt`, `vtt`, `verbose_json`) still default to `whisper-1`; asking another model for one, or asking after whisper-1 retires, is a 400 before any charge. Uploads are labelled by their real format, so MP3, WebM, OGG, FLAC and M4A transcribe with every model (M4A failed before), and a browser recording's `data:audio/webm;codecs=opus;base64,` URL is accepted.
+  - `openai-realtime/create-session` uses `gpt-realtime-2.1`, OpenAI's replacement for `gpt-realtime` (retired 2027-01-20).
+  - `anthropic/chat-completion` and the AI proxy price `claude-fable-5-2` ($8 / $40 per 1M tokens) instead of the fallback rate. Claude Fable 5.2 replaces Fable 5.1 in the model catalog; Fable 5.1 stays resolvable.
+  - `elevenlabs/generate-speech` and `generate-speech-with-timestamps` add `eleven_v4` and `eleven_v4_turbo` (the new default). Prices follow ElevenLabs' current rates: $0.04 per 1,000 characters for v4 Turbo, Flash and the older Turbo models (was $0.05), $0.08 for v4, Multilingual v2 and v3 (was $0.10). `create-agent` defaults to `eleven_v4_turbo` in every language.
+
+### Patch Changes
+
+- Raise the default asset limit to 200 MiB per deploy and repository storage to 512 MiB per app. Show the 25 MiB file limit and the deduplicated deploy limit in `deepspace deploy --help`. Check for stored files after interrupted uploads and retry only missing content.
+
 ## 0.46.0
 
 ### Minor Changes

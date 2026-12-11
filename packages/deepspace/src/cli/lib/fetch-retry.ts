@@ -62,6 +62,10 @@ export async function fetchWithHeartbeat(
   }
 }
 
+export function isTransientResponse(response: Response): boolean {
+  return response.status >= 500 || response.status === 408 || response.status === 429
+}
+
 /**
  * Retry rebuilt request bodies on network failures and eligible responses.
  * Every attempt is bounded: a hung service must surface as a fast, retryable
@@ -93,9 +97,7 @@ export async function fetchWithTransientRetry(
       delaysMs: Array.from({ length: Math.max(0, attempts - 1) }, (_, attempt) =>
         Math.min(8_000, 500 * 2 ** attempt),
       ),
-      shouldRetryResult: (response) =>
-        retryServerErrors &&
-        (response.status >= 500 || response.status === 408 || response.status === 429),
+      shouldRetryResult: (response) => retryServerErrors && isTransientResponse(response),
     },
   )
 }

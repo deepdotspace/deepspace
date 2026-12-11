@@ -71,7 +71,7 @@ describe('streamDeepSpaceAgent tool-call limit', () => {
 
       expect(await options.prepareStep({ steps: stepsWith(19), messages: turn })).toBeUndefined()
       const final = await options.prepareStep({ steps: stepsWith(20), messages: turn })
-      expect(final).toMatchObject({ activeTools: [], toolChoice: 'none' })
+      expect(final).toMatchObject({ toolChoice: 'none' })
       expect(final?.messages?.slice(0, -1)).toEqual(turn)
       expect(final?.messages?.at(-1)).toMatchObject({
         role: 'user',

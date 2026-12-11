@@ -134,18 +134,14 @@ export function storageLimitForTier(tier: string | null | undefined): number {
 /**
  * The repo store's budget, per app, flat across every tier.
  *
- * Git packs, retained rollback bundles, and stored deploy assets are platform
- * bookkeeping, not something a customer buys — so this is a working ceiling,
- * not an entitlement, and it is deliberately small. An app that cannot fit its
- * SOURCE plus a few rollback bundles in this has something in the wrong place:
- * user uploads belong in the app-files allocation above, which is what the
- * account schedule sizes.
+ * Two disjoint 200 MiB deploys leave 112 MiB for active Git packs and
+ * rollback bundles. User uploads belong in the app-files allocation above.
  *
  * Being flat is the point. Tying it to the tier table meant every raise to the
  * customer-facing number silently multiplied platform-side storage per app,
  * and made a push depend on a billing lookup that could refuse it.
  */
-export const REPO_STORE_LIMIT_BYTES = 256 * 1024 * 1024
+export const REPO_STORE_LIMIT_BYTES = 512 * 1024 * 1024
 
 /** The one storage-quota refusal sentence. `usedBytes` is net of any object
  *  the upload replaces, so an upsert is charged only for its growth. */
@@ -167,11 +163,13 @@ export function storageQuotaMessage(
  *
  * Cloudflare Static Assets refuses anything larger, so this is a hard edge of
  * the platform rather than a policy dial — which is why the CLI may check it
- * locally. It lives here so the deploy worker and the CLI cannot drift; the
- * per-DEPLOY total is deliberately NOT here, because it is env-configurable
- * per environment and only the server can know it.
+ * locally. It lives here so the deploy worker and the CLI cannot drift.
  */
 export const MAX_DEPLOY_ASSET_FILE_BYTES = 25 * 1024 * 1024
+
+/** Default budget for unique asset bytes. Only the worker knows the effective
+ *  limit because an environment can override it with MAX_DEPLOY_TOTAL_BYTES. */
+export const DEFAULT_MAX_TOTAL_DEPLOY_BYTES = 200 * 1024 * 1024
 
 /** MIME types that must download rather than render in the app's origin. */
 export const DANGEROUS_MIME_TYPES = new Set<string>([

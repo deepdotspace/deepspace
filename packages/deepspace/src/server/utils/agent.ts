@@ -1,4 +1,4 @@
-import { isStepCount, streamText, type PrepareStepFunction, type ToolSet } from 'ai'
+import { isStepCount, streamText, type ModelMessage, type PrepareStepFunction, type ToolSet } from 'ai'
 import {
   DEEPSPACE_AI_EFFORTS,
   resolveDeepSpaceAgentModel,
@@ -235,16 +235,27 @@ function enforceToolCallLimit<TOOLS extends ToolSet>(
       0,
     )
     if (completedToolCalls < maxToolCalls) return prepared
+    // toolChoice 'none' makes the final step a text reply. The Anthropic
+    // provider sends 'none' by dropping the tools, and Claude Fable 5.2
+    // refuses a replayed thinking block once the tools change, so the final
+    // step sends the history without its thinking.
     return {
       ...prepared,
-      activeTools: [],
       toolChoice: 'none',
       messages: [
-        ...(prepared?.messages ?? context.messages),
+        ...withoutReasoning(prepared?.messages ?? context.messages),
         { role: 'user', content: toolLimitReachedMessage(maxToolCalls) },
       ],
     }
   }
+}
+
+function withoutReasoning(messages: ModelMessage[]): ModelMessage[] {
+  return messages.map((message) =>
+    message.role === 'assistant' && Array.isArray(message.content)
+      ? { ...message, content: message.content.filter((part) => part.type !== 'reasoning') }
+      : message,
+  )
 }
 
 function limitToolExecutions<TOOLS extends ToolSet>(

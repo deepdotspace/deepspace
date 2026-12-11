@@ -1,6 +1,6 @@
 {
   "name": "deepspace",
-  "version": "0.46.0",
+  "version": "0.47.0",
   "engines": {
     "node": ">=22.15.0 <23 || >=24 <25 || >=26 <27"
   },

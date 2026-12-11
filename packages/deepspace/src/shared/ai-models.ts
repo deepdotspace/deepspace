@@ -57,8 +57,8 @@ export interface DeepSpaceAgentProfile {
  * deployed app underneath a commit.
  */
 export const DEEPSPACE_MODEL_CATALOG_PROVENANCE = {
-  version: '2026-10-13',
-  verifiedAt: '2026-10-13',
+  version: '2026-12-09',
+  verifiedAt: '2026-12-09',
   sources: {
     anthropic: 'https://platform.claude.com/docs/en/api/beta/models/list',
     openai: 'https://developers.openai.com/api/docs/models/all',
@@ -123,8 +123,8 @@ export const DEEPSPACE_AI_MODELS = [
     agentEffort: 'medium',
   }),
   anthropicModel({
-    id: 'claude-fable-5-1',
-    label: 'Claude Fable 5.1',
+    id: 'claude-fable-5-2',
+    label: 'Claude Fable 5.2',
     family: 'Claude 5',
     recommendation: 'frontier',
     agentEffort: 'high',
@@ -155,6 +155,8 @@ export const DEEPSPACE_AI_MODELS = [
     family: 'GPT-6',
     recommendation: 'fast',
   }),
+  openAIDirectModel({ id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra', family: 'GPT-6' }),
+  openAIDirectModel({ id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', family: 'GPT-6' }),
   openAIDirectModel({ id: 'gpt-6-astra', label: 'GPT-6 Astra', family: 'GPT-6' }),
   openAIDirectModel({ id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', family: 'GPT-6' }),
   {
@@ -182,6 +184,7 @@ export const DEEPSPACE_AI_MODELS = [
     note: DIRECT_GENERATION_NOTE,
   },
   // Superseded models: still resolvable for apps that saved them.
+  anthropicModel({ id: 'claude-fable-5-1', label: 'Claude Fable 5.1', family: 'Claude 5', recommendation: 'frontier', agentEffort: 'high', legacy: true }),
   anthropicModel({ id: 'claude-opus-5', label: 'Claude Opus 5', family: 'Claude 5', recommendation: 'frontier', agentEffort: 'high', legacy: true }),
   anthropicModel({ id: 'claude-fable-5', label: 'Claude Fable 5', family: 'Claude 5', recommendation: 'frontier', agentEffort: 'high', legacy: true }),
   anthropicModel({ id: 'claude-sonnet-5', label: 'Claude Sonnet 5', family: 'Claude 5', recommendation: 'balanced', agentEffort: 'high', legacy: true }),
