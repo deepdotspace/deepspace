@@ -1,5 +1,13 @@
 # create-deepspace
 
+## 0.47.1
+
+### Patch Changes
+
+- App owners and collaborators can edit a deployed record room with `deepspace data sql --write`, query a read-only snapshot with `deepspace data sql`, or save it with `deepspace data export`. The platform checks membership on every request. App activity identifies who requested live SQL or downloaded a snapshot.
+
+  Hosted apps retire `/api/debug`, including deployments with `ALLOW_DEBUG_ROUTES` enabled. Local diagnostics use `DEEPSPACE_DEV`. Existing apps can use the new CLI without redeploying.
+
 ## 0.47.0
 
 ## 0.46.0

@@ -102,6 +102,8 @@ function releaseDetail(_e: RemoteActivityEvent, s: EventSummary): string {
 /** A Map, not an object: `kind` is server data, and a plain lookup would also find inherited keys. */
 const EVENT_DETAIL = new Map<string, EventDetail>([
   ['push', pushDetail],
+  ['data.sql.requested', (e) => e.subjectId ?? 'app-wide room'],
+  ['data.export', (e) => e.subjectId ?? 'app-wide room'],
   ['workspace.created', (_e, s) => `${quotedTask(s)} from ${shortOid(s.baseOid)}`],
   ['workspace.synced', syncedDetail],
   [
@@ -132,7 +134,7 @@ export function formatEvent(
 export default defineDeepspaceCommand({
   meta: {
     name: 'activity',
-    description: "The app's coordination feed (pushes, workspaces, releases)",
+    description: "The app's coordination feed (pushes, workspaces, releases, room data access)",
   },
   args: {
     since: {

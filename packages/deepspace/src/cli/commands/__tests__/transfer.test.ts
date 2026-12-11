@@ -65,6 +65,7 @@ describe('accept', () => {
     await sub('accept').run({ args: { app: APP, json: false } })
 
     expect(lines.join('\n')).toContain('2 collaborator(s) added by the previous owner stay on the app')
+    expect(lines.join('\n')).toContain('live room data')
     expect(lines.join('\n')).toContain(`app collaborators list --app ${APP}`)
 
     lines.length = 0

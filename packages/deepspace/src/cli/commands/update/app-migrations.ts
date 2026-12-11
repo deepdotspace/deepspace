@@ -13,6 +13,7 @@ import {
   INTEGRATION_ALLOWLIST_MIGRATION_ID,
   INTEGRATIONS_SIGN_IN_MIGRATION_ID,
   JOB_VISIBILITY_MIGRATION_ID,
+  LOCAL_DEBUG_ROUTES_MIGRATION_ID,
   PUBLIC_PAGE_SEO_MIGRATION_ID,
   ROUTE_PARAM_LOOKUPS_MIGRATION_ID,
   SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,
@@ -55,10 +56,10 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
   },
   {
     id: SECURE_ROOM_BOUNDARIES_MIGRATION_ID,
-    description: 'Secure room identity, job mutations, and production debug routes',
+    description: 'Secure room identity, job mutations, and local debug routes',
     files: ['app-owned room proxy', 'AppJobRoom', 'debug-route handler'],
     guidance:
-      'Forward verified room identity with authenticatedRoomRequest() rather than URL query parameters. Give AppJobRoom an authorizeWrite role check, and require verified admin access inside enabled debug routes.',
+      'Forward verified room identity with authenticatedRoomRequest() rather than URL query parameters. Give AppJobRoom an authorizeWrite role check, and require verified admin access inside local debug routes.',
   },
   {
     id: ACTION_TOOLS_DELETE_WHERE_MIGRATION_ID,
@@ -150,6 +151,13 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     files: ['src/server/http-routes.ts', 'src/integrations.ts'],
     guidance:
       "Apply promptly; any signed-in visitor could run an unlisted integration on the owner's credits. Apply 2026-11-route-param-lookups first. In http-routes.ts, in /api/integrations/:name/:endpoint, read the entry with `integrationConfig(integrations, name)` (own keys, then a `'*'` entry) instead of `lookupOwn`, and return 404 when the path or the entry is missing. Build the forwarded headers with `integrationHeaders(c.env, billingMode, callerJwt, contentType)` and answer 401 (user billing) or 503 (developer billing, no APP_OWNER_JWT yet) when it returns null; both helpers come from 'deepspace/worker'. Check `provider` with `SAFE_PATH_SEGMENT` in the OAuth disconnect route. Then list every integration the app calls in src/integrations.ts (`useVoiceAgent` needs 'openai-realtime'), or add `'*': { billing: 'user' }` to keep allowing unlisted ones on the caller's credits. If the app was deployed before 2026-11-16 with `actions[name]` in action-routes.ts, any signed-in user could have read its env, APP_OWNER_JWT included: run `deepspace app rotate-credentials` and redeploy, and rotate any provider keys the app keeps in its secrets.",
+  },
+  {
+    id: LOCAL_DEBUG_ROUTES_MIGRATION_ID,
+    description: 'Keep the record-room debug proxy local to dev and test',
+    files: ['src/server/http-routes.ts or the app-owned debug proxy', 'worker.ts'],
+    guidance:
+      "In the /api/debug/* proxy, return 404 unless c.env.DEEPSPACE_DEV === 'true'. Keep the existing sign-in and admin checks. Declare DEEPSPACE_DEV?: string in the Worker env type and remove ALLOW_DEBUG_ROUTES if no app code uses it. If the proxy was its only consumer, delete the unused ALLOW_DEBUG_ROUTES secret in each affected config. For deployed data, use `deepspace data sql --write` or `deepspace data export`.",
   },
   {
     id: SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,

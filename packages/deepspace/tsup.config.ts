@@ -153,6 +153,8 @@ export default defineConfig([
   },
   {
     entry: { cli: 'src/cli/cli.ts' },
+    // SQLite is a prefix-only Node builtin, including in lazy imports.
+    removeNodeProtocol: false,
     format: ['esm'],
     sourcemap: true,
     external: ['citty', '@clack/prompts', /^node:.*/],

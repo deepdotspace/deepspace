@@ -36,6 +36,7 @@ import {
 } from './lib/command-suggestions'
 import { DEEPSPACE_ENV } from './env'
 import login from './commands/login'
+import data from './commands/data'
 import agentAccount from './commands/agent-account'
 import logout from './commands/logout'
 import dev from './commands/dev'
@@ -219,6 +220,7 @@ const main = defineCommand({
   },
   subCommands: {
     status,
+    data,
     activity,
     // Production log tail (arrived from main after the re-tree; a top-level
     // observability verb alongside `activity`, not an `app` subcommand — it

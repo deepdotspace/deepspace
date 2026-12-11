@@ -180,7 +180,7 @@ const accept = defineDeepspaceCommand({
       } else if (!replayed && inheritedCollaborators && inheritedCollaborators.length > 0) {
         console.log(
           `▲ ${inheritedCollaborators.length} collaborator(s) added by the previous owner stay on the app ` +
-            `with deploy and secrets access — review with \`deepspace app collaborators list --app ${app}\`.`,
+            `with access to deployments, secrets and live room data. Review with \`deepspace app collaborators list --app ${app}\`.`,
         )
       }
     }

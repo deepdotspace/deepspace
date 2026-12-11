@@ -95,14 +95,11 @@ export class RecordRoom<E = Record<string, unknown>> extends BaseRoom<E> {
   }
 
   /**
-   * The HTTP debug API (`/api/debug/*`) runs arbitrary SQL and role changes
-   * with no auth of its own, so it is gated here at the DO's single ingress.
-   * Off unless a deployment opts in with `ALLOW_DEBUG_ROUTES=true`
-   * (`deepspace dev start`/`test run` set it automatically). Deployments holding shared
-   * data override this to always return false.
+   * Local dev/test routes run privileged queries. Enforce the local-runtime
+   * boundary at the room itself, including calls from older app proxies.
    */
   protected get debugRoutesEnabled(): boolean {
-    return (this.env as { ALLOW_DEBUG_ROUTES?: unknown })?.ALLOW_DEBUG_ROUTES === 'true'
+    return (this.env as { DEEPSPACE_DEV?: unknown })?.DEEPSPACE_DEV === 'true'
   }
 
   constructor(

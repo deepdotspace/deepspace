@@ -44,6 +44,7 @@ interface TestEnv {
   DEEPSPACE_APP_ID?: string
   OWNER_USER_ID?: string
   ALLOW_DEBUG_ROUTES?: string
+  DEEPSPACE_DEV?: string
   RECORD_ROOMS?: DurableObjectNamespace
   YJS_ROOMS?: DurableObjectNamespace
   CANVAS_ROOMS?: DurableObjectNamespace
@@ -938,11 +939,11 @@ describe('generated worker route owners', () => {
     expect(apiFetch).not.toHaveBeenCalled()
   })
 
-  it('requires owner/admin auth after production debug routes are enabled', async () => {
+  it('keeps debug local and requires admin access there', async () => {
     const app = new Hono<TestContext>()
     registerAuthAndIntegrationRoutes(app)
     const baseEnv = {
-      ALLOW_DEBUG_ROUTES: 'true',
+      DEEPSPACE_DEV: 'true',
       AUTH_JWT_ISSUER: TEST_JWT_ISSUER,
       AUTH_JWT_PUBLIC_KEY: TEST_JWT_PUBLIC_KEY,
       DEEPSPACE_APP_ID: 'app_test',
@@ -989,6 +990,13 @@ describe('generated worker route owners', () => {
       env({ ...baseEnv, RECORD_ROOMS: ownerRooms }),
     )
     expect(owner.status).toBe(204)
+
+    const deployed = await app.request(
+      'https://app.test/api/debug/status',
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+      env({ ...baseEnv, DEEPSPACE_DEV: undefined, ALLOW_DEBUG_ROUTES: 'true', RECORD_ROOMS: ownerRooms }),
+    )
+    expect(deployed.status).toBe(404)
   })
 
   it('strips caller identity before a generic WebSocket reaches its room', async () => {

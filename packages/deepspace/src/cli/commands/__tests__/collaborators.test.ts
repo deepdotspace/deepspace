@@ -43,9 +43,9 @@ async function runAdd(
 }
 
 describe('collaborators add discloses what it grants', () => {
-  const GRANTS = ['deploy', 'secrets:read', 'secrets:write']
+  const GRANTS = ['deploy', 'secrets:read', 'secrets:write', 'data:read', 'data:write']
 
-  it('names secrets access on the human line, not just deploy', async () => {
+  it('discloses access to plaintext secrets and live data', async () => {
     const { stdout } = await runAdd(
       { status: 'added', collaborator: { userId: 'usr_1', emailDisplay: EMAIL } },
       false,
@@ -54,6 +54,7 @@ describe('collaborators add discloses what it grants', () => {
     expect(line).toContain(EMAIL)
     expect(line).toContain('secret')
     expect(line).toContain('plaintext')
+    expect(line).toContain('export or edit live record-room data')
     // The two things the grant does NOT confer stay stated too.
     expect(line).toContain('cannot undeploy or transfer')
   })

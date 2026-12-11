@@ -14,6 +14,7 @@ vi.mock('../app-tokens', () => ({
   fetchAppIdentityToken: vi.fn(async () => 'identity-token'),
 }))
 
+import { LOCAL_DEBUG_ROUTES_MIGRATION_ID } from '../../../shared/protocol/app-migrations'
 import { writeDevVars } from '../dev-vars'
 import { renderSecretsCache } from '../secrets'
 
@@ -47,9 +48,28 @@ describe('writeDevVars', () => {
     expect(body).toContain('APP_IDENTITY_TOKEN=identity-token')
     // The local-run flag app code branches on (never deployed).
     expect(body).toContain('DEEPSPACE_DEV=true')
+    // A pre-migration app proxy still checks the old name locally.
+    expect(body).toContain('ALLOW_DEBUG_ROUTES=true')
     // The store block, after the SDK section so a store value wins locally.
     expect(body).toContain(`# App secrets · config prd · app ${APP_ID}`)
     expect(body).toContain('API_KEY=v1')
+  })
+
+  it('omits the legacy local default once the app has migrated', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'ds-devvars-'))
+    writeFileSync(join(dir, 'deepspace.migrations.json'), JSON.stringify([LOCAL_DEBUG_ROUTES_MIGRATION_ID]))
+    await writeDevVars(dir, 'user-1', 'caller-jwt', undefined, { appId: APP_ID })
+
+    const body = readFileSync(join(dir, '.dev.vars'), 'utf8')
+    expect(body).toContain('DEEPSPACE_DEV=true')
+    expect(body).not.toContain('ALLOW_DEBUG_ROUTES')
+  })
+
+  it('can still start a local session with a malformed app migration ledger', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'ds-devvars-'))
+    writeFileSync(join(dir, 'deepspace.migrations.json'), '{broken')
+    await writeDevVars(dir, 'user-1', 'caller-jwt', undefined, { appId: APP_ID })
+    expect(readFileSync(join(dir, '.dev.vars'), 'utf8')).toContain('ALLOW_DEBUG_ROUTES=true')
   })
 
   it('resolves token mints and file URLs through DEEPSPACE_*_URL overrides', async () => {

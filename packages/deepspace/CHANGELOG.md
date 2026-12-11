@@ -1,5 +1,14 @@
 # deepspace
 
+## 0.47.1
+
+### Patch Changes
+
+- Documentation sites show Markdown images. `![alt](src)`, an image inside a link (such as a badge) and raw `<img>` now render as images; before, they were published as escaped `<img …>` text. Remote `https:` images work in all three forms. Local images from the documentation folder work only as inline `![alt](./path)`, not in raw `<img>` or reference-style images. An image with a `javascript:` or `data:` source is removed.
+- App owners and collaborators can edit a deployed record room with `deepspace data sql --write`, query a read-only snapshot with `deepspace data sql`, or save it with `deepspace data export`. The platform checks membership on every request. App activity identifies who requested live SQL or downloaded a snapshot.
+
+  Hosted apps retire `/api/debug`, including deployments with `ALLOW_DEBUG_ROUTES` enabled. Local diagnostics use `DEEPSPACE_DEV`. Existing apps can use the new CLI without redeploying.
+
 ## 0.47.0
 
 ### Minor Changes

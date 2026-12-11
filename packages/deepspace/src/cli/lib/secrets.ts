@@ -21,8 +21,7 @@ import { InputError } from './cli-errors'
  * Names a user may not set as an app secret. `RESERVED_BINDING_NAMES` covers
  * runtime bindings the platform injects; `API_WORKER_URL`/`PLATFORM_WORKER_URL`
  * are SDK-managed env that isn't a binding (so absent from that set) but is
- * still platform-owned. `ALLOW_DEBUG_ROUTES` is deliberately NOT here — it's a
- * normal, user-settable flag. Rejecting these client-side gives a clear message
+ * still platform-owned. Rejecting these client-side gives a clear message
  * instead of a raw server `(400)` that leaks the API path.
  */
 const RESERVED_SECRET_NAMES = new Set([

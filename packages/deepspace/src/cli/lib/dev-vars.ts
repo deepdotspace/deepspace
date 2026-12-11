@@ -16,6 +16,8 @@
  * deleted all of it.
  */
 
+import { LOCAL_DEBUG_ROUTES_MIGRATION_ID } from '../../shared/protocol/app-migrations'
+import { readAppliedAppMigrations } from '../commands/update/app-migrations'
 import { effectivePlatformUrls } from '../env'
 import { ApiError } from './api'
 import { readAppId } from './app-identity'
@@ -44,6 +46,17 @@ function requireAppIdFor(appDir: string, wranglerEnv?: string): string {
   // The same coded refusal (`app_not_initialized` / `no_app_id_for_env`) every
   // other command gives for this state — dev/test used to throw a bare Error.
   throw appTargetMissingError(appDir, wranglerEnv)
+}
+
+/** Older app-owned proxies still read the former debug flag in local runs. */
+function needsLegacyDebugDefault(appDir: string): boolean {
+  try {
+    return !readAppliedAppMigrations(appDir).includes(LOCAL_DEBUG_ROUTES_MIGRATION_ID)
+  } catch (error) {
+    // Deploy/update report malformed ledgers. Dev/test can still serve the app.
+    if (error instanceof Refusal && error.code === 'invalid_migration_manifest') return true
+    throw error
+  }
 }
 
 /** Write the whole file from platform truth + the store cache. */
@@ -91,14 +104,7 @@ export async function writeDevVars(
     throw err
   }
 
-  // Wrangler requires quotes around multi-line PEM values. ALLOW_DEBUG_ROUTES
-  // is local-only here: deploys ship the store, so this value never reaches
-  // production — a store entry for the same key lands later in the file and
-  // wins locally too (dotenv last-write).
-  //
-  // DEEPSPACE_DEV is the one way app code tells a local run from a deployed
-  // Worker (a dev-only mock endpoint, a looser allowlist in tests). It is a
-  // reserved name, so no deployed app can set it.
+  // Wrangler requires quotes around multi-line PEM values.
   const sdkVars = [
     `AUTH_JWT_PUBLIC_KEY="${publicKey}"`,
     `AUTH_JWT_ISSUER=${urls.auth}/api/auth`,
@@ -108,8 +114,8 @@ export async function writeDevVars(
     `OWNER_USER_ID=${ownerId}`,
     `APP_OWNER_JWT=${appOwnerJwt}`,
     `APP_IDENTITY_TOKEN=${appIdentityToken}`,
-    `ALLOW_DEBUG_ROUTES=true`,
     `DEEPSPACE_DEV=true`,
+    ...(needsLegacyDebugDefault(appDir) ? ['ALLOW_DEBUG_ROUTES=true'] : []),
   ].join('\n')
 
   const devVarsPath = devVarsPathFor(appDir)

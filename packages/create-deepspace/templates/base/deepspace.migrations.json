@@ -16,5 +16,6 @@
   "2026-11-job-visibility",
   "2026-11-sign-in-return",
   "2026-12-integration-allowlist",
-  "2026-12-scaffold-focus-and-popups"
+  "2026-12-scaffold-focus-and-popups",
+  "2026-12-local-debug-routes"
 ]

@@ -70,6 +70,7 @@ export { SIGN_IN_RETURN_COOKIE, signInReturnPath } from './shared/sign-in-return
 // the browser integration client instead of maintaining a second decoder.
 export { normalizeApiError } from './shared/api-error'
 export type { ApiErrorIssue, NormalizedApiError } from './shared/api-error'
+export { isLiveSqlResult, LIVE_SQL_PRECISION_WARNING } from './shared/live-sql'
 export { BodyTooLargeError, readBoundedBodyText } from './shared/bounded-body'
 // `deepspace logs` wire DTO — the single source of truth shared with the CLI,
 // the dashboard, and the platform telemetry reader (deploy-worker).

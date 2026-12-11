@@ -1,15 +1,4 @@
-/**
- * RecordRoom debug-route gating tests.
- *
- * The HTTP debug API (`/api/debug/*`) runs arbitrary SQL and role changes
- * with no auth of its own. It must only answer when the deployment opts in
- * via `ALLOW_DEBUG_ROUTES=true`, enforced at the DO's own ingress so no
- * caller (app worker, platform worker, a future one) can forget the gate.
- *
- * Before this gate, any request that reached the DO ran debug unconditionally.
- * On the platform's shared-data DO that meant one authenticated user could
- * dump or mutate every app's records.
- */
+/** Verify the local-only boundary even when an old app proxy forwards a request. */
 
 import { describe, it, expect } from 'vitest'
 import Database from 'better-sqlite3'
@@ -82,18 +71,22 @@ const debugStatus = () =>
 // ---------------------------------------------------------------------------
 
 describe('RecordRoom: debug route gating', () => {
-  it('returns 404 for /api/debug/* when ALLOW_DEBUG_ROUTES is absent', async () => {
+  it('returns 404 for /api/debug/* outside dev/test', async () => {
     const res = await makeRoom({}).fetch(debugSql())
     expect(res.status).toBe(404)
   })
 
-  it('returns 404 when ALLOW_DEBUG_ROUTES is set to anything but "true"', async () => {
-    const res = await makeRoom({ ALLOW_DEBUG_ROUTES: '1' }).fetch(debugSql())
-    expect(res.status).toBe(404)
-  })
+  it.each(['sql', 'status', 'user-role', 'set-role', 'records/users', 'query'])(
+    'returns 404 for %s even when an old deployment has the debug secret',
+    async (route) => {
+      const room = makeRoom({ ALLOW_DEBUG_ROUTES: 'true' })
+      const res = await room.fetch(new Request('https://do/api/debug/' + route, { method: 'POST' }))
+      expect(res.status).toBe(404)
+    },
+  )
 
-  it('serves debug when ALLOW_DEBUG_ROUTES === "true"', async () => {
-    const res = await makeRoom({ ALLOW_DEBUG_ROUTES: 'true' }).fetch(debugStatus())
+  it('serves debug during a local dev/test run', async () => {
+    const res = await makeRoom({ DEEPSPACE_DEV: 'true' }).fetch(debugStatus())
     expect(res.status).toBe(200)
     const body = (await res.json()) as { users: unknown[]; connections: unknown[] }
     expect(Array.isArray(body.users)).toBe(true)
@@ -102,7 +95,7 @@ describe('RecordRoom: debug route gating', () => {
 
   it('a subclass that pins debug off returns 404 even with the flag set', async () => {
     const room = new ShieldedRoom(makeState(new Database(':memory:')), {
-      ALLOW_DEBUG_ROUTES: 'true',
+      DEEPSPACE_DEV: 'true',
     })
     const res = await room.fetch(debugStatus())
     expect(res.status).toBe(404)

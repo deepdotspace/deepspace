@@ -129,22 +129,6 @@ function ok(json: boolean, data: Record<string, unknown>, human: () => void): vo
   else human()
 }
 
-/**
- * Warn (once) when a write turns on the privileged debug API. Applies to
- * every write path that can carry it — `set` and `upload` alike. Returns true
- * when it warned, so callers can skip the generic "run deploy" line (this
- * message already tells the user to redeploy).
- */
-function warnIfDebugRoutesEnabled(secrets: Record<string, string>): boolean {
-  if (secrets.ALLOW_DEBUG_ROUTES !== 'true') return false
-  console.warn(
-    '\n⚠  ALLOW_DEBUG_ROUTES=true enables the owner/admin debug API on the deployed app —\n' +
-      '   those users can read and mutate any app record through /api/debug/*. Redeploy to apply;\n' +
-      '   `deepspace secrets delete ALLOW_DEBUG_ROUTES` (then redeploy) turns it back off.',
-  )
-  return true
-}
-
 const APPLY_HINT = 'Run `deepspace deploy` to apply — secrets take effect at deploy time.'
 /** The same fact for `--json`, which never sees APPLY_HINT: a store write is
  *  not live until the next deploy. */
@@ -266,10 +250,8 @@ const set = defineCommand({
       { appId: t.appId, config: t.configName, set: Object.keys(secrets), ...APPLIES_AT_DEPLOY },
       () => {
         console.log(`Set ${n} secret${n === 1 ? '' : 's'} in ${t.configName}.`)
-        if (!warnIfDebugRoutesEnabled(secrets)) {
-          console.log(APPLY_HINT)
-          console.log(LOCAL_DEV_HINT)
-        }
+        console.log(APPLY_HINT)
+        console.log(LOCAL_DEV_HINT)
       },
     )
   },
@@ -401,8 +383,7 @@ const upload = defineCommand({
       },
       () => {
         console.log(`Uploaded ${uploaded.length} secrets to ${t.configName}.`)
-        // A file can turn on the debug API just like `set` can — warn either way.
-        if (!warnIfDebugRoutesEnabled(secrets)) console.log(APPLY_HINT)
+        console.log(APPLY_HINT)
       },
     )
   },

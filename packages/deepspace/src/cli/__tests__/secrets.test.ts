@@ -47,7 +47,7 @@ describe('validation', () => {
     expect(() => validateSecretName('A'.repeat(5000))).toThrow(/limit is 256/)
   })
 
-  it('rejects SDK-managed keys client-side but allows ALLOW_DEBUG_ROUTES', () => {
+  it('rejects SDK-managed keys and keeps legacy app secrets addressable', () => {
     // Reserved/SDK-injected keys can't be set as app secrets — fail fast with a
     // clear message instead of a server round-trip that leaks the API path.
     expect(() => validateSecretName('APP_OWNER_JWT')).toThrow(/managed by the DeepSpace SDK/)
@@ -55,7 +55,8 @@ describe('validation', () => {
     // SDK-managed env that isn't a runtime binding is rejected too (proposal §4).
     expect(() => validateSecretName('API_WORKER_URL')).toThrow(/managed by the DeepSpace SDK/)
     expect(() => validateSecretName('PLATFORM_WORKER_URL')).toThrow(/managed by the DeepSpace SDK/)
-    // ALLOW_DEBUG_ROUTES is a normal, user-settable config flag (off by default).
+    expect(() => validateSecretName('DEEPSPACE_DEV')).toThrow(/managed by the DeepSpace SDK/)
+    // Existing stores can still manage or delete this ordinary app-owned key.
     expect(validateSecretName('ALLOW_DEBUG_ROUTES')).toBe('ALLOW_DEBUG_ROUTES')
   })
 

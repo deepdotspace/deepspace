@@ -79,6 +79,9 @@ export const INTEGRATION_ALLOWLIST_MIGRATION_ID = '2026-12-integration-allowlist
  *  clicks bubbled to the trigger's ancestors. Optional for existing apps. */
 export const SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID = '2026-12-scaffold-focus-and-popups'
 
+/** The app-owned record-room debug proxy is restricted to local dev/test. */
+export const LOCAL_DEBUG_ROUTES_MIGRATION_ID = '2026-12-local-debug-routes'
+
 export type AppMigrationIdsValidation =
   | { valid: true; ids: string[] }
   | { valid: false; reason: string }

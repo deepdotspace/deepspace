@@ -74,6 +74,13 @@ describe('landIndex + formatEvent land labeling', () => {
     expect(formatEvent(synced)).toContain(`ws_01TEST → ${OID.slice(0, 10)}`)
   })
 
+  it('identifies the default or named room in a data export', () => {
+    expect(formatEvent(ev({ kind: 'data.export' }))).toContain('app-wide room')
+    expect(formatEvent(ev({ kind: 'data.export', subjectId: 'chat:one\ntwo' }))).toContain(
+      'chat:one\\x0atwo',
+    )
+  })
+
   it('renders an unknown event kind as a plain line instead of crashing', () => {
     const unknown = ev({ seq: 5, kind: 'some.future.kind', summary: { x: 1 } })
     expect(formatEvent(unknown)).toContain('some.future.kind')

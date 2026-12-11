@@ -1,6 +1,6 @@
 {
   "name": "deepspace",
-  "version": "0.47.0",
+  "version": "0.47.1",
   "engines": {
     "node": ">=22.15.0 <23 || >=24 <25 || >=26 <27"
   },
@@ -106,6 +106,7 @@
     "sanitize-html": "^2.18.1",
     "smol-toml": "^1.9.1",
     "yaml": "^2.9.0",
+    "yauzl": "^3.4.0",
     "yjs": "^13.6.0",
     "zod": "^4.5.4"
   },
@@ -170,6 +171,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/sanitize-html": "^2.16.1",
+    "@types/yauzl": "^3.4.0",
     "better-sqlite3": "^12.0.0",
     "clsx": "^2.1.1",
     "framer-motion": "^12.38.0",

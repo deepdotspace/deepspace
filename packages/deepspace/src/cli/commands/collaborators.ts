@@ -26,11 +26,17 @@ import { cliAction, defineDeepspaceCommand, Refusal } from '../lib/command'
  * reads and rewrites every app secret in plaintext, while the grant itself
  * said "can now deploy" and the envelope carried no field to check at all.
  */
-const COLLABORATOR_GRANTS = ['deploy', 'secrets:read', 'secrets:write'] as const
+const COLLABORATOR_GRANTS = [
+  'deploy',
+  'secrets:read',
+  'secrets:write',
+  'data:read',
+  'data:write',
+] as const
 
 const COLLABORATOR_GRANT_SENTENCE =
-  `grants ${COLLABORATOR_GRANTS.join(', ')} — they can deploy the app AND read and change ` +
-  'every app secret in plaintext; they cannot undeploy or transfer it'
+  `grants ${COLLABORATOR_GRANTS.join(', ')}. Collaborators can deploy the app, read and change ` +
+  'every app secret in plaintext, and export or edit live record-room data. They cannot undeploy or transfer the app'
 
 interface Collaborator {
   userId: string
@@ -110,7 +116,7 @@ const list = defineDeepspaceCommand({
 const add = defineDeepspaceCommand({
   meta: {
     name: 'add',
-    description: `Authorize someone on your app — ${COLLABORATOR_GRANT_SENTENCE}`,
+    description: `Adding a collaborator ${COLLABORATOR_GRANT_SENTENCE}`,
   },
   args: {
     email: {
@@ -294,7 +300,7 @@ const accept = defineDeepspaceCommand({
       console.log(
         res.alreadyMember
           ? `• You already have access to ${res.appId}.`
-          : `✓ You can now deploy ${res.appId}.`,
+          : `✓ You joined ${res.appId} as a collaborator.`,
       )
     }
     return {
@@ -310,6 +316,6 @@ const accept = defineDeepspaceCommand({
 // No `run()` on the parent: citty otherwise cascades it after each subcommand,
 // printing spurious help text.
 export default defineCommand({
-  meta: { name: 'collaborators', description: 'Manage who can deploy your app' },
+  meta: { name: 'collaborators', description: 'Manage app collaborators and invitations' },
   subCommands: { list, add, remove, cancel, invites, accept },
 })

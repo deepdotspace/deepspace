@@ -119,14 +119,8 @@ export interface Env extends DOBindings<typeof __DO_MANIFEST__> {
    */
   APP_OWNER_JWT: string
   /**
-   * Enables /api/debug/* only when exactly "true". The route still requires
-   * an authenticated app owner/admin. deepspace dev/test set it locally.
-   */
-  ALLOW_DEBUG_ROUTES?: string
-  /**
    * "true" only under `deepspace dev` and `deepspace test`, never in a
-   * deployed Worker. Branch on it for local-only behavior (a mock endpoint,
-   * a looser allowlist in tests) rather than on ALLOW_DEBUG_ROUTES.
+   * deployed Worker. Gates local-only routes, including /api/debug/*.
    */
   DEEPSPACE_DEV?: string
 }

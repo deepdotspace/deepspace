@@ -55,15 +55,14 @@ export interface ApiFetchInit extends RequestInit {
   heartbeat?: { timeoutMs: number }
 }
 
-export async function apiFetch<T>(
+export async function apiFetchResponse(
   baseUrl: string,
   token: string,
   path: string,
   init?: ApiFetchInit,
   isRetry = false,
-): Promise<T> {
+): Promise<Response> {
   let res: Response
-  let text: string
   const { heartbeat, ...requestInit } = init ?? {}
   try {
     const request: RequestInit = {
@@ -104,19 +103,10 @@ export async function apiFetch<T>(
   // this bearer or the stored session is invalid, and must retain its code.
   if (res.status === 401 && !isRetry && refreshAuthToken) {
     const fresh = await refreshAuthToken()
-    if (fresh && fresh !== token) return apiFetch<T>(baseUrl, fresh, path, init, true)
-  }
-  try {
-    text = await res.text()
-  } catch (err) {
-    throw new ApiError(
-      `Could not read the deploy service response at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}. Check your connection (and DEEPSPACE_DEPLOY_URL), then retry.`,
-      0,
-      'network_error',
-      path,
-    )
+    if (fresh && fresh !== token) return apiFetchResponse(baseUrl, fresh, path, init, true)
   }
   if (!res.ok) {
+    const text = await readResponseText(res, baseUrl, path)
     let msg = text
     let code: string | undefined
     // Everything the refusal carried BESIDES its sentence and slug — e.g. the
@@ -158,6 +148,31 @@ export async function apiFetch<T>(
     // they stay on the error's fields for DEBUG rendering and branching.
     throw new ApiError(msg || `Request failed (${res.status})`, res.status, code, path, details)
   }
+  return res
+}
+
+async function readResponseText(res: Response, baseUrl: string, path: string): Promise<string> {
+  try {
+    return await res.text()
+  } catch (err) {
+    throw new ApiError(
+      `Could not read the deploy service response at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}. Check your connection (and DEEPSPACE_DEPLOY_URL), then retry.`,
+      0,
+      'network_error',
+      path,
+    )
+  }
+}
+
+export async function apiFetch<T>(
+  baseUrl: string,
+  token: string,
+  path: string,
+  init?: ApiFetchInit,
+  isRetry = false,
+): Promise<T> {
+  const res = await apiFetchResponse(baseUrl, token, path, init, isRetry)
+  const text = await readResponseText(res, baseUrl, path)
   if (!text) return {} as T
   let parsed: unknown
   try {
