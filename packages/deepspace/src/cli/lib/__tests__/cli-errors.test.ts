@@ -18,7 +18,6 @@ import {
   CliExit,
   formatCliError,
   renderCliError,
-  wrapCommandErrors,
   errorCode,
   failureEnvelope,
   failureExitCode,
@@ -27,7 +26,6 @@ import {
   isMissingCwdError,
 } from '../cli-errors'
 import { ApiError } from '../api'
-import type { CommandDef } from 'citty'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -65,44 +63,6 @@ describe('formatCliError', () => {
     expect(formatCliError(new ApiError('A future failure.', 403, 'some_future_slug'))).toBe(
       'A future failure.',
     )
-  })
-})
-
-describe('wrapCommandErrors', () => {
-  it('wraps run() on the command and every nested subcommand', async () => {
-    const calls: string[] = []
-    const cmd = {
-      meta: { name: 'root' },
-      run: () => {
-        calls.push('root')
-      },
-      subCommands: {
-        child: {
-          meta: { name: 'child' },
-          run: () => {
-            calls.push('child')
-          },
-          subCommands: {
-            grandchild: {
-              meta: { name: 'grandchild' },
-              run: () => {
-                calls.push('grandchild')
-              },
-            },
-          },
-        },
-      },
-    } as unknown as CommandDef
-
-    const wrapped = wrapCommandErrors(cmd)
-    // Wrapped handlers still invoke the original run.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (wrapped.run as any)({})
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const subs = wrapped.subCommands as any
-    await subs.child.run({})
-    await subs.child.subCommands.grandchild.run({})
-    expect(calls).toEqual(['root', 'child', 'grandchild'])
   })
 })
 

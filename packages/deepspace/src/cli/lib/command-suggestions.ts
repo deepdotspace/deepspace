@@ -15,10 +15,6 @@ export interface UnknownCommand {
    * separates those cases.
    */
   executable: boolean
-  /** Everything the caller wrote AFTER the bad token — the positionals the
-   *  corrected command still needs. Without these the suggested action drops
-   *  them and refuses `missing_argument` when run. */
-  remainder: string[]
   /** The whole command arrived as ONE quoted argv token, e.g. `"auth whoami"`. */
   quotedToken?: true
 }
@@ -44,14 +40,9 @@ function splitTokenPath(
   return parts
 }
 
-/**
- * Verbs that destroy something. A guess is a guess: `rm` ranks `app files rm`
- * first and `delete` ranks `secrets delete` first, so an agent that pastes the
- * offered action deletes data it never named. These stay in the prose ("did you
- * mean …?") and are withheld from `action`, which is the executable channel —
- * a destructive command has to be typed on purpose.
- */
-const DESTRUCTIVE_VERBS = new Set(['rm', 'delete', 'remove', 'drop', 'clear', 'undeploy', 'kill', 'logout'])
+// A guessed command never owns a write. Even a quoted path may have
+// sensitive positionals or target flags that cannot safely be replayed.
+const SAFE_READS = new Set(['app list', 'app usage', 'app files list', 'auth whoami', 'status'])
 
 /**
  * Damerau-Levenshtein (optimal string alignment) for short command names.
@@ -119,11 +110,6 @@ export function closestCommandPath(
   return ranked[0]?.path ?? null
 }
 
-function takeLeadingPositionals(rest: string[]): string[] {
-  const stop = rest.findIndex((token) => token.startsWith('-'))
-  return stop === -1 ? rest : rest.slice(0, stop)
-}
-
 /**
  * Find the first invalid command token. Once a leaf command is reached, its
  * remaining positional arguments belong to that command and are not checked.
@@ -137,7 +123,7 @@ export function findUnknownCommand(
 
   for (const [index, token] of argv.entries()) {
     if (!table || token.startsWith('-')) return null
-    const command: CommandTreeNode | undefined = table[token]
+    const command: CommandTreeNode | undefined = Object.hasOwn(table, token) ? table[token] : undefined
     if (!command) {
       // Ranking, best evidence first. An UNAMBIGUOUS exact leaf name found
       // deeper in the tree beats everything: `app add alice@example.com`
@@ -172,17 +158,12 @@ export function findUnknownCommand(
       if (!suggestionPath) return null
       // Only the quoted-token case is certain enough to hand back as a
       // runnable `action` (see `executable` above); everything else is prose.
-      const guessed = suggestionPath.at(-1) ?? ''
+      const rest = argv.slice(index + 1)
       return {
-        attemptedPath: ['deepspace', ...accepted, token],
+        attemptedPath: ['deepspace', ...accepted, token.includes('=') ? '<argument>' : token],
         helpPath: ['deepspace', ...accepted],
         suggestion: ['deepspace', ...suggestionPath],
-        executable: split !== null && !DESTRUCTIVE_VERBS.has(guessed),
-        // POSITIONALS ONLY. The remainder exists so the corrected verb keeps
-        // the arguments it needs; carrying flags too meant `auth logn --email
-        // a@b --password hunter2` echoed the password into `action.argv`, and
-        // agents persist envelopes. Cut at the first `-` token.
-        remainder: takeLeadingPositionals(argv.slice(index + 1)),
+        executable: split !== null && SAFE_READS.has(suggestionPath.join(' ')) && rest.every((arg) => arg === '--json' || arg === '--json=true'),
         ...(split ? { quotedToken: true as const } : {}),
       }
     }

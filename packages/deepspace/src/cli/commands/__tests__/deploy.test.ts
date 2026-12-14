@@ -285,7 +285,7 @@ describe('external git source is selected from first-release evidence', () => {
       g(['remote', 'add', 'origin', 'git@github.com:acme/app.git'])
       writeFileSync(join(repo, 'wip.txt'), 'uncommitted deploy bytes\n')
 
-      expect(preflightDeployRepository({ appDir: repo, push: true, source: null })).toBeNull()
+      expect(preflightDeployRepository({ appDir: repo, push: true, source: null })).toMatchObject({ snapshot: { observedRepository: 'acme/app', dirty: true } })
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -2356,6 +2356,36 @@ describe('preflightDeployRepository', () => {
     }
   })
 
+  it.each(['commit', 'branch', 'remote'])('refuses a clean %s change during build before configuring a remote', async (change) => {
+    const repo = mkdtempSync(join(tmpdir(), 'ds-build-change-'))
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
+    try {
+      git('init', '-q', '-b', 'main')
+      git('config', 'user.email', 'test@example.com')
+      git('config', 'user.name', 'Test')
+      git('commit', '--allow-empty', '-qm', 'built revision')
+      const before = preflightDeployRepository({ appDir: repo, push: true, source: null })
+      if ('error' in before) throw new Error(before.error)
+      if (change === 'commit') git('commit', '--allow-empty', '-qm', 'unbuilt revision')
+      if (change === 'branch') git('switch', '-q', '-c', 'unbuilt')
+      if (change === 'remote') git('remote', 'add', 'origin', 'git@github.com:acme/other.git')
+      const remotes = git('remote', '-v')
+      const appId = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
+      await expect(syncDeployRepository({
+        appDir: repo, appId, deployUrl: 'https://deploy.test', token: 'fixture',
+        ...before, push: true, ignoreStale: false,
+        sourceState: { appId, source: null, revision: 0, registered: true },
+        output: {
+          json: true, nonInteractive: true, emitJson: vi.fn(), showIntro: vi.fn(),
+          die(message, code): never { throw new Error(code + ' ' + message) },
+        },
+      })).rejects.toThrow(/deploy_source_changed/)
+      expect(git('remote', '-v')).toEqual(remotes)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('does not impose commit-first rules on GitHub source or --no-push', () => {
     const missingRepo = join(tmpdir(), 'not-a-repository')
     expect(
@@ -2364,10 +2394,18 @@ describe('preflightDeployRepository', () => {
         push: true,
         source: { provider: 'github', repository: 'deepdotspace/example' },
       }),
-    ).toBeNull()
-    expect(preflightDeployRepository({ appDir: missingRepo, push: false, source: null })).toBeNull()
+    ).toMatchObject({ snapshot: { dirty: null, tip: null } })
+    expect(preflightDeployRepository({ appDir: missingRepo, push: false, source: null })).toMatchObject({ snapshot: { dirty: null, tip: null } })
   })
 })
+
+function githubSnapshot(appDir: string) {
+  const checked = preflightDeployRepository({
+    appDir, push: true, source: { provider: 'github', repository: 'deepdotspace/example' },
+  })
+  if ('error' in checked) throw new Error(checked.error)
+  return checked.snapshot
+}
 
 describe('manual GitHub deploy', () => {
   it('deploys a dirty GitHub working tree without GitHub verification or release lineage', async () => {
@@ -2395,6 +2433,7 @@ describe('manual GitHub deploy', () => {
         },
       }
       const result = await syncDeployRepository({
+        snapshot: githubSnapshot(repo),
         deployUrl: 'https://deploy.test',
         appDir: repo,
         appId: 'app_01ABCDEFGHJKMNPQRSTVWXYZ00',
@@ -2446,6 +2485,7 @@ describe('manual GitHub deploy', () => {
 
       const githubDeploy = (): Promise<unknown> =>
         syncDeployRepository({
+          snapshot: githubSnapshot(repo),
           deployUrl: 'https://deploy.test',
           appDir: repo,
           appId: 'app_01ABCDEFGHJKMNPQRSTVWXYZ00',
@@ -2514,9 +2554,6 @@ describe('deployBuiltBundle codes a codeless server failure', () => {
   })
 
   it('falls back to deploy_failed when the server sends no code of its own', async () => {
-    // The json-mode output captures process.stdout.write at CONSTRUCTION and
-    // emits the envelope through that captured reference, so the spy has to
-    // be installed before createDeployOutput runs.
     const lines: string[] = []
     const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
       lines.push(String(chunk))
@@ -2551,7 +2588,10 @@ describe('deployBuiltBundle codes a codeless server failure', () => {
       })
     }) as never)
 
+    const exitHandlers = process.listenerCount('exit')
     const output = createDeployOutput(true)
+    expect(process.stdout.write).toBe(stdoutSpy)
+    expect(process.listenerCount('exit')).toBe(exitHandlers + 1)
     const spinner = { start: () => {}, stop: () => {}, message: () => {} }
     const bundle = {
       worker: {
@@ -2587,6 +2627,7 @@ describe('deployBuiltBundle codes a codeless server failure', () => {
         spinner: spinner as never,
       }),
     ).rejects.toThrow()
+    expect(process.listenerCount('exit')).toBe(exitHandlers)
     stdoutSpy.mockRestore()
 
     const envelope = JSON.parse(
@@ -2614,6 +2655,17 @@ describe("forbiddenDeployMessage (deploy `forbidden` = another account's app)", 
     expect(msg).toContain('signed in as me@x.test')
     expect(msg).toContain('deepspace app collaborators add me@x.test')
     expect(msg).toContain('deepspace app init --new-id')
+  })
+
+  it('scopes both the collaborator grant and fork guidance to the selected app', () => {
+    const app = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
+    const msg = forbiddenDeployMessage(app, token({ email: 'me@x.test' }), 'qa blue')
+    expect(msg).toContain(`collaborators add me@x.test --app ${app}`)
+    expect(msg).toContain("app init --new-id --env 'qa blue'")
+    const rename = { fromHost: 'old', toHost: 'new' }
+    expect(renameRefusalMessage(rename, 'qa')).toContain('app init --new-id --env qa')
+    expect(renamePromptMessage(rename, 'qa')).toContain('app init --new-id --env qa')
+    expect(renamePromptMessage(rename, '-qa')).toContain('app init --new-id --env=-qa')
   })
 
   it('degrades to the user id, then to a generic account, without throwing', () => {

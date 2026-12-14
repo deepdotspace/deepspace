@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  appTargetMissingError,
   prepareAppTarget,
   matchAppSelector,
   parseAppArg,
@@ -130,7 +131,7 @@ describe('named-environment app targets', () => {
 
   it('uses the locally validated id once, even when registration is permitted', async () => {
     await inApp(async () => {
-      const read = vi.spyOn(identity, 'readAppId')
+      const read = vi.spyOn(identity, 'readAppIdentity')
       const register = vi.spyOn(appRegistration, 'ensureAppRegistered')
       try {
         await expect(
@@ -382,13 +383,23 @@ describe('committed-placeholder healing (placeholder_committed)', () => {
   it('a committed placeholder refuses with its own code and an executable app init action', () => {
     const dir = committedRepo('name = "my-app"\n[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
     try {
-      expect(appRegistration.healBlocker(dir)).toBe('placeholder_committed')
-      const refusal = appRegistration.healRefusal(dir, undefined)
+      expect(thrownCode(() => prepareAppTarget(undefined, { appDir: dir, register: true }))).toBe('placeholder_committed')
+      const refusal = appTargetMissingError(dir, undefined)
       expect(refusal.code).toBe('placeholder_committed')
-      expect(refusal.action).toEqual({ cwd: dir, argv: ['deepspace', 'app', 'init'] })
+      expect('action' in refusal && refusal.action).toEqual({ cwd: dir, argv: ['deepspace', 'app', 'init'] })
       // The GitHub lane's exact hazard: the message must never imply this is
       // not a DeepSpace app (it is — its own scaffold, pushed to GitHub).
       expect(refusal.message).not.toContain('does not look like')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('diagnoses a missing local slot even when HEAD contains a placeholder', () => {
+    const dir = committedRepo('[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
+    try {
+      writeFileSync(join(dir, 'wrangler.toml'), 'name = "my-app"\n')
+      expect(thrownCode(() => prepareAppTarget(undefined, { appDir: dir, register: true }))).toBe('app_not_initialized')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -401,14 +412,16 @@ describe('committed-placeholder healing (placeholder_committed)', () => {
     )
     try {
       // Top level: the committed id is REAL — no placeholder evidence there.
-      expect(appRegistration.healBlocker(dir)).toBeNull()
+      expect(appRegistration.hasCommittedPlaceholder(dir)).toBe(false)
       // Staging: the committed placeholder blocks, and the remedy carries
       // --env — a bare `app init` reads the top level, finds the real id, and
       // says "already initialized" forever (adversarial review, PR #324).
-      expect(appRegistration.healBlocker(dir, 'staging')).toBe('placeholder_committed')
-      const refusal = appRegistration.healRefusal(dir, 'staging')
+      expect(thrownCode(() => prepareAppTarget(undefined, {
+        appDir: dir, wranglerEnv: 'staging', register: true,
+      }))).toBe('placeholder_committed')
+      const refusal = appTargetMissingError(dir, 'staging')
       expect(refusal.code).toBe('placeholder_committed')
-      expect(refusal.action?.argv).toEqual(['deepspace', 'app', 'init', '--env', 'staging'])
+      expect('action' in refusal && refusal.action?.argv).toEqual(['deepspace', 'app', 'init', '--env', 'staging'])
       expect(refusal.message).toContain('[env.staging.vars]')
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -423,7 +436,7 @@ describe('committed-placeholder healing (placeholder_committed)', () => {
     )
     git(dir, ['init', '-q', '-b', 'main'])
     try {
-      expect(appRegistration.healBlocker(dir)).toBeNull()
+      expect(prepareAppTarget(undefined, { appDir: dir, register: true })).toMatchObject({ registerIn: dir })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -1,6 +1,6 @@
 {
   "name": "deepspace",
-  "version": "0.47.2",
+  "version": "0.47.3",
   "engines": {
     "node": ">=22.15.0 <23 || >=24 <25 || >=26 <27"
   },
@@ -181,6 +181,7 @@
     "react-router-dom": "^7.1.0",
     "tailwind-merge": "^3.5.0",
     "tailwindcss": "4.2.2",
+    "toml-eslint-parser": "1.0.3",
     "tsup": "^8.3.0",
     "typescript": "^5.7.0",
     "vitest": "^4.1.0"

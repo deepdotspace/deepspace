@@ -10,12 +10,9 @@
  */
 
 import * as p from '@clack/prompts'
-import { readAppId } from '../lib/app-identity'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
-import { resolveAppSelector } from '../lib/app-target'
-import { hasWranglerConfig } from '../lib/wrangler-env'
-import { cliAction, defineDeepspaceCommand, Refusal } from '../lib/command'
+import { ownerTarget, ENV_ARG, localDeployAction } from '../lib/command-target'
+import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { requireConsent } from '../lib/consent'
 
 export default defineDeepspaceCommand({
@@ -29,11 +26,7 @@ export default defineDeepspaceCommand({
       description: 'App id or subdomain name (reads DEEPSPACE_APP_ID from wrangler.toml if omitted)',
       required: false,
     },
-    env: {
-      type: 'string',
-      description: 'wrangler.toml [env.<name>] block whose app to rotate (e.g. --env staging)',
-      required: false,
-    },
+    env: ENV_ARG,
     yes: {
       type: 'boolean',
       alias: 'y',
@@ -42,21 +35,7 @@ export default defineDeepspaceCommand({
     },
   },
   async run({ args }) {
-    const envName = typeof args.env === 'string' && args.env.trim() ? args.env.trim() : undefined
-    const token = await ensureToken()
-    const positional = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined
-    const appId = positional
-      ? await resolveAppSelector(DEPLOY_URL, token, positional)
-      : hasWranglerConfig(process.cwd())
-        ? (readAppId(process.cwd(), envName) ?? undefined)
-        : undefined
-    if (!appId) {
-      throw new Refusal(
-        'Provide an app id or subdomain name, or run from a DeepSpace app directory with a DEEPSPACE_APP_ID.',
-        'not_in_app_repo',
-      )
-    }
-
+    const { token, appId, appDir, wranglerEnv } = await ownerTarget(args.name, args.env)
     await requireConsent({
       yes: args.yes === true,
       json: args.json === true,
@@ -81,15 +60,16 @@ export default defineDeepspaceCommand({
         extra: { appId },
       })
     }
+    const action = localDeployAction(appDir, appId, wranglerEnv)
     if (!args.json) {
       p.outro(
-        `Revoked. The app's owner must run \`deepspace deploy\` now so ${appId} gets new credentials ` +
+        `Revoked. The app's owner must redeploy the matching checkout now so ${appId} gets new credentials ` +
           "(a collaborator's deploy restores files and user-billed calls, but owner-billed calls wait for the owner).",
       )
     }
     return {
       data: { appId, credentialsGeneration: body.credentialsGeneration ?? null, redeployRequired: true },
-      action: cliAction('deepspace', 'deploy'),
+      action,
     }
   },
 })

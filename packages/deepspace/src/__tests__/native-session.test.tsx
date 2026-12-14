@@ -170,7 +170,8 @@ describe('deepspace/native session', () => {
     await expect(getNativeAuthToken()).resolves.toBeNull()
 
     const first = fakeClient(null)
-    const second = fakeClient({ sessionToken: 's', accessToken: jwt('user-3') })
+    const accessToken = jwt('user-3')
+    const second = fakeClient({ sessionToken: 's', accessToken })
     second.finishLoading()
     await act(async () =>
       root.render(
@@ -195,7 +196,7 @@ describe('deepspace/native session', () => {
     await act(async () => first.emit(null))
     await flush()
     expect(latest).toMatchObject({ isSignedIn: true, userId: 'user-3' })
-    await expect(getNativeAuthToken()).resolves.toBe(jwt('user-3'))
+    await expect(getNativeAuthToken()).resolves.toBe(accessToken)
   })
 
   it('posts server actions through the bound client', async () => {

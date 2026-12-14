@@ -186,7 +186,7 @@ export const landWorkspaceCommand = defineDeepspaceCommand({
 
     const landedOid = resolveCommit(appDir, 'HEAD')!
     const validation = options.validate ? validateMergedTree(land, trunk, landedOid) : null
-    pushToTrunk(land, trunk, remoteTip)
+    pushToTrunk(land, trunk, remoteTip, landedOid)
     await recordLand(land, trunk, landedOid)
     spinner.stop(`Landed ${id} into ${intoBranch} at ${landedOid.slice(0, 10)}.`)
     return finishLand(land, options, { intoBranch, landedOid, validation })
@@ -232,7 +232,7 @@ interface LandContext extends Target {
 
 function landContext(target: Target, options: LandOptions, spinner: Spinner): LandContext {
   const id = inferWorkspaceId(target.appDir, options.workspace)
-  const resumeArgv = landResumeArgv(options)
+  const resumeArgv = [...landResumeArgv({ ...options, workspace: id }), '--app', target.appId]
   return {
     ...target,
     id,
@@ -296,7 +296,7 @@ async function publishWorkspaceLine(land: LandContext, headBefore: string) {
     // it bounds the secret scan to the commits this publish actually
     // uploads, and it is what lets the refusal tell "strictly behind" from a
     // real divergence. Without it the scan degrades to the tip tree alone.
-    pushWorkspaceRef(appDir, token, view.workspace.ref, headBefore, view.tipOid)
+    pushWorkspaceRef(land, view.workspace.ref, headBefore, view.tipOid)
   }
   const intoBranch = landIntoBranch(land, refs?.head)
   return { view, intoBranch }
@@ -408,9 +408,9 @@ function validateMergedTree(land: LandContext, trunk: Trunk, landedOid: string):
 }
 
 /** Scan what the merge carries onto trunk, then push it there. */
-function pushToTrunk(land: LandContext, trunk: Trunk, remoteTip: string | null): void {
+function pushToTrunk(land: LandContext, trunk: Trunk, remoteTip: string | null, landedOid: string): void {
   const { appDir, token, id, spinner } = land
-  const trunkSecret = committedSecretRefusal(appDir, resolveCommit(appDir, 'HEAD'), {
+  const trunkSecret = committedSecretRefusal(appDir, landedOid, {
     action: `land onto ${trunk.branch}`,
     then: 're-run the land',
     // The fetched trunk tip is what this push uploads against, so the scan
@@ -422,7 +422,7 @@ function pushToTrunk(land: LandContext, trunk: Trunk, remoteTip: string | null):
     spinner.stop('Secret in history.')
     throw new Refusal(trunkSecret.message, trunkSecret.code, { extra: { workspaceId: id } })
   }
-  const push = pushToSpace(appDir, token, `HEAD:${trunk.ref}`)
+  const push = pushToSpace(appDir, token, `${landedOid}:${trunk.ref}`)
   if (push.status === 'ref_conflict' || push.status === 'non_fast_forward') {
     spinner.stop('Trunk moved.')
     const reason = push.reason ?? push.summary
@@ -512,7 +512,7 @@ function finishLand(
   // worktree holding the npx-installed entry this process runs from, and the
   // shared output runtime resolves the action's interpreter only at print
   // time — too late.
-  const action = trunkCheckoutDir ? staleTrunkPullAction(trunkCheckoutDir, intoBranch, options.app) : null
+  const action = trunkCheckoutDir ? staleTrunkPullAction(trunkCheckoutDir, intoBranch, land.appId) : null
   const keepWorktree = Boolean(options['keep-worktree'])
   const cleanup = keepWorktree ? null : cleanupWorkspaceLocal(appDir, id, intoBranch, { expectedBranchOid: landedOid })
   const inOwnWorktree = !cleanup && inOwnLinkedWorktree(appDir, id)

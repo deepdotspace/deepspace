@@ -1,5 +1,7 @@
 import { projectArtifactForm } from '../../../shared/project-build'
 import * as p from '@clack/prompts'
+import { appInitCommand } from '../../lib/cli-format'
+import { progress } from '../../lib/progress'
 import { lookupOwn } from '../../../shared/lookup-own'
 import { readFileSync } from 'node:fs'
 import { ApiError } from '../../lib/api'
@@ -40,21 +42,21 @@ const RENAME_CONSEQUENCES =
  * and the commit-time 409 path below, so an agent meets the same text either
  * way. Non-interactive refusal:
  */
-export function renameRefusalMessage(rename: { fromHost: string; toHost: string }): string {
+export function renameRefusalMessage(rename: { fromHost: string; toHost: string }, envName?: string): string {
   return (
     `This deploy renames the app: ${rename.fromHost} → ${rename.toHost}. ` +
     `${RENAME_CONSEQUENCES} ` +
     'Confirmation needs an interactive terminal — re-run with --rename to approve the ' +
-    'rename, or `deepspace app init --new-id` if you meant a separate app.'
+    `rename, or \`${appInitCommand(envName, true)}\` if you meant a separate app.`
   )
 }
 
 /** Interactive rename confirmation. */
-export function renamePromptMessage(rename: { fromHost: string; toHost: string }): string {
+export function renamePromptMessage(rename: { fromHost: string; toHost: string }, envName?: string): string {
   return (
     `This deploy renames the app: ${rename.fromHost} → ${rename.toHost}. ` +
     `${RENAME_CONSEQUENCES} ` +
-    '(Meant a separate app? Run `deepspace app init --new-id` instead.) Rename?'
+    `(Meant a separate app? Run \`${appInitCommand(envName, true)}\` instead.) Rename?`
   )
 }
 
@@ -208,8 +210,8 @@ export async function deployBuiltBundle(options: DeployCommitOptions): Promise<D
   const { deployUrl, appId, appName, bundle, output, spinner } = options
   const auth = createDeployAuthSession(options.token, options.refreshToken)
   spinner.start(`Deploying ${appName}...`)
-  if (bundle.extraRoutes === true) p.log.info('Worker-first routing: all requests')
-  else if (bundle.extraRoutes.length) p.log.info(`Custom worker-first routes: ${bundle.extraRoutes.join(', ')}`)
+  if (bundle.extraRoutes === true) progress.info('Worker-first routing: all requests')
+  else if (bundle.extraRoutes.length) progress.info(`Custom worker-first routes: ${bundle.extraRoutes.join(', ')}`)
 
   await uploadDeployAssetsWithAuth({ deployUrl, appId, assets: bundle.assets, output, spinner }, auth)
   spinner.message(`Deploying ${appName}...`)
@@ -224,8 +226,8 @@ export async function deployBuiltBundle(options: DeployCommitOptions): Promise<D
   if (commit.response.status === 409 && commit.body.code === 'rename_required' && !options.rename) {
     spinner.stop('Rename confirmation needed')
     const rename = { fromHost: commit.body.fromHost ?? '', toHost: commit.body.toHost ?? '' }
-    if (output.nonInteractive) fail({ message: renameRefusalMessage(rename), code: 'rename_required' }, null)
-    const confirmed = await p.confirm({ message: renamePromptMessage(rename) })
+    if (output.nonInteractive) fail({ message: renameRefusalMessage(rename, options.envName), code: 'rename_required' }, null)
+    const confirmed = await p.confirm({ message: renamePromptMessage(rename, options.envName) })
     if (p.isCancel(confirmed) || !confirmed) fail({ message: 'Deploy cancelled.', code: 'rename_declined' }, null)
     renamedFrom = rename.fromHost
     spinner.start(`Deploying ${appName}...`)
@@ -235,7 +237,7 @@ export async function deployBuiltBundle(options: DeployCommitOptions): Promise<D
   const refusal = commitRefusal(commit.response, commit.body, options)
   if (refusal) fail(refusal)
 
-  p.log.info(`Platform commit: ${Math.round((Date.now() - started) / 1000)}s`)
+  progress.info(`Platform commit: ${Math.round((Date.now() - started) / 1000)}s`)
   warnAboutCommit(commit.body)
   return renamedFrom ? { ...commit.body, renamedFrom } : commit.body
 }
@@ -349,10 +351,10 @@ const COMMIT_CONFLICTS: Record<string, (body: DeployCommitResponse, options: Dep
   // No action, deliberately: integrating the live tip (`pull` on trunk,
   // `workspace land` from a workspace branch) or `--ignore-stale` is a
   // decision. It keeps exit 2 (`actionRequired`), since a local step remains.
-  stale_base: (body) => ({
+  stale_base: (body, { appId }) => ({
     message:
       body.error ??
-      'A newer release landed while you worked. Integrate it — `deepspace pull` when the live ' +
+      `A newer release landed while you worked. Integrate it — \`deepspace pull --app ${appId}\` when the live ` +
         'commit is on trunk, or land/`--ignore-stale` past a workspace-branch release — then redeploy.',
     code: 'stale_base',
     actionRequired: true,
@@ -373,14 +375,14 @@ const COMMIT_CONFLICTS: Record<string, (body: DeployCommitResponse, options: Dep
   // Another checkout's deploy of this app is between prepared and live.
   // Retrying once it lands is the whole remedy, so it is exit 2 with the
   // retry as the action.
-  release_in_progress: (body) => ({
+  release_in_progress: (body, { appId }) => ({
     message: body.blocked
       ? // Another release is uploading now or was left unfinished; the
         // platform's sentence says which and what ends it.
         `${body.error} This run built and uploaded fine but did not release.`
       : `${body.error ?? 'Another deploy of this app is already in progress'}. It is committing now — ` +
         'this run built and uploaded fine but did not release. Wait a moment and run the same deploy ' +
-        'again; if it keeps refusing for more than a couple of minutes, check `deepspace releases`.',
+        `again. If it keeps refusing for more than a couple of minutes, check \`deepspace releases --app ${appId}\`.`,
     code: 'release_in_progress',
     actionRequired: true,
     action: { cwd: process.cwd(), argv: ['deepspace', ...process.argv.slice(2)] },
@@ -402,15 +404,15 @@ export function commitRefusal(response: Response, body: DeployCommitResponse, op
 
 function warnAboutCommit(body: DeployCommitResponse): void {
   if (body.staleBaseGuard === 'skipped') {
-    p.log.warn(
+    progress.warn(
       'The stale-base guard was skipped (repo store unavailable) — this deploy was NOT ' +
         "checked against the live release. Verify you're not clobbering newer work.",
     )
   }
   if (body.bundleRetained === false) {
-    p.log.warn('This deploy is live, but its rollback bundle was not retained because the app storage quota is full.')
+    progress.warn('This deploy is live, but its rollback bundle was not retained because the app storage quota is full.')
   }
-  if (body.warning) p.log.warn(body.warning.message)
+  if (body.warning) progress.warn(body.warning.message)
 }
 
 export function assetManifest(
@@ -695,11 +697,11 @@ async function uploadDeployAssetsWithAuth(
     const missing = await requestAssetPlan(options, auth, byHash)
     const total = missing.length
     if (!total) {
-      p.log.info(`Assets: ${byHash.size} file(s), all already uploaded`)
+      progress.info(`Assets: ${byHash.size} file(s), all already uploaded`)
       return
     }
     const missingBytes = missing.reduce((sum, asset) => sum + asset.size, 0)
-    p.log.info(
+    progress.info(
       `Assets: ${byHash.size} file(s), uploading ${total} ` +
         `(${Math.ceil(missingBytes / 1024)} KiB); the rest are already stored`,
     )
@@ -722,7 +724,7 @@ async function uploadDeployAssetsWithAuth(
       await Promise.allSettled(workers)
       throw error
     }
-    p.log.info(`Uploaded ${total} file(s) in ${Math.round((Date.now() - uploadStarted) / 1000)}s`)
+    progress.info(`Uploaded ${total} file(s) in ${Math.round((Date.now() - uploadStarted) / 1000)}s`)
   } catch (error) {
     spinner.stop('Deploy failed')
     const code = error instanceof ApiError ? error.code : undefined

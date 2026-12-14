@@ -7,14 +7,7 @@
  * under `test`.
  */
 
-import {
-  defineCommand,
-  runMain,
-  runCommand,
-  renderUsage,
-  type ArgsDef,
-  type CommandDef,
-} from 'citty'
+import { defineCommand, renderUsage, type ArgsDef } from 'citty'
 // cross-spawn, not node:child_process: on Windows `npx` is `npx.cmd`, and since
 // Node's CVE-2024-27980 hardening a plain spawn/spawnSync refuses to exec a
 // .cmd (ENOENT / EINVAL) unless shell:true is set — which we won't do (rawArgs
@@ -23,12 +16,11 @@ import { sync as spawnSync } from 'cross-spawn'
 import { readFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { wrapCommandErrors, errorCode, formatCliError } from './lib/cli-errors'
-import { forTerminal, humanCommand, stripAnsi } from './lib/cli-format'
-import { stopActiveSpinner } from './lib/spinner'
+import { renderCliError, InputError } from './lib/cli-errors'
+import { forTerminal, humanCommand } from './lib/cli-format'
 import { writeStreamText } from './lib/stdio'
 import { executableAction, printAction, withSlug } from './lib/output'
-import { unknownOptionMessage, unknownOptionNamesFromRaw } from './lib/command'
+import { parseCommandArgs, selectCommand } from './lib/invocation'
 import {
   findUnknownCommand,
   type CommandTreeNode,
@@ -127,22 +119,6 @@ const create = defineCommand({
     },
   },
   run({ rawArgs }) {
-    // `--json` is forwarded like everything else, and the scaffolder has no
-    // JSON mode — so the documented first step of the lifecycle would die on
-    // `Unknown option '--json'` having written a human line and NO envelope,
-    // the one shape a machine caller cannot handle. Refuse it here, in the
-    // envelope an agent is already parsing, and say what to run instead.
-    if (rawArgs.includes('--json')) {
-      console.log(
-        JSON.stringify({
-          ok: false,
-          code: 'invalid_flags',
-          error:
-            '`app create` runs the interactive scaffolder, which has no JSON mode — its output is a directory, not a document. Run it without --json; every later command in the new app supports it.',
-        }),
-      )
-      process.exit(1)
-    }
     // Forward EVERY argument verbatim and pin the scaffolder to this CLI's own
     // version — `npm create deepspace@latest` used to drop all flags and could
     // fetch a create-deepspace newer than the running CLI.
@@ -158,9 +134,10 @@ const create = defineCommand({
         `Failed to run \`npx ${scaffolder}\`: ${err.message}` +
           (err.code === 'ENOENT' ? '\nIs Node.js (which provides npx) installed and on PATH?' : ''),
       )
-      process.exit(1)
+      process.exitCode = 1
+      return
     }
-    process.exit(res.status ?? 1)
+    process.exitCode = res.status ?? 1
   },
 })
 
@@ -246,35 +223,8 @@ const main = defineCommand({
     feedback,
     'git-credential': gitCredential,
   },
-  // No `run()` here — citty cascades parent run() AFTER subcommand finishes,
-  // which corrupts agent-friendly output (`--json`) and prints noise on every
-  // command. Citty's default behavior when no subcommand matches is to print
-  // help, which is what we want for `deepspace` with no args.
 })
 
-// Escaped errors (API failures, network hiccups) render as one clean line
-// instead of citty's default Error-object dump with a stack trace.
-//
-// For `--json` callers, drive runCommand ourselves: citty validates the argv and
-// throws its own CLIError BEFORE run() executes, so a parse failure (missing
-// required positional like `workspace attach` with no id, unknown command) never
-// reaches a command's own --json catch — runMain would print the human usage
-// page, which a machine consumer can't parse. Convert it into a coded JSON
-// refusal. `--help`/`-h` still goes through runMain so help stays read-only and
-// exits 0 regardless of --json (runCommand would ignore the flag and could run a
-// mutating command); everything else keeps runMain's behavior untouched.
-/**
- * Fail-fast unknown-command guard for the HUMAN path. citty's default for an
- * unknown (sub)command is to print usage and exit 0 — which lets a script or
- * agent driving a stale command surface read a typo as success. The --json
- * path already converts citty's E_UNKNOWN_COMMAND into a coded exit-1
- * refusal; this makes the exit-code contract uniform for everyone else.
- *
- * Walks the static subcommand tables only while tokens look like command
- * names: the first flag ends the walk (citty may still resolve a subcommand
- * placed after flags — that arrangement just isn't pre-checked), and a
- * command without subCommands consumes the rest of argv as its own args.
- */
 function commandTree(): Record<string, CommandTreeNode> {
   return (main.subCommands ?? {}) as Record<string, CommandTreeNode>
 }
@@ -291,164 +241,78 @@ function unknownCommandMessage(unknown: UnknownCommand): string {
   )
 }
 
-function assertKnownCommandPath(argv: string[]): void {
-  const unknown = findUnknownCommand(argv, commandTree())
-  if (!unknown) return
-  console.error(
-    `${unknownCommandMessage(unknown)}\n` +
-      `Run \`${unknown.helpPath.join(' ')} --help\` for the command list.`,
-  )
-  // Only a CERTAIN, non-destructive correction becomes a runnable line; a
-  // lexical guess stays prose. The caller's own positionals ride along, or the
-  // action would refuse `missing_argument` when run verbatim.
-  if (unknown.executable) {
-    printAction(
-      executableAction({
-        cwd: process.cwd(),
-        argv: [...unknown.suggestion, ...unknown.remainder],
-      }),
+async function execute(argv: string[], help: boolean, json: boolean): Promise<void> {
+  if (DEEPSPACE_ENV === 'invalid') {
+    throw new InputError(
+      `Invalid DEEPSPACE_ENV=${JSON.stringify(process.env.DEEPSPACE_ENV)}. Use staging, production or unset it.`,
+      'invalid_environment',
     )
   }
-  process.exit(1)
-}
+  if (argv.length === 1 && ['--version', '-v'].includes(argv[0])) {
+    console.log(pkg.version)
+    return
+  }
 
-/** Resolve the selected executable leaf using the same static tree shape citty
- * dispatches. All current command/argument definitions are synchronous. */
-function selectedLeaf(argv: string[]): {
-  command: CommandDef
-  rawArgs: string[]
-  path: string[]
-} | null {
-  let command: CommandDef = main
-  let remaining = argv
-  const path: string[] = []
-  const commandPrefixArgs: string[] = []
-  for (;;) {
-    const subCommands = command.subCommands as Record<string, CommandDef> | undefined
-    if (!subCommands || Object.keys(subCommands).length === 0) {
-      return { command, rawArgs: [...commandPrefixArgs, ...remaining], path }
+  const { command, path, rawArgs } = selectCommand(main, argv)
+  if (!command) {
+    const unknown = findUnknownCommand([...path, ...rawArgs], commandTree())
+    if (!unknown) throw new InputError('Unknown command.', 'unknown_command')
+    const error = unknownCommandMessage(unknown)
+    const action = unknown.executable
+      ? executableAction({
+          cwd: process.cwd(),
+          argv: [...unknown.suggestion, ...(json ? ['--json'] : [])],
+        })
+      : undefined
+    if (json) console.log(JSON.stringify({ ok: false, code: 'unknown_command', error, action }))
+    else {
+      console.error(
+        withSlug(
+          error + '\nRun `' + unknown.helpPath.join(' ') + ' --help` for the command list.',
+          'unknown_command',
+        ),
+      )
+      if (action) printAction(action)
     }
-    const index = remaining.findIndex((argument) => !argument.startsWith('-'))
-    if (index < 0) return { command, rawArgs: [...commandPrefixArgs, ...remaining], path }
-    const name = remaining[index]
-    const entry = Object.entries(subCommands).find(([key, child]) => {
-      if (key === name) return true
-      const alias = (child.meta as { alias?: string | string[] } | undefined)?.alias
-      return (Array.isArray(alias) ? alias : alias ? [alias] : []).includes(name)
-    })
-    if (!entry) return null
-    // Citty accepts leaf options such as `--json` before the subcommand. Keep
-    // those tokens and validate them against the eventual executable leaf;
-    // slicing them away here would recreate the silent-unknown bug at the
-    // root/group boundary.
-    commandPrefixArgs.push(...remaining.slice(0, index))
-    path.push(entry[0])
-    command = entry[1]
-    remaining = remaining.slice(index + 1)
+    process.exitCode = 1
+    return
   }
-}
-
-function assertKnownOptions(argv: string[]): void {
-  const selected = selectedLeaf(argv)
-  if (!selected || selected.path.join(' ') === 'app create') return
-  const args = (selected.command.args ?? {}) as ArgsDef
-  const unknown = unknownOptionNamesFromRaw(selected.rawArgs, args)
-  if (unknown.length === 0) return
-  const commandName = selected.path.join(' ') || 'deepspace'
-  const message = unknownOptionMessage(commandName, unknown, args)
-  if (argv.includes('--json')) {
-    console.log(JSON.stringify({ ok: false, code: 'unknown_option', error: message }))
-  } else {
-    console.error(withSlug(message, 'unknown_option'))
-  }
-  process.exit(1)
-}
-
-const rawArgs = process.argv.slice(2)
-const wantsHelp = rawArgs.some((arg) => arg === '--help' || arg === '-h')
-if (DEEPSPACE_ENV === 'invalid') {
-  const error =
-    `Invalid DEEPSPACE_ENV=${JSON.stringify(process.env.DEEPSPACE_ENV)}. ` +
-    'Use `staging`, `production`, or unset it; refusing to default to production.'
-  if (rawArgs.includes('--json') && !wantsHelp) {
-    console.log(JSON.stringify({ ok: false, code: 'invalid_environment', error }))
-  } else {
-    console.error(error)
-  }
-  process.exit(1)
-}
-if (!wantsHelp && !(rawArgs.length === 1 && ['--version', '-v'].includes(rawArgs[0]))) {
-  assertKnownOptions(rawArgs)
-}
-if (rawArgs.includes('--json') && !wantsHelp) {
-  const unknown = findUnknownCommand(rawArgs, commandTree())
-  if (unknown) {
-    console.log(
-      JSON.stringify({
-        ok: false,
-        code: 'unknown_command',
-        error: unknownCommandMessage(unknown),
-        // The corrected verb PLUS what the caller wrote after it: an action
-        // that drops the positionals refuses `missing_argument` when run
-        // verbatim, which is the one thing the action contract promises it
-        // will not do. Attached ONLY when the correction is executable
-        // (certain and non-destructive); a guess would hand an agent a
-        // different verb to execute against its own arguments.
-        ...(unknown.executable
-          ? {
-              action: executableAction({
-                cwd: process.cwd(),
-                argv: [...unknown.suggestion, ...unknown.remainder],
-              }),
-            }
-          : {}),
-      }),
+  if (help || (!command.run && rawArgs.length === 0)) {
+    // Citty renders only the immediate parent. Give it the complete prefix
+    // so nested usage lines are executable as printed.
+    const parent = path.length
+      ? { meta: { name: ['deepspace', ...path.slice(0, -1)].join(' '), version: pkg.version } }
+      : undefined
+    await writeStreamText(
+      process.stdout,
+      forTerminal(await renderUsage(command, parent)) + '\n\n',
     )
-    process.exit(1)
+    return
   }
-  runCommand(wrapCommandErrors(main), { rawArgs }).catch((err) => {
-    stopActiveSpinner()
-    // citty's CLIError carries a `.code` per condition; map each to its own
-    // stable slug (EARG = a missing/invalid positional or flag). A genuinely
-    // escaped run() error is already handled and consumed by wrapCommandErrors
-    // → renderCliError before this catch, so the errorCode() branch only
-    // guards the rare non-citty throw that reaches here.
-    const cittyCode =
-      err instanceof Error && err.name === 'CLIError' ? (err as { code?: string }).code : undefined
-    const code =
-      cittyCode === 'EARG'
-        ? 'missing_argument'
-        : cittyCode === 'E_UNKNOWN_COMMAND'
-          ? 'unknown_command'
-          : cittyCode === 'E_NO_COMMAND'
-            ? 'no_command'
-            : errorCode(err)
-    // formatCliError first (it rewrites the errors whose raw text names no
-    // fix — a vanished cwd reports `ENOENT … uv_cwd`), then stripAnsi: citty
-    // colorizes some messages (cyan) and its no-color check ignores a non-TTY
-    // stdout, so strip before it lands in the machine-read string.
-    const message = stripAnsi(formatCliError(err))
-    console.log(JSON.stringify({ ok: false, error: message, ...(code ? { code } : {}) }))
-    process.exit(1)
-  })
-} else {
-  // Static path validation is read-only, including for help probes. Without
-  // it, `deepspace update --help` silently falls back to root help and exits
-  // 0 even though the only valid path is `deepspace app update`.
-  assertKnownCommandPath(rawArgs)
-  // The only entry into citty's colorized rendering — every `--help` page and
-  // every usage dump it prints on a parse error goes through showUsage. Keeps
-  // citty's own shape: the trailing blank line, and a render failure reported
-  // rather than thrown out of a help probe.
-  runMain(wrapCommandErrors(main), {
-    showUsage: async (cmd, parent) => {
-      try {
-        // Citty exits immediately after this callback. Await the stream write
-        // so piped help reaches the caller in full before that exit.
-        await writeStreamText(process.stdout, forTerminal(await renderUsage(cmd, parent)) + '\n\n')
-      } catch (error) {
-        console.error(error)
-      }
-    },
-  })
+  if (!command.run) {
+    parseCommandArgs(path.join(' ') || 'deepspace', rawArgs, { json: { type: 'boolean' } })
+    throw new InputError('No command specified.', 'no_command')
+  }
+
+  // Only the scaffolder owns its own parser. It receives the original options.
+  if (command === create && json) {
+    throw new InputError(
+      'The app create scaffolder has no JSON mode. Run it without --json.',
+      'invalid_flags',
+    )
+  }
+  const args = parseCommandArgs(
+    path.join(' '),
+    command === create ? [] : rawArgs,
+    (command.args ?? {}) as ArgsDef,
+  )
+  await command.run({ cmd: command, args, rawArgs })
 }
+
+const argv = process.argv.slice(2)
+// Even dispatch and validation failures must use the requested channel.
+// Tokens after -- are data, including literal --help and --json.
+const options = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv
+const help = options.includes('--help') || options.includes('-h')
+const json = !help && (options.includes('--json') || options.includes('--json=true'))
+execute(argv, help, json).catch((err) => renderCliError(err, json))

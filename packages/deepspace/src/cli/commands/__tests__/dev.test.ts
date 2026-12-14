@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { writeDevVars } from '../../lib/dev-vars'
 import { devExitNext, devExitSucceeded, offlineDevVars } from '../dev'
 import { ApiError } from '../../lib/api'
 import { Refusal } from '../../lib/command'
@@ -115,24 +116,32 @@ describe('starting offline on an earlier .dev.vars', () => {
 })
 
 describe('app_not_found remedy is env-scoped', () => {
-  // The remedy lives at ONE chokepoint — writeDevVars (lib/dev-vars.ts),
-  // where the ApiError originates — so callers cannot drift. A bare
-  // `app init` under --env either no-ops on the prod id or mints a new app
-  // into the top-level [vars] slot: pin the env spread there, and pin that
-  // no caller has grown its own copy back. Whitespace-tolerant across the
-  // spellings prettier can produce.
-  const ENV_SCOPED_ARGV =
-    /'app',\s*'init',\s*\.\.\.\(\s*wranglerEnv\s*\?\s*\['--env',\s*wranglerEnv\]\s*:\s*\[\]\s*\)/
-
-  it('the writeDevVars chokepoint keeps --env on the app-init action', () => {
-    const source = readFileSync(
-      fileURLToPath(new URL('../../lib/dev-vars.ts', import.meta.url)),
-      'utf8',
-    )
-    expect(source).toMatch(ENV_SCOPED_ARGV)
-    // Formatting-tolerant: any argv that closes right after 'init' (no env
-    // spread) is the bare, wrong-slot remedy — whatever prettier did to it.
-    expect(source).not.toMatch(/'app',\s*'init',?\s*\]/)
+  it.each([
+    { env: undefined, flags: [] },
+    { env: 'staging', flags: ['--env', 'staging'] },
+    { env: '-test', flags: ['--env=-test'] },
+  ])('keeps the selected slot on the app-init action for $env', async ({ env, flags }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepspace-dev-target-'))
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/jwks')) return Response.json({ publicKey: 'fixture' })
+      if (url.endsWith('/mint-app-token')) return Response.json({ token: 'fixture' })
+      if (url.endsWith('/identity-token')) {
+        return Response.json({ code: 'app_not_found' }, { status: 404 })
+      }
+      throw new Error('Unexpected request ' + url)
+    })
+    try {
+      await expect(
+        writeDevVars(dir, 'owner', 'token', env, { appId: 'app_01JG8QK4M2N7P9RSTVWXYZ0123' }),
+      ).rejects.toMatchObject({
+        code: 'app_not_found',
+        actionRequired: true,
+        action: { cwd: dir, argv: ['deepspace', 'app', 'init', ...flags] },
+      })
+    } finally {
+      vi.unstubAllGlobals()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('no caller re-builds its own app-init remedy', () => {

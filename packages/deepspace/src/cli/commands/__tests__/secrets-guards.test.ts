@@ -35,20 +35,14 @@ vi.mock('@clack/prompts', async (importOriginal) => {
 })
 
 import secrets from '../secrets'
-import { wrapCommandErrors } from '../../lib/cli-errors'
+import { renderCliError } from '../../lib/cli-errors'
 
 const APP = `app_${'1'.repeat(26)}`
 
 type Runnable = { run: (ctx: { args: Record<string, unknown> }) => Promise<unknown> }
 
-// The same wrapper cli.ts puts around the command tree: these bodies THROW
-// their refusals now (the per-command `catch (err) { fail(err) }` hop is
-// gone), and `wrapCommandErrors` is the one catch that renders them. Driving
-// the raw tree would test a shape production never runs.
-const secretsCli = wrapCommandErrors(secrets as CommandDef)
-
 function subcommand(path: string[]): Runnable {
-  let node: CommandDef = secretsCli
+  let node = secrets as CommandDef
   for (const name of path) {
     node = (node.subCommands as Record<string, CommandDef>)[name]
   }
@@ -66,15 +60,11 @@ async function runSecrets(
     stdout.push(String(chunk))
     return true
   }) as never)
-  // renderCliError picks the JSON envelope path off process.argv (the raw
-  // invocation), not the parsed args — mirror a real `--json` invocation.
-  const argvBefore = process.argv
-  if (args.json === true) process.argv = [...argvBefore, '--json']
   process.exitCode = undefined
   try {
     await subcommand(path).run({ args })
-  } finally {
-    process.argv = argvBefore
+  } catch (error) {
+    renderCliError(error, args.json === true)
   }
   const exitCode = typeof process.exitCode === 'number' ? process.exitCode : undefined
   process.exitCode = undefined

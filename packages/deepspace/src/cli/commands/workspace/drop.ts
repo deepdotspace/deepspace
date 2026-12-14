@@ -25,6 +25,7 @@ import {
   inferWorkspaceId,
   resolveApiOnly,
   resolveTarget,
+  workspacePullArgv,
 } from './runtime'
 
 export function isWorkspaceTipPublished(
@@ -283,7 +284,7 @@ async function refuseUnseenTip(drop: DropContext, before: RemoteWorkspaceView): 
  */
 function unseenTipAction({ appDir, appId, id, inspection }: DropContext, workspaceRef: string): CliAction | undefined {
   const worktreeDir = inspection?.checkout.dir ?? null
-  if (worktreeDir) return { cwd: worktreeDir, argv: ['git', 'pull', '--no-rebase', SPACE_REMOTE, workspaceRef] }
+  if (worktreeDir) return { cwd: worktreeDir, argv: workspacePullArgv(appId, workspaceRef) }
   if (appDir) return { cwd: appDir, argv: ['deepspace', 'workspace', 'attach', id, '--app', appId] }
   return undefined
 }

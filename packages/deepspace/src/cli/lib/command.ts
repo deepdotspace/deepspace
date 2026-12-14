@@ -4,16 +4,13 @@
  * actions, plus the 0/1/2 exit convention.
  */
 
-import { defineCommand, parseArgs, type ArgsDef, type CommandDef } from 'citty'
-import * as p from '@clack/prompts'
+import { defineCommand, type ArgsDef, type CommandDef } from 'citty'
+import { withProgress } from './progress'
 import { stopActiveSpinner } from './spinner'
-import { executableAction, printAction, withSlug, type CliAction } from './output'
+import { executableAction, printAction, type CliAction } from './output'
 import {
   Refusal,
-  errorCode,
-  failureEnvelope,
-  failureExitCode,
-  formatCliError,
+  renderCliError,
   withoutReservedKeys,
 } from './cli-errors'
 
@@ -59,40 +56,6 @@ export interface DeepspaceCommandDef<A extends ArgsDef> {
   run: (ctx: { args: Record<string, unknown> & { json: boolean } }) => Promise<CommandResult | void>
 }
 
-/** Both spellings citty's parser can produce for one declared name. */
-function nameVariants(name: string): string[] {
-  return [
-    name,
-    name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase()),
-    name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`),
-  ]
-}
-
-/**
- * Option names the command never declared.
- *
- * citty 0.2.2 hardcodes its parser to `strict: false` and exposes no way to
- * change it, so an unknown flag is not rejected — it is silently dropped into
- * the parsed object. `--limitt 1` therefore swallowed both the flag and its
- * value and returned every release, exit 0; `--jsonn` printed human prose to
- * stdout while the caller waited for JSON. Unknown SUBCOMMANDS and bad flag
- * VALUES are both already rejected — only flag names went unchecked.
- *
- * Reading the leftovers back out is what makes one central check possible: no
- * per-command tables, no second parser. Pure + exported for tests.
- */
-export function unknownOptionNames(parsed: Record<string, unknown>, args: ArgsDef): string[] {
-  const known = new Set<string>(['_'])
-  for (const [name, def] of Object.entries(args)) {
-    for (const variant of nameVariants(name)) known.add(variant)
-    const alias = (def as { alias?: string | string[] }).alias
-    for (const a of Array.isArray(alias) ? alias : alias ? [alias] : []) {
-      for (const variant of nameVariants(a)) known.add(variant)
-    }
-  }
-  return Object.keys(parsed).filter((key) => !known.has(key))
-}
-
 /**
  * The value of an option two commands spell differently: `integrations
  * invoke` says `--body`, `agent invoke` says `--input`, and each accepts the
@@ -107,38 +70,6 @@ export function oneSpelling(args: Record<string, unknown>, primary: string, othe
     throw new Refusal(`--${primary} and --${other} are two spellings of one option; pass only one.`, 'conflicting_option')
   }
   return typeof first === 'string' ? first : typeof second === 'string' ? second : undefined
-}
-
-/** Parse only option names, without letting required positionals or enum
- * validation hide an unknown option before the executable-wide preflight can
- * report it. */
-export function unknownOptionNamesFromRaw(rawArgs: string[], args: ArgsDef): string[] {
-  const relaxedArgs = Object.fromEntries(
-    Object.entries(args).map(([name, definition]) => [
-      name,
-      definition.type === 'enum'
-        ? { ...definition, type: 'string' as const, required: false, options: undefined }
-        : { ...definition, required: false },
-    ]),
-  ) as ArgsDef
-  return unknownOptionNames(parseArgs(rawArgs, relaxedArgs), args)
-}
-
-export function unknownOptionMessage(
-  commandName: string,
-  unknown: string[],
-  args: ArgsDef,
-): string {
-  const valid = Object.entries(args)
-    .filter(([, definition]) => definition.type !== 'positional')
-    .map(([name]) => name)
-    .sort()
-    .join(', ')
-  return (
-    `Unknown ${unknown.length === 1 ? 'option' : 'options'}: ` +
-    `${unknown.map((name) => `--${name}`).join(', ')}. ` +
-    `\`${commandName}\` accepts: ${valid || '(none)'}.`
-  )
 }
 
 /**
@@ -163,24 +94,9 @@ export function defineDeepspaceCommand<A extends ArgsDef>(def: DeepspaceCommandD
     args: declaredArgs,
     async run({ args }) {
       const json = Boolean((args as { json?: boolean }).json)
-      let succeeded = false
       try {
-        // Before any side effect: a typo'd flag must not run the command with
-        // the caller's intent silently dropped.
-        const unknown = unknownOptionNames(args as Record<string, unknown>, declaredArgs)
-        if (unknown.length > 0) {
-          throw new Refusal(
-            unknownOptionMessage(def.meta.name, unknown, declaredArgs),
-            'unknown_option',
-          )
-        }
-        // Hoisting `args` to a named ArgsDef (so the unknown-option check can
-        // read the same declaration citty parsed against) widens what citty
-        // infers here, so the erasure needs the explicit unknown hop.
-        const out =
-          (await def.run({
-            args: args as unknown as Record<string, unknown> & { json: boolean },
-          })) ?? {}
+        const commandArgs = args as unknown as Record<string, unknown> & { json: boolean }
+        const out = (await withProgress(json, () => def.run({ args: commandArgs }))) ?? {}
         // Success-path actions honor the same contract refusal actions do:
         // executable exactly as given, in the stated cwd — which means the
         // interpreter must be pinned (a linked worktree has no `deepspace`
@@ -197,26 +113,10 @@ export function defineDeepspaceCommand<A extends ArgsDef>(def: DeepspaceCommandD
         } else if (out.action) {
           printAction(out.action)
         }
-        succeeded = true
+        finishCommand(0)
       } catch (err) {
-        stopActiveSpinner()
-        const refusal = err instanceof Refusal ? err : null
-        const code = errorCode(err)
-        if (json) {
-          console.log(JSON.stringify(failureEnvelope(err)))
-        } else {
-          const message = formatCliError(err)
-          const line = code ? withSlug(message, code) : message
-          if (refusal?.actionRequired) p.log.warn(line)
-          else p.log.error(line)
-          if (refusal?.action) printAction(refusal.action)
-        }
-        finishCommand(failureExitCode(err))
+        renderCliError(err, json, true)
       }
-      // `succeeded` gates the fall-through from the catch above: a failure
-      // has already recorded its 1/2 exit code and must not be overwritten
-      // with 0.
-      if (succeeded) finishCommand(0)
     },
   }) as CommandDef
 }

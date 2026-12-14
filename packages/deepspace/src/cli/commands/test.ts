@@ -42,7 +42,7 @@ import { ensureToken, sessionClaims } from '../auth'
 import { appStateDir } from '../lib/app-state'
 import { resolveWorktreePort } from '../lib/launch-config'
 import { ensureInstallReady } from '../lib/install-status'
-import { childStdio, ensurePlaywright, routeChildStdoutToStderr } from '../lib/playwright'
+import { childStdio, ensurePlaywright } from '../lib/playwright'
 import { preflightNodeVersion, preflightWindowsWorkerd } from '../lib/preflight'
 import { ensurePortFree, DEFAULT_PORT, resolveDevServerPort } from '../lib/port'
 import {
@@ -174,6 +174,39 @@ export function skippedTestsFromPlaywrightJson(raw: string): SkippedTest[] {
   return skipped
 }
 
+// Resolve before first-use registration. An empty list runs all Playwright
+// specs, while null skips Playwright entirely.
+function suiteFiles(appDir: string, suite: string): string[] | null {
+  switch (suite) {
+    case 'unit':
+      return null
+    case 'all':
+    case 'e2e':
+      return []
+    case 'default':
+      return [...DEFAULT_SUITE_SPECS]
+    case 'smoke':
+    case 'api':
+      return [`tests/${suite}.spec.ts`]
+  }
+  if (!suite.endsWith('.spec.ts')) {
+    throw new Refusal(
+      `Unknown test suite: ${suite}\n` +
+        `Available: smoke, api, e2e, unit, all — or a path to one spec file ` +
+        `(tests/<name>.spec.ts). To run part of a suite, add --grep <pattern>.`,
+      'unknown_suite',
+    )
+  }
+  // A bare filename is a Playwright filter that can match nested specs.
+  if (/[\\/]/.test(suite) && !existsSync(resolve(appDir, suite))) {
+    throw new Refusal(
+      `No spec file at ${suite}. Paths are relative to the app dir — list them with \`ls tests/\`.`,
+      'spec_not_found',
+    )
+  }
+  return [suite]
+}
+
 export default defineDeepspaceCommand({
   meta: {
     name: 'test',
@@ -209,9 +242,6 @@ export default defineDeepspaceCommand({
     ...LOCAL_RUN_ARGS,
   },
   async run({ args }) {
-    // One switch for every child this run spawns — the dependency preflight
-    // and the suite runner alike.
-    routeChildStdoutToStderr(args.json === true)
     // stderr, not stdout: the suite runner owns stdout in human mode, and a
     // note printed there is lost in (or scrolled off by) its output — the
     // v0.26.0 linux AX pass captured a run's stderr and found the
@@ -224,6 +254,7 @@ export default defineDeepspaceCommand({
     const suite = (args.suite as string | undefined) ?? 'default'
     const selection = localRunTarget(args)
     const { appDir, wranglerEnv, secretsConfig } = selection
+    const files = suiteFiles(appDir, suite)
     const forwarded: PlaywrightForwardedFlags = {
       grep: typeof args.grep === 'string' && args.grep ? args.grep : undefined,
       project: typeof args.project === 'string' && args.project ? args.project : undefined,
@@ -250,12 +281,12 @@ export default defineDeepspaceCommand({
     // The runner owns its server (reuseExistingServer: false), so any live
     // listener on the port is refused before auth work; a previous
     // run's server still shutting down gets a bounded grace first.
-    if (suite !== 'unit') await ensurePortFree(port, '0.0.0.0')
+    if (files !== null) await ensurePortFree(port, '0.0.0.0')
 
     const token = await ensureToken()
     await prepareLocalRun(selection, token, sessionClaims(token).sub, 'test', say)
 
-    if (suite !== 'unit') {
+    if (files !== null) {
       try {
         const { removed } = await syncTestAccountStore()
         if (removed > 0) say(`Removed ${removed} stale test account credential(s).`)
@@ -276,85 +307,27 @@ export default defineDeepspaceCommand({
     // Tests the runner itself skipped inside executed files — the fact
     // `skippedSpecs` deliberately does not cover (cli-contract.md).
     let skippedTests: SkippedTest[] = []
-    const playwright = (testFiles: string[]): number => {
-      const result = runPlaywright(appDir, testFiles, port, wranglerEnv, forwarded)
-      skippedTests = result.skippedTests
-      return result.exitCode
+    if (suite === 'unit' || suite === 'all') {
+      if (suite === 'unit' && (forwarded.grep || forwarded.project || forwarded.headed)) {
+        console.error(
+          'note: --grep/--project/--headed apply to Playwright suites and are ignored by `unit`',
+        )
+      }
+      exitCode = runVitest(appDir, wranglerEnv)
     }
-
-    switch (suite) {
-      case 'smoke':
-        exitCode = playwright(['tests/smoke.spec.ts'])
-        break
-      case 'api':
-        exitCode = playwright(['tests/api.spec.ts'])
-        break
-      case 'e2e':
-        exitCode = playwright([])
-        break
-      case 'unit':
-        if (forwarded.grep || forwarded.project || forwarded.headed) {
-          console.error(
-            'note: --grep/--project/--headed apply to Playwright suites and are ignored by `unit`',
-          )
-        }
-        exitCode = runVitest(appDir, wranglerEnv)
-        break
-      case 'all':
-        exitCode = runVitest(appDir, wranglerEnv)
-        if (exitCode === 0) {
-          // Between the two suites, not only at command start: vitest's
-          // runtime can still be winding down on the port when Playwright
-          // starts its own web server, and the leftover listener turned the
-          // run into a phantom app bug (stale route table, 404 on a route
-          // just added; v0.26.0 collab AX). Same guard as the start: a
-          // bounded wait for a dying listener to release the port, an
-          // immediate port_in_use refusal for one that still answers.
-          await ensurePortFree(port, '0.0.0.0')
-          exitCode = playwright([])
-        }
-        break
-      case 'default':
-        skippedSpecs = specsSkippedByDefaultSuite(appDir)
-        exitCode = playwright([...DEFAULT_SUITE_SPECS])
-        // After the run, next to the runner's own summary — that summary is
-        // what claimed "everything passed", so the correction belongs beside
-        // it rather than scrolled off the top by the Playwright output.
-        if (skippedSpecs.length > 0) {
-          say(
-            `skipped ${skippedSpecs.length} spec file(s) not in smoke+api ` +
-              `(${skippedSpecs.join(', ')}) — run 'deepspace test run all'`,
-          )
-        }
-        break
-      default:
-        if (suite.endsWith('.spec.ts')) {
-          // A mistyped path used to surface as `tests_failed`,
-          // indistinguishable from a red suite (r2 testing AX-6). Only
-          // PATH-shaped args are checked (a separator, or absolute — resolve
-          // handles both against appDir): a bare `collab.spec.ts` is a
-          // Playwright FILTER that may match nested specs, so it passes
-          // through to the runner untouched.
-          const pathShaped = suite.includes('/') || suite.includes('\\')
-          if (pathShaped && !existsSync(resolve(appDir, suite))) {
-            throw new Refusal(
-              `No spec file at ${suite}. Paths are relative to the app dir — list them with \`ls tests/\`.`,
-              'spec_not_found',
-            )
-          }
-          exitCode = playwright([suite])
-        } else {
-          // Whoever typed a name that is not a suite usually wanted one part
-          // of one, so the refusal names both narrowing tools it has: a spec
-          // path, and --grep. Without them the reader's next move is moving
-          // spec files out of tests/ to isolate one.
-          throw new Refusal(
-            `Unknown test suite: ${suite}\n` +
-              `Available: smoke, api, e2e, unit, all — or a path to one spec file ` +
-              `(tests/<name>.spec.ts). To run part of a suite, add --grep <pattern>.`,
-            'unknown_suite',
-          )
-        }
+    if (exitCode === 0 && files !== null) {
+      // Vitest can still be releasing the server port when Playwright starts.
+      if (suite === 'all') await ensurePortFree(port, '0.0.0.0')
+      if (suite === 'default') skippedSpecs = specsSkippedByDefaultSuite(appDir)
+      const result = runPlaywright(appDir, files, port, wranglerEnv, forwarded)
+      skippedTests = result.skippedTests
+      exitCode = result.exitCode
+      if (skippedSpecs.length > 0) {
+        say(
+          `skipped ${skippedSpecs.length} spec file(s) not in smoke+api ` +
+            `(${skippedSpecs.join(', ')}) — run 'deepspace test run all'`,
+        )
+      }
     }
 
     // Runtime skips get one line beside the runner's own summary — a green

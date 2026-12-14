@@ -316,6 +316,11 @@ export function readWranglerConfigFile(path: string): WranglerConfig {
       err,
     )
   }
+  return parseWranglerConfig(raw, path)
+}
+
+/** Apply the same validation to a prospective edit before replacing the file. */
+export function parseWranglerConfig(raw: string, path: string): WranglerConfig {
   let config: WranglerConfig
   try {
     config = parseToml(raw) as WranglerConfig

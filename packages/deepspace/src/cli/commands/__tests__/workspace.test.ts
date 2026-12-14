@@ -1140,6 +1140,7 @@ describe('workspace status — fetches a published tip it does not hold', () => 
 })
 
 describe('pushWorkspaceRef — a behind checkout is not a divergence', () => {
+  const APP_ID = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
   it('says "just behind" when the published tip CONTAINS this head', async () => {
     // Telling a checkout that holds nothing unpublished "the push was refused
     // rather than drop that work" sends it hunting for work it does not have.
@@ -1166,7 +1167,7 @@ describe('pushWorkspaceRef — a behind checkout is not a divergence', () => {
 
     const refusal = await import('../workspace/runtime').then((m) => {
       try {
-        m.pushWorkspaceRef(repo, 'token', 'refs/deepspace/ws/x', headOid, publishedTip)
+        m.pushWorkspaceRef({ appDir: repo, appId: APP_ID, token: 'token' }, 'refs/deepspace/ws/x', headOid, publishedTip)
         return null
       } catch (err) {
         return err as { message: string; code: string }
@@ -1176,6 +1177,7 @@ describe('pushWorkspaceRef — a behind checkout is not a divergence', () => {
     expect(refusal?.code).toBe('non_fast_forward')
     expect(refusal?.message).toContain('nothing of yours is')
     expect(refusal?.message).toContain('just behind')
+    expect(refusal?.message).toContain('/api/repo/' + APP_ID)
     // NOT the divergence wording, which would be false here.
     expect(refusal?.message).not.toContain('drop that work')
   })

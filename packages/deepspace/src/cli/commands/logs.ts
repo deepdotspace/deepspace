@@ -27,7 +27,7 @@ import { DEPLOY_URL } from '../env'
 import { apiFetch, apiFetchReadWithRetry, ApiError } from '../lib/api'
 import { InputError } from '../lib/cli-errors'
 import { listApps } from '../lib/app-target'
-import { commandTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
+import { localDeployAction, commandTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import { Refusal } from '../lib/command'
 import { findAppDir } from '../lib/app-context'
 // Whitelisted wire DTO + level set — shared with the platform reader and the
@@ -299,16 +299,9 @@ export default defineCommand({
       // where we are exactly when the id came from the surrounding wrangler.toml.
       const appDir = args.app === undefined ? findAppDir() : null
       throw new Refusal(
-        `${appId} has never been deployed, so it has no logs. Deploy it first (\`deepspace deploy\`), then read its logs.`,
+        `${appId} has never been deployed, so it has no logs. Deploy the matching app and environment first, then read its logs.`,
         'app_not_deployed',
-        appDir
-          ? {
-              action: {
-                cwd: appDir,
-                argv: ['deepspace', 'deploy', ...(wranglerEnv ? ['--env', wranglerEnv] : [])],
-              },
-            }
-          : {},
+        { action: localDeployAction(appDir, appId, wranglerEnv) },
       )
     }
 

@@ -128,6 +128,12 @@ describe('upload parsing', () => {
     expect(() => parseSecretsUpload('DEEPSPACE_DEV=true')).toThrow(/managed by the DeepSpace SDK/)
   })
 
+  it('preserves valid secret keys even when they match object properties', () => {
+    for (const text of ['__proto__=ok', '{"__proto__":"ok"}']) {
+      expect(Object.entries(parseSecretsUpload(text))).toEqual([['__proto__', 'ok']])
+    }
+  })
+
   it('fails closed on malformed dotenv lines without echoing their value', () => {
     expect(() => parseSecretsUpload('# note\nOK=1\nnot a line')).toThrow(
       /line 3: expected KEY=value/,

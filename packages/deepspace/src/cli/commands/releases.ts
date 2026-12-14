@@ -46,7 +46,7 @@ export default defineDeepspaceCommand({
 
     if (!args.json) {
       if (releases.length === 0) {
-        p.log.info('No releases yet — the history starts with the next `deepspace deploy`.')
+        p.log.info(`No releases yet. The first deploy of ${appId} starts the history.`)
       } else {
         // Same resolution `activity` uses, for the same reason: a row that
         // names an email is readable, a row that names Kr7JX… is not.
@@ -64,7 +64,7 @@ export default defineDeepspaceCommand({
           )
         }
         p.log.info(
-          `Roll back an available release with: deepspace rollback <release-id>${wranglerEnv ? ` --env ${wranglerEnv}` : ''}`,
+          `Roll back an available release with: deepspace rollback <release-id> --app ${appId}`,
         )
       }
     }

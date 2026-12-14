@@ -49,7 +49,6 @@ describe('command suggestions', () => {
       attemptedPath: ['deepspace', 'migrate'],
       helpPath: ['deepspace'],
       suggestion: ['deepspace', 'app', 'migrate'],
-      remainder: [],
       // `migrate` matches `app migrate` exactly, but only a quoted whole path
       // is deterministic enough to hand back as runnable — a ranked or exact
       // leaf guess stays a hint (`credits` ranks `create`, which scaffolds).
@@ -99,7 +98,6 @@ describe('command suggestions', () => {
       attemptedPath: ['deepspace', 'app', 'migarte'],
       helpPath: ['deepspace', 'app'],
       suggestion: ['deepspace', 'app', 'migrate'],
-      remainder: [],
       // A fuzzy correction (`migarte` → `migrate`) is a hint, never runnable:
       // no distance threshold reliably separates a typo fix from a different
       // verb, so only the quoted whole-path case reaches the action channel.
@@ -107,23 +105,13 @@ describe('command suggestions', () => {
     })
   })
 
-  it("carries the caller's positionals so the suggested action can run", () => {
-    // The action is documented as runnable verbatim. Dropping the positionals
-    // turned every corrected verb that takes one into a second refusal
-    // (`missing_argument`) with a different code and no further recovery.
-    expect(findUnknownCommand(['app', 'migarte', 'up'], commands)?.remainder).toEqual(['up'])
-  })
-
-  it('stops at the first flag, so a secret in the argv never lands in the envelope', () => {
-    // `auth logn --email a@b.c --password hunter2` used to echo the password
-    // into `action.argv`, and agents persist envelopes. Positionals are what
-    // the corrected verb needs; flags are not worth that risk.
-    expect(
-      findUnknownCommand(['app', 'migarte', 'up', '--token', 'hunter2'], commands)?.remainder,
-    ).toEqual(['up'])
-    expect(
-      findUnknownCommand(['app', 'migarte', '--password', 'hunter2'], commands)?.remainder,
-    ).toEqual([])
+  it('does not replay positionals or drop target flags in a suggested action', () => {
+    expect(findUnknownCommand(['app list', '--json'], commands)?.executable).toBe(true)
+    for (const arg of ['--app=demo', 'KEY=secret', '--password']) {
+      const result = findUnknownCommand(['app list', arg], commands)
+      expect(result?.executable).toBe(false)
+      expect(JSON.stringify(result)).not.toContain(arg)
+    }
   })
 
   it('uses stable path ordering to break equal lexical-distance ties', () => {
@@ -247,7 +235,7 @@ describe('a guess must not become a runnable action', () => {
     // deeper in the tree beats anything the ranker would return for it.
     const exact = findUnknownCommand(['app', 'add', 'alice@example.com'], tree)
     expect(exact?.suggestion).toEqual(['deepspace', 'app', 'collaborators', 'add'])
-    expect(exact?.remainder).toEqual(['alice@example.com'])
+    expect(JSON.stringify(exact)).not.toContain('alice@example.com')
     expect(exact?.executable).toBe(false)
   })
 

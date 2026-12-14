@@ -198,7 +198,7 @@ interface PushOptions {
 
 async function runPush(appDir: string, { branchArg, appArg, force, json }: PushOptions) {
   const branch = syncBranch(appDir, branchArg, 'push')
-  const tipOid = requireTipCommit(appDir, branch)
+  const tipOid = requireTipCommit(appDir, branch, appArg)
 
   const spinner = createSpinner({ quiet: json })
   spinner.start(`Checking ${branch} before push…`)
@@ -291,7 +291,7 @@ interface PushContext {
   pullRecoveryCwd: string
 }
 
-function requireTipCommit(appDir: string, branch: string): string {
+function requireTipCommit(appDir: string, branch: string, appArg: string | undefined): string {
   const tipOid = resolveCommit(appDir, `refs/heads/${branch}`)
   if (tipOid) return tipOid
   // refs/heads/<branch> doesn't resolve. If the repo HAS commits (HEAD
@@ -314,7 +314,7 @@ function requireTipCommit(appDir: string, branch: string): string {
   // case names it (and ships it as the action): obeying "commit first"
   // literally would freeze the placeholder into the repo's first commit.
   // With a real id already in wrangler.toml, "commit first" is simply right.
-  const uninitialized = hasWranglerConfig(appDir) && readAppId(appDir) === null
+  const uninitialized = appArg === undefined && hasWranglerConfig(appDir) && readAppId(appDir) === null
   if (!uninitialized) throw new Refusal(`Branch "${branch}" has no commits yet — commit first, then push.`, 'no_commits')
   // Same remedy as deploy's `app_not_initialized`, so it gets the same tier:
   // an executable `app init` is the action-required contract
@@ -522,7 +522,7 @@ function publish(
   { appDir, token, branch, tipOid }: PushContext,
   { force, wasUnclaimed }: { force: boolean; wasUnclaimed: boolean },
 ): PushResult {
-  const result = pushToSpace(appDir, token, `refs/heads/${branch}:refs/heads/${branch}`, { force })
+  const result = pushToSpace(appDir, token, `${tipOid}:refs/heads/${branch}`, { force })
   if (result.status !== 'committed') return result
   // Record what THIS client just PUBLISHED, in a PRIVATE ref that only our own
   // successful push writes — the "last pushed by me" baseline the --force

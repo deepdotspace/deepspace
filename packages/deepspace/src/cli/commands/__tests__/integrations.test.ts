@@ -114,28 +114,25 @@ describe('integrations command surface', () => {
 
 describe('shared body/input flag spellings', () => {
   it('accepts --input / --input-file on integrations invoke and --body / --body-file on agent invoke', async () => {
-    const { parseArgs } = await import('citty')
-    const { unknownOptionNames } = await import('../../lib/command')
+    const { parseCommandArgs } = await import('../../lib/invocation')
     const agent = (await import('../agent')).default
-    const integrationArgs = (integrations.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
-    const agentArgs = (agent.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
+    const integrationArgs = (integrations.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseCommandArgs>[2]
+    const agentArgs = (agent.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseCommandArgs>[2]
 
-    const viaInput = parseArgs(['openai/chat-completion', '--input', '{"a":1}'], integrationArgs) as Record<string, unknown>
+    const viaInput = parseCommandArgs('integrations invoke', ['openai/chat-completion', '--input', '{"a":1}'], integrationArgs) as Record<string, unknown>
     expect(oneSpelling(viaInput, 'body', 'input')).toBe('{"a":1}')
-    expect(unknownOptionNames(viaInput, integrationArgs)).toEqual([])
 
-    const viaBodyFile = parseArgs(['app', 'tool', '--body-file', 'in.json'], agentArgs) as Record<string, unknown>
+    const viaBodyFile = parseCommandArgs('agent invoke', ['app', 'tool', '--body-file', 'in.json'], agentArgs) as Record<string, unknown>
     expect(oneSpelling(viaBodyFile, 'input-file', 'body-file')).toBe('in.json')
-    expect(unknownOptionNames(viaBodyFile, agentArgs)).toEqual([])
   })
 
   it('refuses both spellings at once, through the real parser, short aliases and attached values included', async () => {
-    const { parseArgs } = await import('citty')
+    const { parseCommandArgs } = await import('../../lib/invocation')
     const agent = (await import('../agent')).default
-    const integrationArgs = (integrations.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
-    const agentArgs = (agent.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseArgs>[1]
-    const integration = (...argv: string[]) => parseArgs(['openai/chat-completion', ...argv], integrationArgs) as Record<string, unknown>
-    const agentCall = (...argv: string[]) => parseArgs(['app', 'tool', ...argv], agentArgs) as Record<string, unknown>
+    const integrationArgs = (integrations.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseCommandArgs>[2]
+    const agentArgs = (agent.subCommands as Record<string, CommandDef>).invoke.args as Parameters<typeof parseCommandArgs>[2]
+    const integration = (...argv: string[]) => parseCommandArgs('integrations invoke', ['openai/chat-completion', ...argv], integrationArgs) as Record<string, unknown>
+    const agentCall = (...argv: string[]) => parseCommandArgs('agent invoke', ['app', 'tool', ...argv], agentArgs) as Record<string, unknown>
 
     for (const parsed of [integration('--input', 'a', '--body', 'b'), integration('-yd', 'a', '--input', 'b'), integration('--input=a', '-db')]) {
       expect(() => oneSpelling(parsed, 'body', 'input')).toThrow(expect.objectContaining({ code: 'conflicting_option' }))
@@ -143,8 +140,7 @@ describe('shared body/input flag spellings', () => {
     expect(() => oneSpelling(agentCall('-f', 'x.json', '--body-file', 'y.json'), 'input-file', 'body-file')).toThrow(
       expect.objectContaining({ code: 'conflicting_option' }),
     )
-    // One option under its own spellings: the last value wins, as for any repeated flag.
-    expect(oneSpelling(agentCall('-d', 'a', '--input', 'b'), 'input', 'body')).toBe('b')
+    expect(() => agentCall('-d', 'a', '--input', 'b')).toThrow(expect.objectContaining({ code: 'conflicting_option' }))
     expect(oneSpelling(integration('-y', '--body', '{}'), 'body', 'input')).toBe('{}')
   })
 })

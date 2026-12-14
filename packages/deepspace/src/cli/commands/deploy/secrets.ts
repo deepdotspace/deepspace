@@ -13,8 +13,9 @@
  *    the same action for the race where the config vanishes in between.
  */
 
-import * as p from '@clack/prompts'
+import { progress } from '../../lib/progress'
 import { ApiError } from '../../lib/api'
+import { wranglerEnvArgs } from '../../lib/cli-format'
 import { Refusal } from '../../lib/cli-errors'
 import { writeDevVars } from '../../lib/dev-vars'
 import { defaultConfigNameForEnv, refreshSecretsCache } from '../../lib/secrets'
@@ -34,14 +35,7 @@ export function secretsConfigCreateAction(
 ): { cwd: string; argv: string[] } {
   return {
     cwd: appDir,
-    argv: [
-      'deepspace',
-      'secrets',
-      'configs',
-      'create',
-      configName,
-      ...(envName ? ['--env', envName] : []),
-    ],
+    argv: ['deepspace', 'secrets', 'configs', 'create', configName, ...wranglerEnvArgs(envName)],
   }
 }
 
@@ -64,7 +58,7 @@ export async function loadDeploySecrets(options: {
     // the same config by construction, not by parallel derivation.
     refreshed = await refreshSecretsCache(deployUrl, token, appId, envName, configName)
     exists = refreshed.pulled !== null
-    if (refreshed.summary) p.log.info(refreshed.summary)
+    if (refreshed.summary) progress.info(refreshed.summary)
     // Name what ships: the platform reads the store at commit, so this
     // pre-deploy listing is the deploy flow's only preview of the key set —
     // authoritative up to a store write racing the build/upload window
@@ -73,12 +67,12 @@ export async function loadDeploySecrets(options: {
     // common never-written store (a 200-empty read cannot distinguish that
     // from an emptied config).
     const names = Object.keys(refreshed.pulled?.values ?? {}).sort()
-    if (names.length) p.log.info(`App secrets: ${names.join(', ')}`)
+    if (names.length) progress.info(`App secrets: ${names.join(', ')}`)
     else if (exists) {
       // NOT on the 404 path: that one refuses below without deploying, so
       // this sentence would be false there. A never-written store reads
       // 200-empty and still lands here.
-      p.log.warn(
+      progress.warn(
         'App secrets: none — this deploy ships no user secrets and removes any live on the app',
       )
     }

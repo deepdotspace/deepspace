@@ -8,13 +8,11 @@
  * no `Next:` line (the human outro already says a redeploy brings it back).
  */
 
-import { readAppId } from '../lib/app-identity'
 import * as p from '@clack/prompts'
 import { createSpinner, type Spinner } from '../lib/spinner'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
-import { listApps, resolveAppSelector } from '../lib/app-target'
-import { hasWranglerConfig, readWranglerConfig } from '../lib/wrangler-env'
+import { listApps } from '../lib/app-target'
+import { ownerTarget, ENV_ARG } from '../lib/command-target'
 import { cliAction, defineDeepspaceCommand, Refusal } from '../lib/command'
 import { requireConsent } from '../lib/consent'
 import { waitForHostReleased } from '../lib/edge-propagation'
@@ -31,13 +29,7 @@ export default defineDeepspaceCommand({
         'App id or subdomain name to undeploy (reads DEEPSPACE_APP_ID from wrangler.toml if omitted)',
       required: false,
     },
-    env: {
-      type: 'string',
-      description:
-        'wrangler.toml [env.<name>] block whose deployed app to remove ' +
-        '(e.g. --env staging). Ignored if a positional name is given.',
-      required: false,
-    },
+    env: ENV_ARG,
     yes: {
       type: 'boolean',
       alias: 'y',
@@ -46,10 +38,7 @@ export default defineDeepspaceCommand({
     },
   },
   async run({ args }) {
-    const envName = typeof args.env === 'string' && args.env.trim() ? args.env.trim() : undefined
-    // Token first — resolving a subdomain name to its id needs the registry.
-    const token = await ensureToken()
-    const { appId, target } = await undeployTarget(token, args.name, envName)
+    const { token, appId, label: target } = await ownerTarget(args.name, args.env)
     await refuseCollaborator(token, appId, target)
 
     // The most destructive app command, so consent is never implicit — the
@@ -89,39 +78,6 @@ export default defineDeepspaceCommand({
 })
 
 /**
- * An explicit positional — app id OR live subdomain name, resolved via the
- * registry — else DEEPSPACE_APP_ID from wrangler.toml. resolveAppSelector's
- * own InputErrors already carry codes (app_not_found, invalid_app,
- * invalid_response); they escape rather than being re-wrapped. The label is
- * what the operator recognizes: the name they typed, else the wrangler
- * `name`, else the id.
- */
-async function undeployTarget(
-  token: string,
-  nameArg: unknown,
-  envName: string | undefined,
-): Promise<{ appId: string; target: string }> {
-  const positional = typeof nameArg === 'string' && nameArg.trim() ? nameArg.trim() : undefined
-  let appId: string | undefined
-  let label: string | undefined
-  if (positional) {
-    appId = await resolveAppSelector(DEPLOY_URL, token, positional)
-    label = positional
-  } else if (hasWranglerConfig(process.cwd())) {
-    appId = readAppId(process.cwd(), envName) ?? undefined
-    const config = readWranglerConfig(process.cwd())
-    label = (envName ? config.env?.[envName]?.name : undefined) ?? config.name
-  }
-  if (!appId) {
-    throw new Refusal(
-      'Provide an app id or subdomain name, or run from a DeepSpace app directory with a DEEPSPACE_APP_ID.',
-      'not_in_app_repo',
-    )
-  }
-  return { appId, target: label && label !== appId ? `${label} (${appId})` : appId }
-}
-
-/**
  * Ownership BEFORE consent: the consent refusal says "re-run with --yes", and
  * saying that to a collaborator invites a non-owner to re-run the most
  * destructive verb with the destructive flag attached — only to hit the
@@ -133,7 +89,7 @@ async function refuseCollaborator(token: string, appId: string, target: string):
   const mine = await listApps(DEPLOY_URL, token).catch(() => [])
   if (mine.find((app) => app.appId === appId)?.role !== 'collaborator') return
   throw new Refusal(
-    `Only the app owner can undeploy ${target} — you are a collaborator. Ask the owner, or fork your own copy with \`deepspace app init --new-id\`.`,
+    `Only the app owner can undeploy ${target} — you are a collaborator. Ask the owner to undeploy it.`,
     'not_app_owner',
     { extra: { appId } },
   )

@@ -372,7 +372,7 @@ export function parseSecretsUpload(content: string): Record<string, string> {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new InputError('JSON upload must be an object of KEY=value strings.', 'invalid_format')
     }
-    const out: Record<string, string> = {}
+    const out: Record<string, string> = Object.create(null)
     for (const [key, value] of Object.entries(parsed)) {
       validateSecretName(key)
       if (typeof value !== 'string') {
@@ -391,7 +391,7 @@ export function parseSecretsUpload(content: string): Record<string, string> {
   // until a line ending with the closing quote. Without this, uploading a
   // .env holding a real PEM silently stored one byte and minted phantom keys
   // from the base64 continuation lines.
-  const out: Record<string, string> = {}
+  const out: Record<string, string> = Object.create(null)
   const lines = trimmed.split(/\r?\n/)
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim()
@@ -399,13 +399,17 @@ export function parseSecretsUpload(content: string): Record<string, string> {
     const lineNumber = i + 1
     const eq = line.indexOf('=')
     if (eq <= 0) {
-      throw new Error(`Invalid dotenv assignment on line ${lineNumber}: expected KEY=value.`)
+      throw new InputError(
+        `Invalid dotenv assignment on line ${lineNumber}: expected KEY=value.`,
+        'invalid_format',
+      )
     }
     const key = line.slice(0, eq).trim()
     if (!SECRET_NAME_RE.test(key)) {
-      throw new Error(
+      throw new InputError(
         `Invalid secret name on line ${lineNumber}: use letters, numbers, and underscores; ` +
           'start with a letter or underscore.',
+        'invalid_secret_name',
       )
     }
     validateSecretName(key) // reject reserved/SDK-managed names with a clear message, same as `set`

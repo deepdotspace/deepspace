@@ -5,7 +5,10 @@
  * tests/e2e/tests/logs.spec.ts.
  */
 
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import logs, {
   fatalFollowStatus,
   parseSince,
@@ -17,7 +20,6 @@ import logs, {
 import * as apiModule from '../../lib/api'
 import * as authModule from '../../auth'
 import * as appTargetModule from '../../lib/app-target'
-import * as appIdentity from '../../lib/app-identity'
 import * as appContext from '../../lib/app-context'
 import { renderCliError } from '../../lib/cli-errors'
 
@@ -365,7 +367,7 @@ describe('logs on a never-deployed app', () => {
     return JSON.parse(lines[0]) as Record<string, unknown>
   }
 
-  it('refuses app_not_deployed with a `deepspace deploy` action instead of "no logs in the last 15m"', async () => {
+  it.each([undefined, 'staging'])('offers a matching deploy for a never-deployed app (env %s)', async (env) => {
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('tok')
     vi.spyOn(appTargetModule, 'listApps').mockResolvedValue([
       {
@@ -377,14 +379,17 @@ describe('logs on a never-deployed app', () => {
         url: null,
       },
     ])
-    vi.spyOn(appContext, 'findAppDir').mockReturnValue('/apps/demo')
-    vi.spyOn(appIdentity, 'readAppId').mockReturnValue(APP_ID)
+    const dir = mkdtempSync(join(tmpdir(), 'ds-logs-'))
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+    const section = env ? `env.${env}.vars` : 'vars'
+    writeFileSync(join(dir, 'wrangler.toml'), `[${section}]\nDEEPSPACE_APP_ID = "${APP_ID}"\n`)
+    vi.spyOn(appContext, 'findAppDir').mockReturnValue(dir)
     const fetchSpy = vi.fn()
     vi.stubGlobal('fetch', fetchSpy)
-    expect(await run({})).toMatchObject({
+    expect(await run({ env })).toMatchObject({
       ok: false,
       code: 'app_not_deployed',
-      action: { cwd: '/apps/demo', argv: ['deepspace', 'deploy'] },
+      action: { cwd: dir, argv: ['deepspace', 'deploy', ...(env ? ['--env', env] : [])] },
     })
     expect(fetchSpy).not.toHaveBeenCalled()
     expect(process.exitCode).toBe(1)

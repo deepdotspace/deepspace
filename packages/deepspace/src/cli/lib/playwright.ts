@@ -1,28 +1,12 @@
+import { progressToStderr } from './progress'
 import { Refusal } from './command'
 import { execSync, type StdioOptions } from 'node:child_process'
 import { sync as spawnSync } from 'cross-spawn'
 import { chromiumLaunchOptions } from '../../testing/browser'
 
-/**
- * `--json` reserves stdout for the single envelope line, so every child a test
- * run spawns writes ITS stdout to our stderr instead — the live feedback stays
- * visible and stdout stays parseable.
- *
- * One flag, set once by the command body, read at every spawn. Routing only the
- * suite runner left the dependency preflight below emitting `Installing
- * dependencies...` plus a full apt transcript on stdout, so
- * `deepspace test run --json | jq` failed on Linux on every run — the exact
- * environment the flag exists for.
- */
-let childStdoutToStderr = false
-
-export function routeChildStdoutToStderr(enabled: boolean): void {
-  childStdoutToStderr = enabled
-}
-
 /** Stdio for a child whose output is progress, not result. */
 export function childStdio(): StdioOptions {
-  return childStdoutToStderr ? ['inherit', 2, 2] : 'inherit'
+  return progressToStderr() ? ['inherit', 2, 2] : 'inherit'
 }
 
 export function ensurePlaywright(

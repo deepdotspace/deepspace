@@ -1,7 +1,8 @@
 import * as p from '@clack/prompts'
+import { progress } from '../../lib/progress'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { normalizeApiError } from '../../../shared/api-error'
 import { API_URL } from '../../env'
 import { createSpinner } from '../../lib/spinner'
@@ -51,7 +52,15 @@ async function loadDeclaration(
   const esbuild = await import('esbuild')
   const outputPath = join(appDir, '.wrangler', 'deploy', outputFile)
   await esbuild.build({
-    entryPoints: [sourcePath],
+    stdin: {
+      sourcefile: 'read-commerce-declaration.mjs',
+      resolveDir: appDir,
+      contents: `
+        import { parentPort, workerData } from 'node:worker_threads'
+        import * as declaration from ${JSON.stringify(sourcePath)}
+        parentPort.postMessage(declaration[workerData])
+      `,
+    },
     bundle: true,
     format: 'esm',
     platform: 'node',
@@ -60,11 +69,19 @@ async function loadDeclaration(
     logLevel: 'silent',
     write: true,
   })
-  const module = (await import(`${pathToFileURL(outputPath).href}?t=${Date.now()}`)) as Record<
-    string,
-    unknown
-  >
-  return module[exportName]
+  // App code can write to stdout or call process.exit while being imported.
+  // Give it a separate stream and return only the declaration as data.
+  const worker = new Worker(outputPath, { stdout: true, workerData: exportName, execArgv: [] })
+  worker.stdout.pipe(process.stderr, { end: false })
+  try {
+    return await new Promise<unknown>((resolve, reject) => {
+      worker.once('message', resolve)
+      worker.once('error', reject)
+      worker.once('exit', () => reject(new Error(`${sourceFile} exited before exporting ${exportName}.`)))
+    })
+  } finally {
+    await worker.terminate()
+  }
 }
 
 function formatCents(cents: number): string {
@@ -84,7 +101,7 @@ function planChangeSummary(change: PlanChange): string {
 }
 
 async function cancelChangedPlans(appName: string, token: string, changes: PlanChange[]) {
-  p.log.warn(
+  progress.warn(
     `Plan change${changes.length === 1 ? '' : 's'} from this deploy left subscribers stranded:\n` +
       `${changes.map(planChangeSummary).join('\n')}\n\n` +
       'Stripe will keep charging them until you cancel. Cancel at the end of their current billing period?',
@@ -94,7 +111,7 @@ async function cancelChangedPlans(appName: string, token: string, changes: PlanC
     initialValue: false,
   })
   if (p.isCancel(confirmed) || !confirmed) {
-    p.log.info('Skipped — existing subscribers stay on their current plan/price.')
+    progress.info('Skipped — existing subscribers stay on their current plan/price.')
     return
   }
 
@@ -173,11 +190,11 @@ export async function syncSubscriptionPlans(
       'subscriptionPlans',
     )
   } catch (error) {
-    p.log.warn(`Could not load src/subscriptions.ts: ${errorMessage(error)}`)
+    progress.warn(`Could not load src/subscriptions.ts: ${errorMessage(error)}`)
     return
   }
   if (!Array.isArray(plans)) {
-    p.log.warn('src/subscriptions.ts must `export const subscriptionPlans = [...] as const`')
+    progress.warn('src/subscriptions.ts must `export const subscriptionPlans = [...] as const`')
     return
   }
   if (!plans.length) return
@@ -199,14 +216,14 @@ export async function syncSubscriptionPlans(
     }
     if (!response.ok || !body.ok) {
       spinner.stop('Plan sync skipped')
-      p.log.warn(
+      progress.warn(
         `Plan sync failed: ${normalizeApiError(response.status, body).error}${body.hint ? ` — ${body.hint}` : ''}`,
       )
       return
     }
     spinner.stop(`Synced ${plans.length} plan${plans.length === 1 ? '' : 's'} to Stripe`)
     if (body.connectMissing) {
-      p.log.warn(
+      progress.warn(
         'Stripe Connect is not ready. Paid checkout will remain unavailable ' +
           'until the app owner finishes onboarding at /earnings on the dashboard.',
       )
@@ -214,7 +231,7 @@ export async function syncSubscriptionPlans(
     const changes = (body.planChanges ?? []).filter((change) => change.affectedSubscribers > 0)
     if (!changes.length) return
     if (nonInteractive) {
-      p.log.warn(
+      progress.warn(
         `${changes.length} plan change${changes.length === 1 ? '' : 's'} left subscribers stranded; ` +
           'grandfathered (non-interactive deploy). Cancel later via the subscriptions admin helper if intended.',
       )
@@ -223,7 +240,7 @@ export async function syncSubscriptionPlans(
     await cancelChangedPlans(appName, token, changes)
   } catch (error) {
     spinner.stop('Plan sync skipped')
-    p.log.warn(`Plan sync request failed: ${errorMessage(error)}`)
+    progress.warn(`Plan sync request failed: ${errorMessage(error)}`)
   }
 }
 
@@ -245,11 +262,11 @@ export async function syncOneTimeProducts(
       'oneTimeProducts',
     )
   } catch (error) {
-    p.log.warn(`Could not load src/products.ts: ${errorMessage(error)}`)
+    progress.warn(`Could not load src/products.ts: ${errorMessage(error)}`)
     return
   }
   if (!Array.isArray(products)) {
-    p.log.warn('src/products.ts must `export const oneTimeProducts = [...] as const`')
+    progress.warn('src/products.ts must `export const oneTimeProducts = [...] as const`')
     return
   }
 
@@ -273,11 +290,11 @@ export async function syncOneTimeProducts(
       return
     }
     spinner?.stop('Product sync skipped')
-    p.log.warn(
+    progress.warn(
       `Product sync failed: ${normalizeApiError(response.status, body).error}${body.details ? ` — ${JSON.stringify(body.details)}` : ''}`,
     )
   } catch (error) {
     spinner?.stop('Product sync skipped')
-    p.log.warn(`Product sync request failed: ${errorMessage(error)}`)
+    progress.warn(`Product sync request failed: ${errorMessage(error)}`)
   }
 }

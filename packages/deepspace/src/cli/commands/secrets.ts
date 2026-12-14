@@ -21,17 +21,19 @@ import { defineCommand } from 'citty'
 import { readFileSync } from 'node:fs'
 import { DEPLOY_URL } from '../env'
 import { prepareAppTarget } from '../lib/app-target'
-import { authenticateTarget, APP_ARG } from '../lib/command-target'
+import { authenticateTarget, commandTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import { ApiError } from '../lib/api'
-import { InputError } from '../lib/cli-errors'
+import { deployCommand } from '../lib/cli-format'
+import { errorCode, formatCliError, InputError, withoutReservedKeys } from '../lib/cli-errors'
 import { requireConsent } from '../lib/consent'
 import { Refusal } from '../lib/command'
-import { dedupePositionals } from '../lib/citty-args'
+import { orderedPositionals } from '../lib/citty-args'
 import { MAX_STDIN_BYTES, readStreamText } from '../lib/stdio'
 import {
   createConfig,
   deleteConfig,
   deleteSecret,
+  defaultConfigNameForEnv,
   fetchSecretsValues,
   formatSecretsDownload,
   getSecretPlain,
@@ -47,24 +49,23 @@ import {
   type SecretsDownloadFormat,
 } from '../lib/secrets'
 
-const COMMON_ARGS = {
+const TARGET_ARGS = {
   app: APP_ARG,
+  env: ENV_ARG,
+  json: {
+    type: 'boolean' as const,
+    description: 'Emit a single-line JSON result for scripts/agents',
+    default: false,
+  },
+}
+
+const COMMON_ARGS = {
+  ...TARGET_ARGS,
   config: {
     type: 'string' as const,
     alias: 'c',
     description: 'Config name (default: the --env name, or "prd")',
     required: false,
-  },
-  env: {
-    type: 'string' as const,
-    alias: 'e',
-    description: 'wrangler.toml [env.<name>] slot — selects that env’s app id and config',
-    required: false,
-  },
-  json: {
-    type: 'boolean' as const,
-    description: 'Emit a single-line JSON result for scripts/agents',
-    default: false,
   },
 }
 
@@ -76,18 +77,12 @@ async function resolveTarget(
   const target = prepareAppTarget(args.app, { wranglerEnv: args.env, register: opts.register })
   const configName = resolveSecretsConfigName(args.config, target.wranglerEnv)
   const { appId, token } = await authenticateTarget(target)
-  return { appId, configName, token }
+  const applyHint =
+    'selector' in target || configName !== defaultConfigNameForEnv(target.wranglerEnv)
+      ? `Secrets take effect when you deploy ${appId} using config ${configName}.`
+      : `Run \`${deployCommand(target.wranglerEnv)}\` to apply — secrets take effect at deploy time.`
+  return { appId, configName, token, applyHint }
 }
-
-/**
- * Failures LEAVE these bodies. cli.ts wraps every leaf in `wrapCommandErrors`,
- * whose catch is one `renderCliError` call: `--json` gets the {ok,code,error}
- * envelope on stdout, the human path gets the message with its slug appended,
- * and the exit code is recorded (never process.exit; see lib/command.ts).
- * `renderCliError` RETURNS, so a refusal is only a refusal when it THROWS —
- * rendering one mid-body leaves the body running on into the very operation it
- * refused. There is no local helper here, so `throw` is the only spelling.
- */
 
 /**
  * A success result on the contract. Under `--json` it is the single
@@ -95,13 +90,10 @@ async function resolveTarget(
  * success paths that used to print prose regardless of `--json`.
  */
 function ok(json: boolean, data: Record<string, unknown>, human: () => void): void {
-  if (json) console.log(JSON.stringify({ ok: true, ...data }))
+  if (json) console.log(JSON.stringify({ ok: true, ...withoutReservedKeys(data) }))
   else human()
 }
 
-const APPLY_HINT = 'Run `deepspace deploy` to apply — secrets take effect at deploy time.'
-/** The same fact for `--json`, which never sees APPLY_HINT: a store write is
- *  not live until the next deploy. */
 const APPLIES_AT_DEPLOY = { appliesAtDeploy: true as const, devRestartRequired: true as const }
 // `deepspace dev start` regenerates .dev.vars from the store only at startup, so a
 // secret changed mid-session isn't picked up until dev restarts (DEV-4).
@@ -150,9 +142,8 @@ const set = defineCommand({
     },
   },
   async run({ args }) {
-    const t = await resolveTarget(args, { register: true })
-    const pairs = dedupePositionals(args.secret, args._)
-    const secrets: Record<string, string> = {}
+    const pairs = orderedPositionals(args.secret, args._)
+    const secrets: Record<string, string> = Object.create(null)
     const dupes: string[] = []
     // `--stdin`: one bare KEY, value piped — the CLI's own skill says never
     // to put a secret on a command line, and `test accounts create` already
@@ -190,7 +181,7 @@ const set = defineCommand({
         const eq = pair.indexOf('=')
         if (eq <= 0) {
           throw new InputError(
-            `Expected KEY=value, got "${pair}" — or pipe the value: \`deepspace secrets set ${pair.split('=')[0] || 'KEY'} --stdin\`.`,
+            'Expected KEY=value. To pipe a value, use `deepspace secrets set KEY --stdin`.',
             'invalid_pair',
           )
         }
@@ -203,6 +194,7 @@ const set = defineCommand({
         secrets[key] = value
       }
     }
+    const t = await resolveTarget(args, { register: true })
     if (dupes.length) {
       console.warn(
         `Warning: ${dupes.join(', ')} given more than once — kept the last value for each.`,
@@ -220,7 +212,7 @@ const set = defineCommand({
       { appId: t.appId, config: t.configName, set: Object.keys(secrets), ...APPLIES_AT_DEPLOY },
       () => {
         console.log(`Set ${n} secret${n === 1 ? '' : 's'} in ${t.configName}.`)
-        console.log(APPLY_HINT)
+        console.log(t.applyHint)
         console.log(LOCAL_DEV_HINT)
       },
     )
@@ -248,8 +240,8 @@ const get = defineCommand({
         'invalid_flags',
       )
     }
-    const t = await resolveTarget(args)
     const key = validateSecretName(args.key)
+    const t = await resolveTarget(args)
     if (args.plain) {
       const { value } = await getSecretPlain(DEPLOY_URL, t.token, t.appId, t.configName, key)
       // Raw value, byte-exact when piped (`… get --plain KEY > key.pem`) — a
@@ -284,12 +276,11 @@ const del = defineCommand({
     key: { type: 'positional', description: 'Secret name (repeatable)', required: true },
   },
   async run({ args }) {
+    const keys = new Set(orderedPositionals(args.key, args._).map(validateSecretName))
     const t = await resolveTarget(args)
-    const keys = dedupePositionals(args.key, args._)
     let deleted = 0
     let absent = 0
-    for (const key of keys) {
-      const name = validateSecretName(key)
+    for (const name of keys) {
       try {
         const result = await deleteSecret(DEPLOY_URL, t.token, t.appId, t.configName, name)
         // New servers distinguish an idempotent replay/absent key. An older
@@ -303,6 +294,12 @@ const del = defineCommand({
         // wrong — reporting "already absent" for it would be a false success.
         if (err instanceof ApiError && err.status === 404 && err.code !== 'unrecognized_service') {
           absent++
+        } else if (deleted || absent) {
+          throw new Refusal(
+            `Stopped at ${name} after ${deleted} deleted and ${absent} already absent. ${formatCliError(err)}`,
+            errorCode(err) ?? 'secret_delete_failed',
+            { extra: { ...(err instanceof ApiError ? err.details : {}), appId: t.appId, config: t.configName, deleted, absent, failedKey: name } },
+          )
         } else throw err
       }
     }
@@ -314,7 +311,7 @@ const del = defineCommand({
         console.log(
           `Deleted ${deleted} secret${deleted === 1 ? '' : 's'} from ${t.configName}.${note}`,
         )
-        if (deleted > 0) console.log(APPLY_HINT)
+        if (deleted > 0) console.log(t.applyHint)
       },
     )
   },
@@ -336,10 +333,10 @@ const upload = defineCommand({
     },
   },
   async run({ args }) {
-    const t = await resolveTarget(args, { register: true })
     const secrets = parseSecretsUpload(await readUploadSource(String(args.file)))
     if (Object.keys(secrets).length === 0)
       throw new InputError('No secrets found in the input.', 'empty_input')
+    const t = await resolveTarget(args, { register: true })
     await uploadSecrets(DEPLOY_URL, t.token, t.appId, t.configName, secrets, args.replace)
     const uploaded = Object.keys(secrets)
     ok(
@@ -353,7 +350,7 @@ const upload = defineCommand({
       },
       () => {
         console.log(`Uploaded ${uploaded.length} secrets to ${t.configName}.`)
-        console.log(APPLY_HINT)
+        console.log(t.applyHint)
       },
     )
   },
@@ -416,7 +413,6 @@ const download = defineCommand({
         'invalid_flags',
       )
     }
-    const t = await resolveTarget(args)
     const format = args.format as SecretsDownloadFormat
     if (!['dotenv', 'json', 'shell'].includes(format)) {
       throw new InputError(
@@ -424,6 +420,7 @@ const download = defineCommand({
         'invalid_format',
       )
     }
+    const t = await resolveTarget(args)
     const { secrets } = await fetchSecretsValues(DEPLOY_URL, t.token, t.appId, t.configName)
     process.stdout.write(formatSecretsDownload(secrets, format))
   },
@@ -431,9 +428,9 @@ const download = defineCommand({
 
 const configsList = defineCommand({
   meta: { name: 'list', description: 'List the app’s configs' },
-  args: { ...COMMON_ARGS },
+  args: { ...TARGET_ARGS },
   async run({ args }) {
-    const t = await resolveTarget(args)
+    const t = await commandTarget(args.app, { wranglerEnv: args.env })
     const { configs } = await listConfigs(DEPLOY_URL, t.token, t.appId)
     ok(args.json === true, { appId: t.appId, configs }, () => {
       if (configs.length === 0) {
@@ -450,7 +447,7 @@ const configsList = defineCommand({
 const configsCreate = defineCommand({
   meta: { name: 'create', description: 'Create a config (optionally copying another)' },
   args: {
-    ...COMMON_ARGS,
+    ...TARGET_ARGS,
     name: { type: 'positional', description: 'Config name', required: true },
     'copy-from': { type: 'string', description: 'Copy secrets from this config', required: false },
   },
@@ -458,7 +455,7 @@ const configsCreate = defineCommand({
     const name = validateConfigName(args.name)
     const copyFrom =
       args['copy-from'] === undefined ? undefined : validateConfigName(args['copy-from'])
-    const t = await resolveTarget(args, { register: true })
+    const t = await commandTarget(args.app, { wranglerEnv: args.env, register: true })
     // Create is idempotent server-side, so a plain create of an existing
     // config used to print a false "Created". Distinguish the cases up front:
     // a bare re-create is a no-op ("Already exists."); a --copy-from into an
@@ -488,7 +485,7 @@ const configsCreate = defineCommand({
 const configsDelete = defineCommand({
   meta: { name: 'delete', description: 'Delete a config and all of its secrets' },
   args: {
-    ...COMMON_ARGS,
+    ...TARGET_ARGS,
     name: { type: 'positional', description: 'Config name', required: true },
     yes: {
       type: 'boolean' as const,
@@ -499,7 +496,7 @@ const configsDelete = defineCommand({
   },
   async run({ args }) {
     const name = validateConfigName(args.name)
-    const t = await resolveTarget(args)
+    const t = await commandTarget(args.app, { wranglerEnv: args.env })
     // The shared gate (lib/consent.ts). The lazy prompt lists the config's
     // secrets only when the gate is about to ask, so machine callers are
     // refused BEFORE the listing (a missing config must answer this path with

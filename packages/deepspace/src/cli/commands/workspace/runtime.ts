@@ -20,7 +20,8 @@ import {
   workspaceIdFromBranch,
 } from '../../lib/workspace-id'
 import { classifyRejection, pushFailureMessage, pushToSpace } from '../../lib/vc-push'
-import { deployBaseUrl, SPACE_REMOTE } from '../../lib/vc-remote'
+import { humanCommand } from '../../lib/cli-format'
+import { deployBaseUrl, repoUrl } from '../../lib/vc-remote'
 import { repoApi, type RepoApi } from '../../lib/repo-api'
 import { appDirInWorktree } from './local'
 
@@ -57,7 +58,8 @@ async function workspaceApi(target: AppTarget) {
 }
 
 export function inferWorkspaceId(appDir: string, explicit: string | undefined): string {
-  const id = explicit?.trim() || workspaceIdFromBranch(currentBranch(appDir))
+  const id = explicit === undefined ? workspaceIdFromBranch(currentBranch(appDir)) : explicit.trim()
+  if (explicit !== undefined && !id) throw new Refusal('The workspace id was empty.', 'invalid_workspace')
   if (!id) {
     // ONLY when HEAD is actually detached. A rebase (or a bisect) detaches it,
     // so the branch stops naming the workspace even though this IS its
@@ -132,7 +134,7 @@ export async function assertCheckoutUnlessFinished(
   onFinished: () => void,
 ): Promise<void> {
   try {
-    assertSelectedWorkspaceCheckout(target.appDir, id, resumeArgv)
+    assertSelectedWorkspaceCheckout(target, id, resumeArgv)
   } catch (mismatch) {
     const current = await target.api
       .getWorkspace(id)
@@ -145,7 +147,7 @@ export async function assertCheckoutUnlessFinished(
 }
 
 export function assertSelectedWorkspaceCheckout(
-  appDir: string,
+  { appDir, appId }: Target,
   id: string,
   resumeArgv: string[],
 ): void {
@@ -158,7 +160,7 @@ export function assertSelectedWorkspaceCheckout(
   const worktreeAppDir = worktree ? appDirInWorktree(appDir, worktree) : null
   const action: CliAction = worktreeAppDir
     ? { cwd: worktreeAppDir, argv: resumeArgv }
-    : { cwd: appDir, argv: ['deepspace', 'workspace', 'attach', id] }
+    : { cwd: appDir, argv: ['deepspace', 'workspace', 'attach', id, '--app', appId] }
   throw new Refusal(
     `Workspace ${id} is not checked out here (current branch: ${branch ?? 'detached'}). ` +
       (worktreeAppDir
@@ -184,12 +186,19 @@ export function assertExplicitWorkspaceId(explicit: string | undefined): void {
   }
 }
 
+// The space remote can be re-aimed at another environment between the
+// refusal and its recovery. Bind the pull to the original app and ref.
+export function workspacePullArgv(appId: string, ref: string): string[] {
+  const url = new URL(repoUrl(appId))
+  url.username = url.password = url.search = url.hash = ''
+  return ['git', 'pull', '--no-rebase', url.href, ref]
+}
+
 /** Publish a workspace line with Git's fast-forward rule as the lost-update guard.
  *  `publishedTip` (the server's recorded tip, when the caller holds it) lets
  *  the refusal say which situation the checkout is actually in. */
 export function pushWorkspaceRef(
-  appDir: string,
-  token: string,
+  { appDir, appId, token }: Pick<Target, 'appDir' | 'appId' | 'token'>,
   ref: string,
   headOid: string,
   publishedTip?: string | null,
@@ -227,6 +236,7 @@ export function pushWorkspaceRef(
       typeof publishedTip === 'string' &&
       resolveCommit(appDir, publishedTip) !== null &&
       isAncestor(appDir, headOid, publishedTip)
+    const argv = workspacePullArgv(appId, ref)
     // `--no-rebase` matters: a fresh clone has no pull.rebase/pull.ff config,
     // and a divergent pull without it dies asking how to reconcile — the one
     // executable action must run as-is.
@@ -234,16 +244,16 @@ export function pushWorkspaceRef(
       strictlyBehind
         ? `Another checkout already synced ahead of this one — nothing of yours is ` +
           `unpublished; this checkout is just behind. Fast-forward it ` +
-          `(\`git pull --no-rebase ${SPACE_REMOTE} ${ref}\`), then re-run the command.`
+          `(\`${humanCommand(argv)}\`), then re-run the command.`
         : `Another checkout advanced this workspace's line, so publishing yours is not a ` +
           `fast-forward — the push was refused rather than drop that work. Integrate its tip ` +
-          `(\`git pull --no-rebase ${SPACE_REMOTE} ${ref}\`, or re-attach the workspace in a ` +
+          `(\`${humanCommand(argv)}\`, or re-attach the workspace in a ` +
           `fresh dir), resolve any conflicts, then re-run the command. (Amended or rebased ` +
           `your own commits? Same refusal — merge your old tip back in.)`,
       push.status,
       {
         actionRequired: true,
-        action: { cwd: appDir, argv: ['git', 'pull', '--no-rebase', SPACE_REMOTE, ref] },
+        action: { cwd: appDir, argv },
       },
     )
   }

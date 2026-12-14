@@ -23,6 +23,7 @@ import { ApiError } from './api'
 import { readAppId } from './app-identity'
 import { appTargetMissingError } from './app-target'
 import { fetchAppIdentityToken, fetchPublicKey, mintAppOwnerJwt } from './app-tokens'
+import { wranglerEnvArgs } from './cli-format'
 import { Refusal } from './cli-errors'
 import { keepLocalPathIgnored } from './git/repository'
 import { writeSecretFileSync } from './secure-file'
@@ -97,7 +98,7 @@ export async function writeDevVars(
           // Env-scoped like every upstream step: a bare `app init` reads and
           // writes the TOP-LEVEL [vars] slot — under --env it would either
           // no-op on the prod id or mint a new app into the wrong scope.
-          argv: ['deepspace', 'app', 'init', ...(wranglerEnv ? ['--env', wranglerEnv] : [])],
+          argv: ['deepspace', 'app', 'init', ...wranglerEnvArgs(wranglerEnv)],
         },
       })
     }

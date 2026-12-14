@@ -1,8 +1,9 @@
 /** Resolve explicit or local app selectors to canonical app ids. */
 
-import { APP_ID_RE, readAppId } from './app-identity'
-import { canHealAppRegistration, ensureAppRegistered, healBlocker, healRefusal } from './app-registration'
+import { APP_ID_RE, readAppId, readAppIdentity } from './app-identity'
+import { ensureAppRegistered, hasCommittedPlaceholder } from './app-registration'
 import { apiFetchReadWithRetry } from './api'
+import { appInitCommand, wranglerEnvArgs } from './cli-format'
 import { InputError, Refusal } from './cli-errors'
 import { findAppDir } from './app-context'
 import { noWranglerConfigMessage } from './wrangler-env'
@@ -113,7 +114,7 @@ export async function listApps(deployUrl: string, token: string): Promise<AppLis
 
 export interface AppTargetOptions {
   /** Reuse an app directory already selected by a checkout-bound command. */
-  appDir?: string
+  appDir?: string | null
   /** Raw `--env` value. Preserve blank-vs-absent so blank never falls back to production. */
   wranglerEnv?: unknown
   /**
@@ -205,19 +206,13 @@ export function parseWranglerEnvArg(raw: unknown): {
   return { wranglerEnv }
 }
 
-/**
- * The one "which app?" failure for every command that reads the local app.
- * Three states, three codes — an agent branching on `code` must be able to
- * tell them apart, and each has a different remedy:
- *   - not in an app directory at all → `not_in_app_repo` (cd or scaffold, or --app)
- *   - in an app whose wrangler.toml has no id yet → `app_not_initialized`, with
- *     the one command that heals it as the action (same tier as deploy's)
- *   - an --env slot with no id of its own → `no_app_id_for_env`
- * A malformed id never reaches here: `readAppId` refuses it (`invalid_app_id`).
- */
+/** Common diagnosis for an absent app id, including deploy, dev and test. */
 export function appTargetMissingError(
   appDir: string | null,
   wranglerEnv: string | undefined,
+  committed = !!appDir &&
+    readAppIdentity(appDir, wranglerEnv).placeholder &&
+    hasCommittedPlaceholder(appDir, wranglerEnv),
 ): InputError | Refusal {
   if (!appDir) {
     return new InputError(
@@ -225,20 +220,22 @@ export function appTargetMissingError(
       'not_in_app_repo',
     )
   }
-  // A committed placeholder blocked first-use minting — say so, with the real
-  // remedy, instead of the generic "run app init" (whose reason the caller
-  // could not guess: the file DOES declare an id slot).
-  if (healBlocker(appDir, wranglerEnv) === 'placeholder_committed') {
-    const refusal = healRefusal(appDir, wranglerEnv)
-    return new Refusal(refusal.message, refusal.code, {
-      action: refusal.action,
-      actionRequired: true,
-    })
+  if (committed) {
+    const section = wranglerEnv ? `[env.${wranglerEnv}.vars]` : 'wrangler.toml'
+    return new Refusal(
+      `${section} carries a committed __APP_ID__ placeholder. Automatic registration would create ` +
+        `a separate app in each clone. Run \`${appInitCommand(wranglerEnv)}\` once and commit the real id.`,
+      'placeholder_committed',
+      {
+        actionRequired: true,
+        action: { cwd: appDir, argv: ['deepspace', 'app', 'init', ...wranglerEnvArgs(wranglerEnv)] },
+      },
+    )
   }
   if (wranglerEnv) {
     return new InputError(
       `No app id for env "${wranglerEnv}" — wrangler.toml has no [env.${wranglerEnv}] block with its own DEEPSPACE_APP_ID. ` +
-        `Each environment is its own app: run \`deepspace app init --env ${wranglerEnv}\` to register one, or omit --env for the top-level app.`,
+        `Each environment is its own app: run \`${appInitCommand(wranglerEnv)}\` to register one, or omit --env for the top-level app.`,
       'no_app_id_for_env',
     )
   }
@@ -273,13 +270,13 @@ export function prepareAppTarget(
   }
   if (app !== undefined) return { selector: app }
 
-  const appDir = options.appDir ?? findAppDir()
+  const appDir = options.appDir === undefined ? findAppDir() : options.appDir
   if (appDir) {
-    const appId = readAppId(appDir, wranglerEnv)
+    const { appId, placeholder } = readAppIdentity(appDir, wranglerEnv)
     if (appId) return { appId, wranglerEnv }
-    if (options.register && canHealAppRegistration(appDir, wranglerEnv)) {
-      return { registerIn: appDir, wranglerEnv }
-    }
+    const committed = placeholder && hasCommittedPlaceholder(appDir, wranglerEnv)
+    if (options.register && placeholder && !committed) return { registerIn: appDir, wranglerEnv }
+    throw appTargetMissingError(appDir, wranglerEnv, committed)
   }
   throw appTargetMissingError(appDir, wranglerEnv)
 }

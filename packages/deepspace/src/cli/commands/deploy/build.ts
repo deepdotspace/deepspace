@@ -1,4 +1,4 @@
-import * as p from '@clack/prompts'
+import { progress } from '../../lib/progress'
 import { parse as parseToml } from 'smol-toml'
 import {
   type AssetDescriptor,
@@ -135,11 +135,11 @@ export async function buildDeployBundle(options: {
     return { ...rawProjectMetadata(raw, files), assets }
   }
   const junk = removeMacosJunk(appDir)
-  if (junk > 0) p.log.info(`Removed ${junk} macOS metadata file(s) (._*, .DS_Store)`)
+  if (junk > 0) progress.info(`Removed ${junk} macOS metadata file(s) (._*, .DS_Store)`)
 
   const lintFindings = await lintProjectSchemas(appDir)
   if (lintFindings && lintFindings.length > 0) {
-    p.log.warn(formatSchemaLintFindings(lintFindings).join('\n'))
+    progress.warn(formatSchemaLintFindings(lintFindings).join('\n'))
   }
 
   const buildStarted = Date.now()
@@ -224,7 +224,7 @@ export async function buildDeployBundle(options: {
 
   try {
     const manifest = readDocumentationDeployManifest(appDir, clientDir)
-    if (manifest) p.log.info(`Documentation: ${manifest.pageCount} page(s)`)
+    if (manifest) progress.info(`Documentation: ${manifest.pageCount} page(s)`)
   } catch (error) {
     output.die(errorMessage(error), 'documentation_build_failed')
   }
@@ -252,9 +252,9 @@ export async function buildDeployBundle(options: {
       return output.die(`Invalid binding(s) in wrangler.toml: ${errorMessage(error)}`, 'invalid_bindings')
     }
   })()
-  if (doManifest?.length) p.log.info(`DO manifest: ${doManifest.length} binding(s)`)
+  if (doManifest?.length) progress.info(`DO manifest: ${doManifest.length} binding(s)`)
   if (customBindings.length) {
-    p.log.info(
+    progress.info(
       `Custom bindings: ${customBindings.map((binding) => `${binding.name} (${binding.type})`).join(', ')}`,
     )
   }

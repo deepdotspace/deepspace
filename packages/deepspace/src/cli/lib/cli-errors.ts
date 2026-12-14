@@ -1,16 +1,5 @@
-/**
- * Friendly rendering for errors that escape a command's run().
- *
- * citty's runMain catches escaped errors and console.errors the full Error
- * object — stack trace and all. For expected operational failures (an API
- * 403, a network hiccup) that reads like a crash. wrapCommandErrors()
- * recursively wraps every command's run() so escaped errors render as a
- * single clean message (with known API error slugs translated), while
- * citty's own help/version/usage handling stays untouched. Set DEBUG=1 to
- * get the full stack back.
- */
-
-import type { CommandDef } from 'citty'
+/** Shared human and machine error rendering for dispatch and command bodies. */
+import * as p from '@clack/prompts'
 import { stopActiveSpinner } from './spinner'
 import { executableAction, printAction, withSlug, type CliAction } from './output'
 import { displayLines, formatOwedCredits } from './cli-format'
@@ -211,7 +200,7 @@ const API_ERROR_HINTS: Record<string, string> = {
     'collaborators can deploy and manage secrets, and an account that was removed has no ' +
     'access at all (`deepspace app list` shows your standing). Ask the owner to run it, have ' +
     'them transfer the app (`deepspace app transfer offer`), or fork your checkout as your ' +
-    'own app (`deepspace app init --new-id`).',
+    'own app using app init --new-id in the matching checkout and environment.',
   // The staging paragraph appended only when an override is actually live:
   // gluing it onto every production miss buried the useful half (r1 collab
   // AX F9-adjacent).
@@ -318,7 +307,7 @@ export function formatCliError(err: unknown): string {
  * completed built-in fetch() (see lib/command.ts). Every caller is the last
  * act of its command, so returning lets Node exit naturally.
  */
-export function renderCliError(err: unknown): void {
+export function renderCliError(err: unknown, json = process.argv.includes('--json'), styled = false): void {
   // A command may throw with its progress spinner still live; stop it FIRST,
   // on every path including CliExit — its repaint interval would keep the
   // naturally-exiting process alive, and its exit-time frame can abort on
@@ -338,14 +327,17 @@ export function renderCliError(err: unknown): void {
   // stderr and left stdout EMPTY — a machine consumer saw a non-zero exit with
   // nothing to parse. Commands that catch their own errors are unaffected;
   // this is the fallback for the ~15 that don't.
-  if (process.argv.includes('--json')) {
+  if (json) {
     console.log(JSON.stringify(failureEnvelope(err)))
     process.exitCode = failureExitCode(err)
     return
   }
   // Human path: the last line carries the machine slug, per the output
   // contract (lib/output.ts), and a Refusal's one executable follow-up.
-  console.error(slug ? withSlug(message, slug) : message)
+  const line = slug ? withSlug(message, slug) : message
+  if (!styled) console.error(line)
+  else if (err instanceof Refusal && err.actionRequired) p.log.warn(line)
+  else p.log.error(line)
   if (err instanceof Refusal && err.action) printAction(err.action)
   if (process.env.DEBUG) {
     // ApiError keeps the internal REST path off the message; show it here.
@@ -354,30 +346,4 @@ export function renderCliError(err: unknown): void {
     if (err instanceof Error && err.stack) console.error('\n' + err.stack)
   }
   process.exitCode = failureExitCode(err)
-}
-
-type RunFn = NonNullable<CommandDef['run']>
-
-/**
- * Recursively wrap a concrete command tree's run() handlers. Only plain
- * object subcommands are wrapped — every command in this CLI is one; lazy
- * (function/promise) subcommand definitions would pass through unwrapped.
- */
-export function wrapCommandErrors<T extends CommandDef>(cmd: T): T {
-  const run = cmd.run
-  if (run) {
-    cmd.run = (async (ctx: Parameters<RunFn>[0]) => {
-      try {
-        await run(ctx)
-      } catch (err) {
-        renderCliError(err)
-      }
-    }) as RunFn
-  }
-  if (cmd.subCommands && typeof cmd.subCommands === 'object') {
-    for (const sub of Object.values(cmd.subCommands)) {
-      if (sub && typeof sub === 'object') wrapCommandErrors(sub as CommandDef)
-    }
-  }
-  return cmd
 }

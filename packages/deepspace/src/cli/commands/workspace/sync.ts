@@ -47,7 +47,7 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
     const target = await resolveTarget(typeof args.app === 'string' ? args.app : undefined)
     const { appDir, appId, token, api } = target
     const id = inferWorkspaceId(appDir, workspaceArg)
-    await assertCheckoutUnlessFinished(target, id, ['deepspace', 'workspace', 'sync'], () =>
+    await assertCheckoutUnlessFinished(target, id, ['deepspace', 'workspace', 'sync', '--app', target.appId, '--workspace', id], () =>
       spinner.stop('Workspace finished.'),
     )
     const headOid = resolveCommit(appDir, 'HEAD')
@@ -69,7 +69,7 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
     // The divergence refusal below hands back `git pull --no-rebase`, which
     // needs an identity to write the merge commit — hence the token.
     ensureSpaceRemote(appDir, appId, undefined, token)
-    pushWorkspaceRef(appDir, token, before.workspace.ref, headOid, before.tipOid)
+    pushWorkspaceRef(target, before.workspace.ref, headOid, before.tipOid)
 
     const { changedPaths, trunkOverlap, overlaps } = await syncOverlaps(target, id, {
       baseOid: before.workspace.baseOid,

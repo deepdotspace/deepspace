@@ -27,6 +27,27 @@ export function humanCommand(argv: readonly string[]): string {
   return argv.map((arg) => (/^[A-Za-z0-9_./=:@-]+$/.test(arg) ? arg : shQuote(arg))).join(' ')
 }
 
+/** Dash-leading names would otherwise be parsed as options. */
+export function wranglerEnvArgs(env?: string): string[] {
+  if (!env) return []
+  return env.startsWith('-') ? [`--env=${env}`] : ['--env', env]
+}
+
+/** Keep the selected Wrangler slot in copyable recovery commands. */
+export function appInitCommand(env?: string, fork = false): string {
+  return humanCommand([
+    'deepspace',
+    'app',
+    'init',
+    ...(fork ? ['--new-id'] : []),
+    ...wranglerEnvArgs(env),
+  ])
+}
+
+export function deployCommand(env?: string): string {
+  return humanCommand(['deepspace', 'deploy', ...wranglerEnvArgs(env)])
+}
+
 /**
  * Render peer-written text (a workspace task, a branch name, a commit subject)
  * safely into ONE terminal line. Raw, an `ESC[2K\r` erases the row and

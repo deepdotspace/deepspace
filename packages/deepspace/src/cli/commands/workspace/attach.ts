@@ -24,7 +24,8 @@ import {
   rematerializeWorkspaceWorktree,
 } from './local'
 import { workspaceSyncRelation } from './analysis'
-import { APP_ARG, resolveApiOnly, resolveTarget } from './runtime'
+import { humanCommand } from '../../lib/cli-format'
+import { APP_ARG, resolveApiOnly, resolveTarget, workspacePullArgv } from './runtime'
 
 /** Same directory, symlinks resolved — git canonicalizes worktree paths on
  *  every platform (macOS `/tmp/x` lists as `/private/tmp/x`; a Linux
@@ -177,7 +178,7 @@ async function attachInCheckout(attach: AttachRequest, appArg: string | undefine
     : defaultWorkspaceRoot(appDir, id)
   const dir = appDirInWorktree(appDir, worktreeRoot)
   const localTip = resolveCommit(appDir, `refs/heads/${branch}`)
-  if (localTip) return reattachExistingBranch(attach, { appDir, view, tip, localTip, worktreeRoot, dir })
+  if (localTip) return reattachExistingBranch(attach, { appDir, appId, view, tip, localTip, worktreeRoot, dir })
 
   materializeWorkspaceWorktree(appDir, { root: worktreeRoot, branch, workspaceId: id }, tip)
   spinner.stop(`Attached ${id}.`)
@@ -209,6 +210,7 @@ async function attachInCheckout(attach: AttachRequest, appArg: string | undefine
 function reattachExistingBranch(
   attach: AttachRequest,
   found: {
+    appId: string
     appDir: string
     view: RemoteWorkspaceView
     tip: string
@@ -232,7 +234,7 @@ function reattachExistingBranch(
   // publishes when ahead, but deterministically refuses a behind/diverged
   // line — that one needs the pull first.
   const relation = workspaceSyncRelation(appDir, localTip, tip)
-  const sync = syncRecovery(relation, view.workspace.ref)
+  const sync = syncRecovery(relation, view.workspace.ref, found.appId, id)
   const data = (dir: string, root: string, flag: { alreadyAttached: true } | { rematerialized: true }) => ({
     workspaceId: id,
     mode: 'worktree',
@@ -304,17 +306,20 @@ function reattachExistingBranch(
 function syncRecovery(
   relation: ReturnType<typeof workspaceSyncRelation>,
   workspaceRef: string,
+  appId: string,
+  id: string,
 ): { advice: string; action: (cwd: string) => CliAction } | null {
   if (relation === 'in_sync') return null
   if (relation === 'behind' || relation === 'diverged') {
+    const argv = workspacePullArgv(appId, workspaceRef)
     return {
-      advice: `integrate the published tip first (\`git pull --no-rebase ${SPACE_REMOTE} ${workspaceRef}\`)`,
-      action: (cwd) => ({ cwd, argv: ['git', 'pull', '--no-rebase', SPACE_REMOTE, workspaceRef] }),
+      advice: `integrate the published tip first (\`${humanCommand(argv)}\`)`,
+      action: (cwd) => ({ cwd, argv }),
     }
   }
   return {
     advice: 'run `deepspace workspace sync` from it',
-    action: (cwd) => ({ cwd, argv: ['deepspace', 'workspace', 'sync'] }),
+    action: (cwd) => ({ cwd, argv: ['deepspace', 'workspace', 'sync', '--app', appId, '--workspace', id] }),
   }
 }
 

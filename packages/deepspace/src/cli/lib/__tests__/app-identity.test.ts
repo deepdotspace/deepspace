@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readAppId, writeAppId } from '../app-identity'
+import { planAppIdWrite, readAppId, writeAppId } from '../app-identity'
 import { errorCode } from '../cli-errors'
 
 const VALID = 'app_01JG8QK4M2N7P9RSTVWXYZ0123'
@@ -85,5 +85,47 @@ describe('writeAppId', () => {
     expect(() => writeAppId(cwd, VALID)).not.toThrow()
     writeAppId(cwd, OTHER, { force: true })
     expect(readAppId(cwd)).toBe(OTHER)
+  })
+})
+
+describe('registration edit plan', () => {
+  it.each([
+    ['[vars] # keep this\n  DEEPSPACE_APP_ID  = "__APP_ID__" # trailing', undefined],
+    ['vars = { DEEPSPACE_APP_ID = "__APP_ID__", OTHER = 3 }', undefined],
+    ['env."qa.blue".vars.DEEPSPACE_APP_ID = "__APP_ID__"', 'qa.blue'],
+    ['[env."qa.blue".vars] # deployment\r\n  "DEEPSPACE_APP_ID" = "__APP_ID__"', 'qa.blue'],
+  ])('edits only the selected token in %s', (source, env) => {
+    const cwd = app([source, '[env.other.vars]', `DEEPSPACE_APP_ID = "${OTHER}"`])
+    const file = join(cwd, 'wrangler.toml')
+    const before = readFileSync(file, 'utf8')
+    planAppIdWrite(cwd, env).write(VALID)
+    expect(readFileSync(file, 'utf8')).toBe(before.replace('__APP_ID__', VALID))
+    expect(readAppId(cwd, env)).toBe(VALID)
+    expect(readAppId(cwd, 'other')).toBe(OTHER)
+  })
+
+  it('inserts a missing id under a commented header without reformatting other fields', () => {
+    const cwd = app(['[vars] # keep', 'FOO = "bar"'])
+    planAppIdWrite(cwd).write(VALID)
+    expect(readAppId(cwd)).toBe(VALID)
+    expect(readFileSync(join(cwd, 'wrangler.toml'), 'utf8')).toContain('[vars] # keep')
+  })
+
+  it.each([
+    ['vars.OTHER = "value"', undefined],
+    ['env.preview = { name = "demo" }', 'preview'],
+    ['[env.preview]\nvars.OTHER = "value"', 'preview'],
+  ])('can add a missing id to %s', (source, env) => {
+    const cwd = app([source])
+    planAppIdWrite(cwd, env).write(VALID)
+    expect(readAppId(cwd, env)).toBe(VALID)
+  })
+
+  it('leaves an edit made during mint untouched', () => {
+    const cwd = app(['name = "original"'])
+    const plan = planAppIdWrite(cwd)
+    writeFileSync(join(cwd, 'wrangler.toml'), 'name = "edited"')
+    expect(errorCode(thrown(() => plan.write(VALID)))).toBe('config_changed')
+    expect(readFileSync(join(cwd, 'wrangler.toml'), 'utf8')).toBe('name = "edited"')
   })
 })

@@ -12,7 +12,7 @@
 
 import { sync as spawnSync } from 'cross-spawn'
 import { resolve } from 'node:path'
-import { childStdio, ensurePlaywright, routeChildStdoutToStderr } from '../lib/playwright'
+import { childStdio, ensurePlaywright } from '../lib/playwright'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 
 export const DEFAULT_SCREENSHOT_WAIT_MS = 1000
@@ -87,7 +87,6 @@ export default defineDeepspaceCommand({
     },
   },
   async run({ args }) {
-    routeChildStdoutToStderr(args.json === true)
     const viewport = normalizeViewportSize(args.viewport)
     const waitForTimeout = normalizeWaitTimeout(args['wait-for-timeout'])
     const appDir = resolve('.')

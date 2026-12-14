@@ -135,7 +135,7 @@ const add = defineDeepspaceCommand({
       )
     }
     // Failure slugs (insufficient_credits, test_account_cannot_be_collaborator,
-    // ...) are translated centrally by wrapCommandErrors — just let them escape.
+    // ...) are translated centrally by renderCliError — just let them escape.
     // An email with no DeepSpace user is no longer an error: the server creates
     // a pending invite ({status:'invited'}) and emails the person.
     const res = await api<AddResponse>(

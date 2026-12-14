@@ -1,4 +1,5 @@
-import * as p from '@clack/prompts'
+import { appInitCommand, humanCommand } from '../../lib/cli-format'
+import { progress } from '../../lib/progress'
 import {
   assertNoOperationInProgress,
   assertSyncableRepo,
@@ -49,20 +50,11 @@ export interface DeployRepositoryState {
   observedRepository: string | null
 }
 
-/**
- * Branch and cleanliness of the tree being deployed, read once for every path
- * through `syncDeployRepository`. Descriptive, never a gate: the GitHub-source
- * and `--no-push` paths deploy trees that need not be a syncable repo at all
- * (a depth-1 CI clone, no git). When git cannot answer, the answer is
- * null/null — "unknown", reported as such — and the paths that DO require a
- * syncable repo assert it themselves, with their own refusals.
- */
-function describeWorktree(appDir: string): { branch: string | null; dirty: boolean | null } {
-  try {
-    return { branch: currentBranch(appDir), dirty: !isWorkTreeClean(appDir) }
-  } catch {
-    return { branch: null, dirty: null }
-  }
+interface DeploySourceSnapshot {
+  readonly branch: string | null
+  readonly tip: string | null
+  readonly dirty: boolean | null
+  readonly observedRepository: string | null
 }
 
 /**
@@ -107,24 +99,26 @@ export function preflightDeployRepository(options: {
   appDir: string
   push: boolean
   source: AppSource | null
-}): { code: string; error: string } | null {
+}): { snapshot: DeploySourceSnapshot } | { code: string; error: string } {
   const { appDir, push, source } = options
-  if (!push || externalGitSource(appDir, source)) return null
-
+  const observedRepository = source === null ? observedGitHubRepository(appDir) : null
+  const sync = push && source?.provider !== 'github' && observedRepository === null
   try {
-    assertSyncableRepo(appDir)
-    // Before the dirty check: a half-finished merge IS a dirty tree, but
-    // "commit them" is not its remedy — the same refusal push and pull give.
-    assertNoOperationInProgress(appDir)
+    if (sync) {
+      assertSyncableRepo(appDir)
+      assertNoOperationInProgress(appDir)
+    }
     const branch = currentBranch(appDir)
-    // The checkout is passed so an UNRESOLVED merge is reported as itself
-    // rather than as "uncommitted changes" (whose advice would commit the
-    // markers and ship them).
-    if (!isWorkTreeClean(appDir)) return dirtyWorktreeRefusal(branch, appDir)
-    if (!branch) return detachedHeadRefusal()
-    return null
+    const tip = resolveCommit(appDir, 'HEAD')
+    const dirty = !isWorkTreeClean(appDir)
+    if (sync && dirty) return dirtyWorktreeRefusal(branch, appDir)
+    if (sync && !branch) return detachedHeadRefusal()
+    if (sync && !tip) return { code: 'no_commits', error: 'Commit the app before deploying, or pass --no-push.' }
+    return { snapshot: { branch, tip, dirty, observedRepository } }
   } catch (error: unknown) {
-    return deployRepositoryFailure(error, appDir)
+    if (sync) return deployRepositoryFailure(error, appDir)
+    // GitHub and --no-push support a directory without a Git checkout.
+    return { snapshot: { branch: null, tip: null, dirty: null, observedRepository } }
   }
 }
 
@@ -137,6 +131,8 @@ export async function syncDeployRepository(options: {
   ignoreStale: boolean
   output: DeployOutput
   sourceState: AppSourceState
+  snapshot: DeploySourceSnapshot
+  envName?: string
 }): Promise<DeployRepositoryState> {
   const { deployUrl, appDir, appId, token, push, ignoreStale, output, sourceState } = options
   let commitOid: string | null = null
@@ -144,14 +140,20 @@ export async function syncDeployRepository(options: {
   const deployKey = mintIdempotencyKey()
   let source = sourceState.source
   let sourceRevision = sourceState.revision
-  const worktree = describeWorktree(appDir)
-
-  // No cloud-repo probe here: an unclaimed app with DeepSpace history cannot
-  // exist. Pushing and claiming happen at the same receive path (any writer,
-  // since this release; the owner since v0.15.0, when the repo store and the
-  // source model shipped together), so "has history" implies "claimed" by
-  // construction, and the local inference below is the whole answer.
-  const external = externalGitSource(appDir, source)
+  const checked = preflightDeployRepository({ appDir, push, source })
+  if ('error' in checked) return output.die(checked.error, checked.code)
+  const { branch, dirty, tip, observedRepository } = options.snapshot
+  const after = checked.snapshot
+  // Working-tree deploys can generate untracked output. Report the state
+  // that went into the build. Synchronized deploys require clean on both reads.
+  if (branch !== after.branch || tip !== after.tip || observedRepository !== after.observedRepository) {
+    return output.die(
+      'The checkout changed during the build. Review the branch, commit and working tree, then deploy again.',
+      'deploy_source_changed',
+    )
+  }
+  const worktree = { branch, dirty }
+  const external = source?.provider === 'github' || observedRepository !== null
 
   // GitHub owns source — claimed, or inferred from the checkout's remote on
   // an unclaimed app with no DeepSpace history — and deployment remains the
@@ -168,7 +170,7 @@ export async function syncDeployRepository(options: {
     if (sourceState.source?.provider === 'github') {
       try {
         if (removeSpaceRemote(appDir)) {
-          p.log.info(`Removed the stale \`space\` git remote — GitHub owns this app's source.`)
+          progress.info(`Removed the stale \`space\` git remote — GitHub owns this app's source.`)
         }
       } catch {
         // Local git-config cleanup must never fail a deploy.
@@ -180,14 +182,13 @@ export async function syncDeployRepository(options: {
     // Carried as its own field, never as claimed `source` (see
     // DeployRepositoryState — a 0.25.0 worker would trust it and skip its
     // stale guard).
-    const observedRepository = source === null ? observedGitHubRepository(appDir) : null
     if (observedRepository) {
       // stderr: the permanent-latch fact must reach --json callers too.
       process.stderr.write(
         `This app's source is unclaimed — this deploy's release claims GitHub source ` +
           `(${observedRepository}) for it, permanently. DeepSpace source verbs ` +
           `(push/pull/clone/workspace) will refuse from now on; if this checkout's GitHub ` +
-          `remote is accidental, deploy as a fresh app instead (\`deepspace app init --new-id\`).\n`,
+          `remote is accidental, deploy as a fresh app instead (\`${appInitCommand(options.envName, true)}\`).\n`,
       )
     }
     // This release records no commit, so the branch and the dirty flag are the
@@ -196,28 +197,23 @@ export async function syncDeployRepository(options: {
     // uncommitted tree going live silently was untraceable from every surface.
     const where = `GitHub source: shipping the working tree of ${worktree.branch ?? '(detached HEAD)'}`
     if (worktree.dirty) {
-      p.log.warn(
+      progress.warn(
         `${where} WITH uncommitted changes. This release records no commit, so nothing can ` +
           'reconstruct afterwards what went live — commit and redeploy if it should be traceable.',
       )
     } else {
-      p.log.info(`${where} (clean). GitHub-source releases record no commit lineage.`)
+      progress.info(`${where} (${worktree.dirty === null ? 'status unknown' : 'clean'}). GitHub-source releases record no commit lineage.`)
     }
     return { commitOid, recoverable, deployKey, source, sourceRevision, observedRepository, ...worktree }
   }
 
   if (!push) {
-    try {
-      assertSyncableRepo(appDir)
-      commitOid = resolveCommit(appDir, 'HEAD')
-    } catch {
-      // A non-repository app can still deploy; it simply has no source lineage.
-    }
+    commitOid = tip
     // The JSON envelope and the release row both carry the dirty flag; the
     // human running the deploy must hear it too, not learn it from
     // `releases` later — the recorded commit is NOT what shipped.
     if (worktree.dirty) {
-      p.log.warn(
+      progress.warn(
         `--no-push: shipping the working tree WITH uncommitted changes — the recorded commit ${commitOid ? commitOid.slice(0, 10) : ''} is not exactly what went live.`,
       )
     }
@@ -225,24 +221,12 @@ export async function syncDeployRepository(options: {
   }
 
   try {
-    const preflight = preflightDeployRepository({ appDir, push, source })
-    if (preflight) output.die(preflight.error, preflight.code)
+    if (!branch || !tip) return output.die('Cannot sync a branch without a commit.', 'no_commits')
     const sourceRemote = spaceRemoteName()
+    const branchArgs = ['--app', appId, '--branch', branch]
+    const pull = ['deepspace', 'pull', ...branchArgs]
     ensureSpaceRemote(appDir, appId, sourceRemote)
-    const branch = currentBranch(appDir)
     const workspaceBranchId = workspaceIdFromBranch(branch)
-
-    if (!branch) {
-      const refusal = detachedHeadRefusal()
-      output.die(refusal.error, refusal.code)
-      throw new Error(refusal.error)
-    }
-
-    const tip = resolveCommit(appDir, `refs/heads/${branch}`)
-    if (!tip) {
-      return { commitOid, recoverable, deployKey, source, sourceRevision, observedRepository: null, ...worktree }
-    }
-
     const secretFiles = workspaceBranchId ? [] : trackedSecretFiles(appDir, tip)
     if (workspaceBranchId) {
       const { view } = await repoApi(deployUrl, token, appId).getWorkspace(workspaceBranchId)
@@ -258,17 +242,17 @@ export async function syncDeployRepository(options: {
           `Workspace ${workspaceBranchId} has unsynced commits. Publish this exact HEAD before deploying so the release keeps recoverable source lineage.`,
           'workspace_unsynced',
           {
-            action: { cwd: appDir, argv: ['deepspace', 'workspace', 'sync'] },
+            action: { cwd: appDir, argv: ['deepspace', 'workspace', 'sync', '--app', appId, '--workspace', workspaceBranchId] },
             actionRequired: true,
           },
         )
       }
       recoverable = true
-      p.log.info(`Workspace ${workspaceBranchId} is synced at ${tip.slice(0, 10)}.`)
+      progress.info(`Workspace ${workspaceBranchId} is synced at ${tip.slice(0, 10)}.`)
     } else if (secretFiles.length > 0) {
-      p.log.warn(
+      progress.warn(
         `Skipping cloud-repo push — the branch tracks secret file(s): ${secretFiles.join(', ')}. ` +
-          secretRecoverySentence(secretFiles, '`deepspace push`') +
+          secretRecoverySentence(secretFiles, `\`${humanCommand(['deepspace', 'push', ...branchArgs])}\``) +
           ` Without the push this deploy carries no source lineage: if the live ` +
           `release has one, the server refuses it as stale (--ignore-stale replaces it anyway), and ` +
           `this release's source isn't recoverable until the push works.`,
@@ -283,14 +267,14 @@ export async function syncDeployRepository(options: {
       // there). stderr: the fact must reach --json callers too.
       const wasUnclaimed = sourceState.source === null
       const pushResult = await pushWithTransientRetry(() =>
-        pushToSpace(appDir, token, `refs/heads/${branch}:refs/heads/${branch}`, {
+        pushToSpace(appDir, token, `${tip}:refs/heads/${branch}`, {
           remote: sourceRemote,
         }),
       )
       if (pushResult.status === 'committed' || pushResult.status === 'up_to_date') {
         recoverable = true
         if (pushResult.status === 'committed') {
-          p.log.info(`Pushed ${branch} → ${tip.slice(0, 10)}.`)
+          progress.info(`Pushed ${branch} → ${tip.slice(0, 10)}.`)
           if (wasUnclaimed) {
             process.stderr.write(
               "This app's source is now DeepSpace — claimed by this deploy's push, permanently.\n",
@@ -318,19 +302,19 @@ export async function syncDeployRepository(options: {
           }
           const message =
             `Your ${branch} is ${behind} commit(s) behind the cloud repo — deploying would take ` +
-            `already-landed work off the live app. Run \`deepspace pull\`, then redeploy ` +
+            `already-landed work off the live app. Run \`${humanCommand(pull)}\`, then redeploy ` +
             `(or pass --ignore-stale to ship this older tree anyway).`
           output.die(message, 'behind_trunk', {
             action: {
               cwd: appDir,
-              argv: ['deepspace', 'pull'],
+              argv: pull,
             },
             actionRequired: true,
           })
         }
         if (remoteState.strictlyBehind) {
           recoverable = true
-          p.log.warn(
+          progress.warn(
             `Deploying a tree behind the cloud repo (--ignore-stale) — the live app reverts to ` +
               `${tip.slice(0, 10)} until the next deploy from an up-to-date checkout.`,
           )
@@ -339,7 +323,7 @@ export async function syncDeployRepository(options: {
             `Cloud repo's ${branch} diverged (${pushResult.status}). Integrate the cloud tip, or explicitly publish an intentional history rewrite, before deploying.`,
             'vc_diverged',
             {
-              action: { cwd: appDir, argv: ['deepspace', 'pull'] },
+              action: { cwd: appDir, argv: pull },
               actionRequired: true,
             },
           )

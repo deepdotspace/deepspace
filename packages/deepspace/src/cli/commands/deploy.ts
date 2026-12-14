@@ -1,17 +1,19 @@
 /** Build and deploy a DeepSpace app through the platform deploy worker. */
 
 import * as p from '@clack/prompts'
+import { progress, withProgress } from '../lib/progress'
 import { defineCommand } from 'citty'
 import { join, resolve } from 'node:path'
 import { ensureToken, refreshTokenFromSession, sessionClaims } from '../auth'
 import { DEPLOY_URL } from '../env'
-import { commitScaffoldIfUnborn, ensureAppRegistered, healRefusal } from '../lib/app-registration'
+import { commitScaffoldIfUnborn, ensureAppRegistered } from '../lib/app-registration'
 import { decodeJwtPayload } from '../../shared/jwt'
-import { parseWranglerEnvArg } from '../lib/app-target'
+import { appInitCommand, deployCommand, humanCommand } from '../lib/cli-format'
+import { appTargetMissingError, parseWranglerEnvArg } from '../lib/app-target'
 import { readAppId } from '../lib/app-identity'
 import type { CliAction } from '../lib/output'
 import { preflightNodeVersion } from '../lib/preflight'
-import { createSpinner, setPlainProgress } from '../lib/spinner'
+import { createSpinner } from '../lib/spinner'
 import {
   wakeWorker,
   waitForDataPlane,
@@ -42,6 +44,7 @@ import {
   validateAgentCommerce,
 } from './deploy/commerce'
 import { createDeployOutput, type DeployOutput } from './deploy/output'
+import { ApiError } from '../lib/api'
 import { CliExit, Refusal, errorCode, formatCliError } from '../lib/cli-errors'
 import {
   deployBuiltBundle,
@@ -55,6 +58,7 @@ import {
 export { renamePromptMessage, renameRefusalMessage }
 import { preflightDeployRepository, syncDeployRepository } from './deploy/repository'
 import { getAppSource } from '../lib/source-api'
+import { resolveSecretsConfigName } from '../lib/secrets'
 import { loadDeploySecrets } from './deploy/secrets'
 import { acquireDeployLock } from './deploy/lock'
 
@@ -98,7 +102,7 @@ export default defineCommand({
         'Non-admin accounts are refused.',
       default: false,
     },
-    // Citty maps --no-push to the negation of an argument named `push`.
+    // --no-push negates the push option.
     push: {
       type: 'boolean',
       description:
@@ -122,16 +126,8 @@ export default defineCommand({
   },
   async run({ args }) {
     const output = createDeployOutput(args.json === true)
-    // Under --json every spinner becomes a static line through the redirected
-    // stdout above — recorded for the crash envelope, printed on stderr.
-    setPlainProgress(output.json)
-    // Every failure leaves through `output.die`, deploy's one exit door. An
-    // error that escaped this body used to reach the shared renderer, whose
-    // JSON envelope landed on the stdout deploy has redirected — and the exit
-    // fallback then wrapped that JSON *as the error string* under
-    // `deploy_failed`, hiding the real code (`forbidden`, `app_not_found`, …).
     try {
-      await runDeploy(args, output)
+      await withProgress(output.json, () => runDeploy(args, output))
     } catch (error) {
       if (error instanceof CliExit) throw error
       // A Refusal keeps its action, tier, and machine fields (the lock's
@@ -141,7 +137,7 @@ export default defineCommand({
       output.die(formatCliError(error), errorCode(error) ?? 'deploy_failed', {
         action: refusal?.action,
         actionRequired: refusal?.actionRequired,
-        extra: refusal?.extra,
+        extra: refusal?.extra ?? (error instanceof ApiError ? error.details : undefined),
       })
     }
   },
@@ -185,25 +181,28 @@ async function runLockedDeploy(
   appDir: string,
   envName: string | undefined,
 ): Promise<void> {
-  p.intro('Deploying DeepSpace app')
+  if (!output.json) p.intro('Deploying DeepSpace app')
   output.showIntro()
+  // A deploy always uses the environment's default secrets config. Reject
+  // an invalid name before first use could register an undeployable app.
+  resolveSecretsConfigName(undefined, envName)
   await validateAgentCommerce(appDir)
   const appName = canonicalAppName(output, appDir, envName)
   // Before auth and install, as before: a malformed id is refused here
   // (`invalid_app_id`), not after a login prompt and a full install.
   const declaredAppId = readAppId(appDir, envName)
-  p.log.info(envName ? `App: ${appName}  (env: ${envName})` : `App: ${appName}`)
+  progress.info(envName ? `App: ${appName}  (env: ${envName})` : `App: ${appName}`)
   const { token, ownerId } = await authenticate(appDir, output)
   const appId = await deployableAppId(output, appDir, envName, token, declaredAppId)
-  p.log.info(`Id: ${appId}`)
+  progress.info(`Id: ${appId}`)
   const sourceState = await registeredSourceState(output, appId, envName, token)
   const capabilities = await requireDeployCapabilities(DEPLOY_URL, null, output)
   const { configName: secretsConfig } = await loadDeploySecrets({ deployUrl: DEPLOY_URL, appDir, appId, envName, ownerId, token, output })
-  announceOwnership(output, sourceState)
-  const rename = await settleRename(args, output, sourceState, appName)
+  announceOwnership(output, sourceState, envName)
+  const rename = await settleRename(args, output, sourceState, appName, envName)
 
   const repositoryPreflight = preflightDeployRepository({ appDir, push: args.push !== false, source: sourceState.source })
-  if (repositoryPreflight) output.die(repositoryPreflight.error, repositoryPreflight.code)
+  if ('error' in repositoryPreflight) return output.die(repositoryPreflight.error, repositoryPreflight.code)
 
   // Build and size-check BEFORE the push. The push is the irreversible step
   // (it advances the cloud repo), and an asset the platform will refuse is
@@ -220,12 +219,17 @@ async function runLockedDeploy(
 
   // Building is the longest unauthenticated phase; the token from before it
   // may be near expiry, so re-check against the work still ahead.
-  const { token: deployToken } = await authenticate(appDir, output, DEPLOY_TOKEN_MIN_VALIDITY_MS)
+  const { token: deployToken, ownerId: deployOwner } = await authenticate(appDir, output, DEPLOY_TOKEN_MIN_VALIDITY_MS)
+  if (ownerId !== deployOwner || readAppId(appDir, envName) !== appId || canonicalAppName(output, appDir, envName) !== appName) {
+    return output.die('The selected account or app changed during the build. Review the target and deploy again.', 'deploy_target_changed')
+  }
   const repository = await syncDeployRepository({
     deployUrl: DEPLOY_URL,
     appDir,
     appId,
     token: deployToken,
+    snapshot: repositoryPreflight.snapshot,
+    envName,
     push: args.push !== false,
     ignoreStale: Boolean(args['ignore-stale']),
     output,
@@ -291,12 +295,8 @@ async function deployableAppId(
   let appId = declaredAppId
   if (!appId) {
     const ensured = await ensureAppRegistered(appDir, token, envName, { commitScaffold: true })
-    if (!ensured) {
-      // Which state blocked minting: an undeclared env block, a config that
-      // never mentions DEEPSPACE_APP_ID, or a placeholder committed to history.
-      const refusal = healRefusal(appDir, envName)
-      return output.die(refusal.message, refusal.code, { action: refusal.action, actionRequired: refusal.action !== undefined })
-    }
+    if (!ensured) throw appTargetMissingError(appDir, envName)
+    if (ensured.committedScaffold) return ensured.appId
     appId = ensured.appId
   }
   // Always: another verb (`secrets set`, `dev start`) may have registered
@@ -316,15 +316,14 @@ async function registeredSourceState(output: DeployOutput, appId: string, envNam
   const sourceState = await getAppSource(DEPLOY_URL, token, appId).catch((error: unknown) => {
     // The server's `forbidden` is a bare "Not authorized"; who is signed in
     // and whose app this is are known here, so say them.
-    if (errorCode(error) === 'forbidden') output.die(forbiddenDeployMessage(appId, token), 'forbidden')
+    if (errorCode(error) === 'forbidden') output.die(forbiddenDeployMessage(appId, token, envName), 'forbidden')
     throw error
   })
   if (!sourceState.registered) {
-    const env = envName ? ` --env ${envName}` : ''
     output.die(
       `${appId} is not registered. If this repo's id came from an older SDK's scaffold, run ` +
-        `\`deepspace app init --new-id${env}\` to register it as a fresh app; a brand-new app dir registers with ` +
-        `\`deepspace app init${env}\`.`,
+        `\`${appInitCommand(envName, true)}\` to register it as a fresh app; a brand-new app dir registers with ` +
+        `\`${appInitCommand(envName)}\`.`,
       'app_not_registered',
     )
   }
@@ -338,15 +337,15 @@ type SourceState = Awaited<ReturnType<typeof registeredSourceState>>
  * reach only at commit (no owner token to inherit), that the app is someone
  * else's, and that a rotation left its owner token revoked.
  */
-function announceOwnership(output: DeployOutput, sourceState: SourceState): void {
-  const ownerJwtRefusal = ownerJwtMissingRefusal(sourceState)
+function announceOwnership(output: DeployOutput, sourceState: SourceState, envName?: string): void {
+  const ownerJwtRefusal = ownerJwtMissingRefusal(sourceState, envName)
   if (ownerJwtRefusal) output.die(ownerJwtRefusal.error, ownerJwtRefusal.code)
   if (!sourceState.onBehalf) return
   process.stderr.write('Deploying on behalf of the owner — this app belongs to another account.\n')
   if (sourceState.onBehalf.ownerTokenRevoked) {
     process.stderr.write(
       "Warning: this app's credentials were rotated after the owner's last deploy. Owner-billed " +
-        'integrations, AI calls and cron keep failing until the owner runs `deepspace deploy`.\n',
+        'integrations, AI calls and cron keep failing until the owner runs `' + deployCommand(envName) + '`.\n',
     )
   }
 }
@@ -357,11 +356,12 @@ async function settleRename(
   output: DeployOutput,
   sourceState: SourceState,
   appName: string,
+  envName?: string,
 ): Promise<{ confirmed: boolean; fromHost?: string }> {
   const rename = pendingRename(sourceState.registeredHost, appName)
   if (!rename || args.rename === true) return { confirmed: args.rename === true, fromHost: rename?.fromHost }
-  if (output.nonInteractive) output.die(renameRefusalMessage(rename), 'rename_required')
-  const confirmed = await p.confirm({ message: renamePromptMessage(rename), initialValue: false })
+  if (output.nonInteractive) output.die(renameRefusalMessage(rename, envName), 'rename_required')
+  const confirmed = await p.confirm({ message: renamePromptMessage(rename, envName), initialValue: false })
   if (p.isCancel(confirmed) || !confirmed) output.die('Deploy cancelled.', 'rename_declined')
   return { confirmed: true, fromHost: rename.fromHost }
 }
@@ -387,7 +387,7 @@ async function reportRelease(release: {
   // name doesn't travel with it.
   const renamedFrom = release.renamedFromHost ?? body.renamedFrom ?? null
   if (renamedFrom) {
-    p.log.warn(
+    progress.warn(
       `Renamed from ${renamedFrom}. The display name did NOT travel — it is still the old ` +
         `name in ${STALE_DISPLAY_NAME_LOCATIONS.join(' and ')}; update both and redeploy.`,
     )
@@ -399,10 +399,10 @@ async function reportRelease(release: {
   if (serving === 'confirmed') {
     spinner.stop(`Deployed! (edge${dataPlane === 'confirmed' ? ' + data plane' : ''} confirmed in ${Math.round((Date.now() - started) / 1000)}s)`)
     // Verified from here; other regions may still be rolling over (lib/edge-propagation.ts).
-    p.log.success(`Live at: ${body.url}`)
+    progress.success(`Live at: ${body.url}`)
   } else {
     spinner.stop(serving === 'unconfirmed' ? 'Deployed — readiness could not be confirmed from here' : 'Deployed — serving could not be verified from here')
-    p.log.warn(
+    progress.warn(
       !body.url
         ? 'The platform returned no URL for this release, so the CLI cannot check what the edge serves.'
         : serving === 'unconfirmed'
@@ -411,7 +411,7 @@ async function reportRelease(release: {
           : 'This release carries no serving stamp (older platform, or a resumed deploy), so the ' +
             'CLI cannot tell which release the edge answers with.',
     )
-    if (body.url) p.log.info(`URL: ${body.url}`)
+    if (body.url) progress.info(`URL: ${body.url}`)
   }
   await syncPostDeployCommerce(appDir, appId, output.nonInteractive)
   if (!output.json) {
@@ -455,7 +455,7 @@ async function waitForRelease(
   const dataPlane = await waitForDataPlane(url, appId, 30_000)
   await wakeWorker(url)
   if (dataPlane === 'unconfirmed') {
-    p.log.warn(
+    progress.warn(
       'The edge serves the new release, but the CLI could not confirm its data plane. ' +
         'The worker may still be rolling out, or the CLI may be unable to reach it. ' +
         'Open the live app and verify its backend before reporting it ready.',
@@ -485,7 +485,7 @@ async function syncPostDeployCommerce(
     const token = await ensureToken({ minimumValidityMs: POST_DEPLOY_TOKEN_MIN_VALIDITY_MS })
     await syncCommerce(appDir, appId, token, nonInteractive)
   } catch (error) {
-    p.log.warn(`Deployed successfully, but commerce sync was skipped: ${errorMessage(error)}`)
+    progress.warn(`Deployed successfully, but commerce sync was skipped: ${errorMessage(error)}`)
   }
 }
 
@@ -520,7 +520,7 @@ export function shippedSourceEvidence(repository: {
 export function ownerJwtMissingRefusal(state: {
   onBehalf?: { ownerJwtLive?: boolean; ownerTokenRevoked?: boolean }
   registeredHost?: string | null
-}): { code: string; error: string } | null {
+}, envName?: string): { code: string; error: string } | null {
 
   // Absent means the platform did not answer (older platform, or Cloudflare
   // was unreadable). Unknown is not "missing": let the deploy proceed to the
@@ -535,7 +535,7 @@ export function ownerJwtMissingRefusal(state: {
       code: 'owner_jwt_missing',
       error:
         'This app has no live deployment to inherit an owner credential from (it has never been ' +
-        'deployed, or is currently undeployed). The owner must run `deepspace deploy` first; ' +
+        'deployed, or is currently undeployed). The owner must run `' + deployCommand(envName) + '` first; ' +
         'after that, collaborators can deploy it.',
     }
   }
@@ -590,7 +590,7 @@ function errorMessage(error: unknown): string {
 }
 
 /** `forbidden` on deploy means the app is registered to another account. */
-export function forbiddenDeployMessage(appId: string, token: string): string {
+export function forbiddenDeployMessage(appId: string, token: string, envName?: string): string {
   let who = 'this account'
   let email: string | undefined
   try {
@@ -604,12 +604,12 @@ export function forbiddenDeployMessage(appId: string, token: string): string {
   // copyable when the token carries one; otherwise name the step, not a
   // command that would not run.
   const grant = email
-    ? `run \`deepspace app collaborators add ${email}\``
+    ? `run \`${humanCommand(['deepspace', 'app', 'collaborators', 'add', email, '--app', appId])}\``
     : 'add your email as a collaborator'
   return (
     `${appId} belongs to another account — you are signed in as ${who}, who is neither its owner nor a ` +
     `collaborator. Ask the owner to ${grant} (collaborators can deploy), or log in as the owner; ` +
-    `to publish this code as your OWN app instead, run \`deepspace app init --new-id\`.`
+    `to publish this code as your OWN app instead, run \`${appInitCommand(envName, true)}\`.`
   )
 }
 

@@ -2,11 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   ensureToken: vi.fn(async () => 'token'),
-  resolveAppSelector: vi.fn(async (_url: string, _token: string, app: string) => app),
 }))
 
 vi.mock('../../auth', () => ({ ensureToken: mocks.ensureToken }))
-vi.mock('../../lib/app-target', () => ({ resolveAppSelector: mocks.resolveAppSelector }))
 vi.mock('@clack/prompts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@clack/prompts')>()
   return { ...actual, outro: vi.fn(), confirm: vi.fn(async () => false) }
@@ -32,7 +30,7 @@ function captureJson(): string[] {
 }
 
 describe('deepspace app rotate-credentials', () => {
-  it('rotates and points at a redeploy', async () => {
+  it('rotates a remote app without aiming a deploy at an unrelated checkout', async () => {
     const fetchSpy = vi.fn(async (_url: string, _init?: RequestInit) =>
       Response.json({ appId: APP_ID, credentialsGeneration: 1, redeployRequired: true }),
     )
@@ -43,7 +41,7 @@ describe('deepspace app rotate-credentials', () => {
     expect(fetchSpy.mock.calls[0][1]?.method).toBe('POST')
     const envelope = JSON.parse(lines[0])
     expect(envelope).toMatchObject({ ok: true, appId: APP_ID, credentialsGeneration: 1, redeployRequired: true })
-    expect(JSON.stringify(envelope.action)).toContain('deploy')
+    expect(envelope.action).toBeUndefined()
   })
 
   it('needs explicit consent under --json', async () => {

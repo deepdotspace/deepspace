@@ -14,10 +14,10 @@ const { spawnSyncMock, execSyncMock } = vi.hoisted(() => ({
 vi.mock('cross-spawn', () => ({ sync: spawnSyncMock }))
 vi.mock('node:child_process', () => ({ execSync: execSyncMock }))
 
-import { childStdio, ensurePlaywright, routeChildStdoutToStderr } from '../playwright'
+import { withProgress } from '../progress'
+import { childStdio, ensurePlaywright } from '../playwright'
 
 afterEach(() => {
-  routeChildStdoutToStderr(false)
   spawnSyncMock.mockReset()
   execSyncMock.mockReset()
   vi.restoreAllMocks()
@@ -70,16 +70,16 @@ describe('test-run child output routing', () => {
   it('sends the preflight child stdout to stderr under the same flag as the suite', () => {
     spawnSyncMock.mockReturnValue({ status: 0 })
 
-    routeChildStdoutToStderr(true)
-    expect(childStdio()).toEqual(['inherit', 2, 2])
-    ensurePlaywright('/app')
-    expect(spawnSyncMock).toHaveBeenCalledWith(
-      'npx',
-      ['playwright', 'install', 'chromium'],
-      expect.objectContaining({ stdio: ['inherit', 2, 2] }),
-    )
+    withProgress(true, () => {
+      expect(childStdio()).toEqual(['inherit', 2, 2])
+      ensurePlaywright('/app')
+      expect(spawnSyncMock).toHaveBeenCalledWith(
+        'npx',
+        ['playwright', 'install', 'chromium'],
+        expect.objectContaining({ stdio: ['inherit', 2, 2] }),
+      )
+    })
 
-    routeChildStdoutToStderr(false)
     expect(childStdio()).toBe('inherit')
     ensurePlaywright('/app')
     expect(spawnSyncMock).toHaveBeenLastCalledWith(

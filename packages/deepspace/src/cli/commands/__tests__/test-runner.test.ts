@@ -42,9 +42,7 @@ afterEach(() => {
 
 function makeAppWithSpecs(specs: string[]): string {
   const dir = mkdtempSync(join(tmpdir(), 'ds-test-skipped-'))
-  // No DEEPSPACE_APP_ID: an uninitialized app skips the secrets-cache
-  // refresh, so this suite never reaches the network.
-  writeFileSync(join(dir, 'wrangler.toml'), 'name = "demo"\n')
+  writeFileSync(join(dir, 'wrangler.toml'), `name = "demo"\n[vars]\nDEEPSPACE_APP_ID = "${DEFAULT_ID}"\n`)
   for (const spec of specs) {
     mkdirSync(join(dir, spec, '..'), { recursive: true })
     writeFileSync(join(dir, spec), 'test.skip("x", () => {})\n')
@@ -72,13 +70,19 @@ async function runDefaultSuite(
   vi.spyOn(preflightModule, 'preflightNodeVersion').mockImplementation(() => {})
   vi.spyOn(preflightModule, 'preflightWindowsWorkerd').mockImplementation(() => {})
   vi.spyOn(installStatusModule, 'ensureInstallReady').mockImplementation(() => {})
-  vi.spyOn(playwrightModule, 'ensurePlaywright').mockImplementation(() => {})
+  let preflightStdio: ReturnType<typeof childStdio> | undefined
+  vi.spyOn(playwrightModule, 'ensurePlaywright').mockImplementation(() => {
+    preflightStdio = childStdio()
+  })
   vi.spyOn(portModule, 'ensurePortFree').mockResolvedValue(undefined)
   vi.spyOn(testAccountModule, 'syncTestAccountStore').mockResolvedValue({
     accounts: [],
     removed: 0,
   })
-  vi.spyOn(devVarsModule, 'writeDevVars').mockResolvedValue(undefined as never)
+  vi.spyOn(devVarsModule, 'writeDevVars').mockResolvedValue(undefined)
+  if (!vi.isMockFunction(secrets.refreshSecretsCache)) {
+    vi.spyOn(secrets, 'refreshSecretsCache').mockResolvedValue({ pulled: null, rendered: '', summary: null })
+  }
   // sub = the id decodeJwtPayload reads to mint the local dev vars.
   const payload = Buffer.from(JSON.stringify({ sub: 'user_1' })).toString('base64url')
   vi.spyOn(authModule, 'ensureToken').mockResolvedValue(`h.${payload}.s`)
@@ -92,6 +96,7 @@ async function runDefaultSuite(
   process.exitCode = undefined
   await command.run({ args: { json, ...extraArgs } })
   return {
+    preflightStdio,
     lines,
     envelope: json ? (JSON.parse(logLines[logLines.length - 1]) as Record<string, unknown>) : null,
   }
@@ -160,14 +165,11 @@ function suiteSpawnStdio(): unknown {
 describe('--json output routing', () => {
   it('routes every child a run spawns, preflight included, off stdout', async () => {
     const dir = makeAppWithSpecs([...DEFAULT_SUITE_SPECS])
-    await runDefaultSuite(dir, true)
-
-    // The suite runner...
+    const { preflightStdio } = await runDefaultSuite(dir, true)
     expect(suiteSpawnStdio()).toEqual(['inherit', 2, 2])
-    // ...and the dependency preflight (mocked here, exercised in
-    // lib/__tests__/playwright.test.ts) read the SAME flag, so neither can be
-    // fixed without the other.
-    expect(childStdio()).toEqual(['inherit', 2, 2])
+    expect(preflightStdio).toEqual(['inherit', 2, 2])
+    // The routing belongs to the command, not to future invocations.
+    expect(childStdio()).toBe('inherit')
   })
 
   it('leaves child output on stdout when the caller wants to watch it', async () => {
@@ -195,12 +197,21 @@ describe('--json output routing', () => {
  * The suites are a fixed vocabulary, so this refusal fires exactly when someone
  * wants to run one spec — the moment to name the two ways to do it.
  */
-describe('unknown suite refusal', () => {
+describe('suite validation before registration', () => {
+  it('rejects a missing spec path before login or local writes', async () => {
+    const dir = makeAppWithSpecs([])
+    const { envelope } = await runDefaultSuite(dir, true, { suite: 'tests/missing.spec.ts' })
+    expect(envelope).toMatchObject({ code: 'spec_not_found' })
+    expect(authModule.ensureToken).not.toHaveBeenCalled()
+    expect(devVarsModule.writeDevVars).not.toHaveBeenCalled()
+  })
+
   it('names the spec-file form and --grep, not just the suite list', async () => {
     const dir = makeAppWithSpecs([...DEFAULT_SUITE_SPECS])
     const { lines } = await runDefaultSuite(dir, true, { suite: 'probe' })
 
     const envelope = JSON.parse(lines[lines.length - 1]) as { code: string; error: string }
+    expect(authModule.ensureToken).not.toHaveBeenCalled()
     expect(envelope.code).toBe('unknown_suite')
     expect(envelope.error).toContain('smoke, api, e2e, unit, all')
     expect(envelope.error).toContain('tests/<name>.spec.ts')
@@ -348,6 +359,24 @@ describe('suite runners resolve --env', () => {
     appDir = dir
     return dir
   }
+
+  it.each(['dev', 'test'] as const)('keeps a registration refusal intact in %s', async (mode) => {
+    const dir = makeApp()
+    writeFileSync(join(dir, 'wrangler.toml'), '[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
+    const write = vi.spyOn(devVarsModule, 'writeDevVars').mockResolvedValue(undefined)
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(
+      { error: 'Registration limit reached', code: 'app_quota_exceeded', activeApps: 3 },
+      { status: 409 },
+    )))
+    try {
+      await expect(
+        prepareLocalRun({ appDir: dir, secretsConfig: 'prd' }, 'token', 'user_1', mode, vi.fn()),
+      ).rejects.toMatchObject({ code: 'app_quota_exceeded', details: { activeApps: 3 } })
+      expect(write).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 
   it('allows only dev to consider cached secrets during an outage', async () => {
     const dir = makeApp()

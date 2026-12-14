@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.47.3
+
+### Patch Changes
+
+- Keep CLI options in effect across command groups, reject conflicting or empty targets, and validate secrets before making changes. Concurrent first-use commands now share app registration and preserve Wrangler configuration edits. Deploy checks the build revision before pushing, keeps progress off JSON stdout, and offers recovery commands scoped to the selected app and environment.
+
 ## 0.47.2
 
 ### Patch Changes

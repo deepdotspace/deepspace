@@ -1,5 +1,5 @@
 import * as p from '@clack/prompts'
-import { CliExit, withoutReservedKeys } from '../../lib/cli-errors'
+import { CliExit, failureEnvelope, Refusal } from '../../lib/cli-errors'
 import { executableAction, printAction, withSlug, type CliAction } from '../../lib/output'
 
 type DeployFailureOptions = {
@@ -24,51 +24,24 @@ export function deployFailureEnvelope(
   code: string,
   opts: DeployFailureOptions = {},
 ): Record<string, unknown> {
-  const action = opts.action ? executableAction(opts.action) : undefined
-  return {
-    ok: false,
-    ...withoutReservedKeys(opts.extra ?? {}),
-    code,
-    error: message,
-    ...(opts.actionRequired ? { actionRequired: true } : {}),
-    ...(action ? { action } : {}),
-  }
+  return failureEnvelope(new Refusal(message, code, opts))
 }
 
 /** Owns deploy's human/JSON output contract and its single pre-upload exit door. */
 export function createDeployOutput(json: boolean): DeployOutput {
   const nonInteractive = json || !process.stdin.isTTY
-  const realStdoutWrite = process.stdout.write.bind(process.stdout)
   let emitted = false
   let introShown = false
-  let lastHuman = ''
-
-  if (json) {
-    process.stdout.write = ((chunk: unknown, ...rest: unknown[]): boolean => {
-      const text = typeof chunk === 'string' ? chunk : String(chunk ?? '')
-      const ansiSgr = new RegExp(`${String.fromCodePoint(27)}\\[[0-9;]*m`, 'g')
-      const line = text
-        .replace(ansiSgr, '')
-        .replace(/[│◇◆■└┌]/g, '')
-        .trim()
-      if (line) lastHuman = line
-      return (process.stderr.write as (...args: unknown[]) => boolean)(chunk, ...rest)
-    }) as typeof process.stdout.write
-
-    process.on('exit', (code) => {
-      if (emitted || code === 0) return
-      process.stdout.write = realStdoutWrite
-      realStdoutWrite(
-        `${JSON.stringify({ ok: false, code: 'deploy_failed', error: lastHuman || 'deploy failed' })}\n`,
-      )
-    })
+  const crash = (code: number) => {
+    if (code !== 0) emitJson(deployFailureEnvelope('Deploy exited before reporting a result.', 'deploy_failed'))
   }
-
   const emitJson = (value: unknown): void => {
+    if (emitted) return
     emitted = true
-    process.stdout.write = realStdoutWrite
-    realStdoutWrite(`${JSON.stringify(value)}\n`)
+    process.off('exit', crash)
+    process.stdout.write(`${JSON.stringify(value)}\n`)
   }
+  if (json) process.once('exit', crash)
 
   return {
     json,
@@ -91,8 +64,7 @@ export function createDeployOutput(json: boolean): DeployOutput {
       }
       // Throw, never process.exit(): deploy has completed fetch() requests by
       // the time most refusals fire, and exiting after one aborts on Windows
-      // (see lib/command.ts). The sentinel unwinds to wrapCommandErrors →
-      // renderCliError, which records the exit code without re-rendering.
+      // (see lib/command.ts). The sentinel unwinds to renderCliError, which records the exit code without re-rendering.
       throw new CliExit(opts.actionRequired ? 2 : 1)
     },
   }

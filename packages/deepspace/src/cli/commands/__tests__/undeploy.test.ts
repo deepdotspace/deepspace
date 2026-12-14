@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   ensureToken: vi.fn(async () => 'token'),
-  resolveAppSelector: vi.fn(async (_url: string, _token: string, app: string) => app),
   listApps: vi.fn(async () => [] as unknown[]),
   confirm: vi.fn(async (_opts: { message: string }) => false),
 }))
@@ -13,8 +12,9 @@ vi.mock('../../auth', () => ({ ensureToken: mocks.ensureToken }))
 vi.mock('../../lib/edge-propagation', () => ({
   waitForHostReleased: vi.fn(async () => 'confirmed' as const),
 }))
-vi.mock('../../lib/app-target', () => ({
-  resolveAppSelector: mocks.resolveAppSelector,
+vi.mock('../../lib/app-target', async (original) => ({
+  ...(await original<typeof import('../../lib/app-target')>()),
+  resolveAppTarget: async (_url: string, _token: string, target: {selector: string}) => target.selector,
   listApps: mocks.listApps,
 }))
 vi.mock('@clack/prompts', async (importOriginal) => {
@@ -32,7 +32,6 @@ afterEach(() => {
   // poison the vitest worker's own exit code.
   process.exitCode = undefined
   mocks.ensureToken.mockClear()
-  mocks.resolveAppSelector.mockClear()
   mocks.listApps.mockReset()
   mocks.listApps.mockResolvedValue([])
 })

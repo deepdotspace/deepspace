@@ -174,6 +174,16 @@ describe('unborn scaffold', () => {
     expect(exits).toEqual([2])
   })
 
+  it('never suggests minting a different local id for an explicit push target', async () => {
+    repo = mkdtempSync(join(tmpdir(), 'ds-push-unborn-'))
+    git(repo, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(repo, 'wrangler.toml'), '[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
+    const { output, exits } = await runPushJson({ app: 'app_01ABCDEFGHJKMNPQRSTVWXYZ00' }, repo)
+    expect(output).toMatchObject({ ok: false, code: 'no_commits' })
+    expect(output).not.toHaveProperty('action')
+    expect(exits).toEqual([1])
+  })
+
   it('says only "commit first" when wrangler.toml already carries a real id', async () => {
     repo = mkdtempSync(join(tmpdir(), 'ds-push-unborn-'))
     git(repo, ['init', '-q', '-b', 'main'])

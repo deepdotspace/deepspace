@@ -2,8 +2,7 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { DEPLOY_URL } from '../env'
 import { findAppDir, findChildApps } from './app-context'
-import { registerForLocalRun } from './app-registration'
-import { parseWranglerEnvArg } from './app-target'
+import { parseWranglerEnvArg, prepareAppTarget, resolveAppTarget } from './app-target'
 import { Refusal, isNetworkFailure } from './cli-errors'
 import { writeDevVars } from './dev-vars'
 import { refreshSecretsCache, resolveSecretsConfigName } from './secrets'
@@ -62,32 +61,23 @@ export async function prepareLocalRun(
   mode: 'dev' | 'test',
   say: (line: string) => void,
 ): Promise<void> {
-  const appId = await registerForLocalRun(appDir, token, wranglerEnv)
-  let generatedSecretsCache: string | undefined
-  if (appId) {
-    try {
-      const refreshed = await refreshSecretsCache(
-        DEPLOY_URL,
-        token,
-        appId,
-        wranglerEnv,
-        secretsConfig,
-      )
-      generatedSecretsCache = refreshed.rendered
-      if (refreshed.summary) say(refreshed.summary)
-    } catch (err) {
-      // Only dev may reuse a matching .dev.vars during an outage. Its caller
-      // checks which app and config wrote that file before starting offline.
-      if (mode === 'dev' && isNetworkFailure(err) && existsSync(devVarsPathFor(appDir))) throw err
-      throw new Refusal(
-        `Failed to refresh app secrets: ${err instanceof Error ? err.message : String(err)}`,
-        'secrets_refresh_failed',
-      )
-    }
+  const target = prepareAppTarget(undefined, { appDir, wranglerEnv, register: true })
+  const appId = await resolveAppTarget(DEPLOY_URL, token, target)
+  let refreshed
+  try {
+    refreshed = await refreshSecretsCache(DEPLOY_URL, token, appId, wranglerEnv, secretsConfig)
+  } catch (err) {
+    // Only dev may reuse a matching .dev.vars during an outage. Its caller
+    // checks which app and config wrote that file before starting offline.
+    if (mode === 'dev' && isNetworkFailure(err) && existsSync(devVarsPathFor(appDir))) throw err
+    throw new Refusal(
+      `Failed to refresh app secrets: ${err instanceof Error ? err.message : String(err)}`,
+      'secrets_refresh_failed',
+    )
   }
-  // Without an id, writeDevVars owns the env-aware app init refusal.
+  if (refreshed.summary) say(refreshed.summary)
   await writeDevVars(appDir, ownerId, token, wranglerEnv, {
-    appId: appId ?? undefined,
-    generatedSecretsCache,
+    appId,
+    generatedSecretsCache: refreshed.rendered,
   })
 }
