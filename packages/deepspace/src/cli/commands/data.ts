@@ -3,22 +3,20 @@ import { link, lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { isLiveSqlResult, LIVE_SQL_PRECISION_WARNING } from '../../shared/live-sql'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { ApiError, apiFetch, apiFetchResponse } from '../lib/api'
 import { displayText } from '../lib/cli-format'
-import { resolveAppTarget } from '../lib/app-target'
+import { commandTarget, APP_OPTION } from '../lib/command-target'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { unpackRoomSnapshot } from '../lib/room-snapshot'
 
 const targetArgs = {
-  app: { type: 'string', description: 'App id or live name (defaults to the current app)' },
+  app: APP_OPTION,
   room: { type: 'string', description: 'Record room name (defaults to the app-wide room)' },
 } as const
 
 async function resolveDataTarget(args: Record<string, unknown>, endpoint: 'export' | 'sql') {
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+  const { token, appId } = await commandTarget(args.app)
   const room = typeof args.room === 'string' ? args.room : null
   const search = room === null ? '' : `?${new URLSearchParams({ room })}`
   return { token, appId, room, url: `/api/apps/${appId}/data/${endpoint}${search}` }

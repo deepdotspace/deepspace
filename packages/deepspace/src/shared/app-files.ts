@@ -63,7 +63,11 @@ export const UPLOAD_PART_BYTES = 20 * 1024 * 1024
  *
  * R2 allows 10,000 parts, so this is far inside what the API permits.
  */
-export const MAX_UPLOAD_PARTS = Math.ceil(MAX_APP_FILE_BYTES / UPLOAD_PART_BYTES)
+export const MAX_UPLOAD_PARTS = uploadPartCount(MAX_APP_FILE_BYTES)
+
+export function uploadPartCount(totalBytes: number): number {
+  return Math.ceil(totalBytes / UPLOAD_PART_BYTES)
+}
 
 /**
  * The largest base64 payload the single-request JSON shape can carry.
@@ -83,23 +87,14 @@ export interface UploadPart {
   end: number
 }
 
-/**
- * Split a file into the parts the multipart transport expects.
- *
- * Every part is exactly `partSize` except the last, which is what R2 requires
- * of non-final parts. Both chunking clients plan with this, so "which bytes
- * are part N" is answered in one place.
- */
+/** One fixed layout for both chunking clients and the R2 admission check. */
+export function uploadPartRange(totalBytes: number, partNumber: number): UploadPart {
+  const start = (partNumber - 1) * UPLOAD_PART_BYTES
+  return { partNumber, start, end: Math.min(start + UPLOAD_PART_BYTES, totalBytes) }
+}
+
 export function planUploadParts(totalBytes: number): UploadPart[] {
-  const parts: UploadPart[] = []
-  for (let start = 0; start < totalBytes; start += UPLOAD_PART_BYTES) {
-    parts.push({
-      partNumber: parts.length + 1,
-      start,
-      end: Math.min(start + UPLOAD_PART_BYTES, totalBytes),
-    })
-  }
-  return parts
+  return Array.from({ length: uploadPartCount(totalBytes) }, (_, i) => uploadPartRange(totalBytes, i + 1))
 }
 
 const GIB = 1024 * 1024 * 1024

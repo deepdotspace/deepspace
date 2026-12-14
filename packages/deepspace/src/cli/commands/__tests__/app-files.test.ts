@@ -367,6 +367,8 @@ describe('app files chunked upload', () => {
   let behaviour: {
     partSize: number
     failPart?: number
+    loseCompletionReply?: boolean
+    truncatedStatus?: number
     failComplete?: boolean
     failInit?: boolean
     flakyInit?: boolean
@@ -411,6 +413,15 @@ describe('app files chunked upload', () => {
           return json(200, { partNumber, etag: `etag-${partNumber}` })
         }
         if (url.includes('/multipart/complete')) {
+          if (behaviour.truncatedStatus) {
+            res.writeHead(behaviour.truncatedStatus, { 'content-encoding': 'gzip' })
+            behaviour.truncatedStatus = undefined
+            return res.end('truncated')
+          }
+          if (behaviour.loseCompletionReply) {
+            behaviour.loseCompletionReply = false
+            return res.destroy()
+          }
           return behaviour.failComplete
             ? json(400, { error: 'assembly failed', code: 'bad_parts' })
             : json(200, { key: `apps/${APP}/big.mp4`, name: 'big.mp4' })
@@ -531,12 +542,39 @@ describe('app files chunked upload', () => {
     expect(seen.at(-1)!.url).toContain('uploadId=up-9')
   })
 
+  it('replays only completion with identical receipts when its reply is lost', async () => {
+    behaviour.loseCompletionReply = true
+    const { path } = bigFile()
+    const result = await uploadAppFile(baseUrl, 'tok', APP, path, 'big.mp4')
+    expect(result.key).toBe(`apps/${APP}/big.mp4`)
+    const completed = seen.filter((call) => call.url.includes('/multipart/complete'))
+    expect(completed).toHaveLength(2)
+    expect(completed[0]).toEqual(completed[1])
+    expect(seen.filter((call) => call.method === 'PUT')).toHaveLength(result.parts)
+    expect(seen.some((call) => call.method === 'DELETE')).toBe(false)
+  })
+
+  it.each([503, 400])(
+    'keeps HTTP %i when the completion body cannot be decoded',
+    async (status) => {
+      behaviour.truncatedStatus = status
+      const { path } = bigFile()
+      const upload = uploadAppFile(baseUrl, 'tok', APP, path, 'big.mp4')
+      if (status === 503) await expect(upload).resolves.toHaveProperty('key')
+      else await expect(upload).rejects.toMatchObject({ status })
+      expect(seen.filter((call) => call.url.includes('/multipart/complete'))).toHaveLength(
+        status === 503 ? 2 : 1,
+      )
+    },
+  )
+
   it('aborts when assembly fails — parts left behind would hold the quota', async () => {
     behaviour.failComplete = true
     const { path } = bigFile('fail-complete.mp4')
     const err = await uploadAppFile(baseUrl, 'tok', APP, path, 'fail-complete.mp4').catch((e) => e)
     expect(err).toBeInstanceOf(ApiError)
     expect(err.code).toBe('bad_parts')
+    expect(seen.filter((call) => call.url.includes('/multipart/complete'))).toHaveLength(1)
     expect(seen.at(-1)).toMatchObject({ method: 'DELETE' })
   })
 

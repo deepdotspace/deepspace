@@ -1,15 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({
-  ensureToken: vi.fn(async () => 'token'),
-  resolveAppTarget: vi.fn(async () => 'app_01HZXYABCDEFGHJKMNPQRSTVWX'),
-}))
-vi.mock('../../auth', () => ({ ensureToken: mocks.ensureToken }))
-vi.mock('../../lib/app-target', () => ({
-  resolveAppTarget: mocks.resolveAppTarget,
-  assertAppTargetResolvable: () => {},
-  parseWranglerEnvArg: () => ({ wranglerEnv: undefined }),
-}))
+vi.mock('../../auth', () => ({ ensureToken: vi.fn(async () => 'token') }))
 
 import rollback, { pickPreviousRelease, unavailableDoGuardRefusal } from '../rollback'
 
@@ -113,7 +104,7 @@ describe('rollback consent gate', () => {
     const command = rollback as unknown as {
       run: (ctx: { args: Record<string, unknown> }) => Promise<unknown>
     }
-    await command.run({ args: { release: releaseId, json: true } })
+    await command.run({ args: { app: 'app_01HZXYABCDEFGHJKMNPQRSTVWX', release: releaseId, json: true } })
 
     expect(JSON.parse(lines[0]!)).toMatchObject({
       ok: false,
@@ -132,7 +123,7 @@ describe('rollback consent gate', () => {
     const command = rollback as unknown as {
       run: (ctx: { args: Record<string, unknown> }) => Promise<unknown>
     }
-    await command.run({ args: { release: `rel_${'0'.repeat(26)}`, json: true, yes: true } })
+    await command.run({ args: { app: 'app_01HZXYABCDEFGHJKMNPQRSTVWX', release: `rel_${'0'.repeat(26)}`, json: true, yes: true } })
     expect(fetchSpy).toHaveBeenCalledTimes(1)
     return JSON.parse(lines[0]!) as Record<string, unknown>
   }

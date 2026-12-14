@@ -19,9 +19,9 @@
 
 import { defineCommand } from 'citty'
 import { readFileSync } from 'node:fs'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
-import { assertAppTargetResolvable, parseWranglerEnvArg, resolveAppTarget } from '../lib/app-target'
+import { prepareAppTarget } from '../lib/app-target'
+import { authenticateTarget, APP_ARG } from '../lib/command-target'
 import { ApiError } from '../lib/api'
 import { InputError } from '../lib/cli-errors'
 import { requireConsent } from '../lib/consent'
@@ -30,7 +30,6 @@ import { dedupePositionals } from '../lib/citty-args'
 import { MAX_STDIN_BYTES, readStreamText } from '../lib/stdio'
 import {
   createConfig,
-  defaultConfigNameForEnv,
   deleteConfig,
   deleteSecret,
   fetchSecretsValues,
@@ -39,6 +38,7 @@ import {
   listConfigs,
   listSecrets,
   parseSecretsUpload,
+  resolveSecretsConfigName,
   setSecret,
   uploadSecrets,
   validateConfigName,
@@ -48,12 +48,7 @@ import {
 } from '../lib/secrets'
 
 const COMMON_ARGS = {
-  app: {
-    type: 'string' as const,
-    alias: 'a',
-    description: 'App id (default: DEEPSPACE_APP_ID from the nearest wrangler.toml)',
-    required: false,
-  },
+  app: APP_ARG,
   config: {
     type: 'string' as const,
     alias: 'c',
@@ -73,39 +68,14 @@ const COMMON_ARGS = {
   },
 }
 
-interface Target {
-  appId: string
-  configName: string
-  token: string
-}
-
-/**
- * Which app, which config, as whom. The app comes from the shared resolver
- * every other app-scoped command uses (`--app <id or name>`, else the
- * surrounding wrangler.toml — with the same `not_in_app_repo` /
- * `app_not_initialized` / `invalid_app_id` refusals as deploy), checked
- * BEFORE the token read so a missing target never surfaces as
- * `not_authenticated`.
- */
+/** Validate the config before authentication or first-use registration. */
 async function resolveTarget(
-  args: {
-    app?: string
-    config?: string
-    env?: string
-  },
+  args: { app?: string; config?: string; env?: string },
   opts: { register?: boolean } = {},
-): Promise<Target> {
-  // `register` only for the WRITE verbs (set/upload/pull/configs create):
-  // "secrets before the first deploy" is the flow first-use registration
-  // exists for. The read verbs (list/get/download/configs list) answer
-  // questions — an id-less checkout has an empty store by definition, and a
-  // read must never consume a quota slot as a resolve side effect.
-  const register = opts.register === true
-  assertAppTargetResolvable(args.app, { wranglerEnv: args.env, register })
-  const { wranglerEnv } = parseWranglerEnvArg(args.env)
-  const configName = validateConfigName(args.config?.trim() || defaultConfigNameForEnv(wranglerEnv))
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(DEPLOY_URL, token, args.app, { wranglerEnv, register })
+) {
+  const target = prepareAppTarget(args.app, { wranglerEnv: args.env, register: opts.register })
+  const configName = resolveSecretsConfigName(args.config, target.wranglerEnv)
+  const { appId, token } = await authenticateTarget(target)
   return { appId, configName, token }
 }
 
@@ -485,9 +455,10 @@ const configsCreate = defineCommand({
     'copy-from': { type: 'string', description: 'Copy secrets from this config', required: false },
   },
   async run({ args }) {
-    const t = await resolveTarget(args, { register: true })
     const name = validateConfigName(args.name)
-    const copyFrom = args['copy-from'] || undefined
+    const copyFrom =
+      args['copy-from'] === undefined ? undefined : validateConfigName(args['copy-from'])
+    const t = await resolveTarget(args, { register: true })
     // Create is idempotent server-side, so a plain create of an existing
     // config used to print a false "Created". Distinguish the cases up front:
     // a bare re-create is a no-op ("Already exists."); a --copy-from into an
@@ -527,8 +498,8 @@ const configsDelete = defineCommand({
     },
   },
   async run({ args }) {
-    const t = await resolveTarget(args)
     const name = validateConfigName(args.name)
+    const t = await resolveTarget(args)
     // The shared gate (lib/consent.ts). The lazy prompt lists the config's
     // secrets only when the gate is about to ask, so machine callers are
     // refused BEFORE the listing (a missing config must answer this path with

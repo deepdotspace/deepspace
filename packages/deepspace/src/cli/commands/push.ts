@@ -18,19 +18,17 @@
  */
 
 import * as p from '@clack/prompts'
-import { ensureToken } from '../auth'
 import { ApiError } from '../lib/api'
 import { getAppSource, githubSourceRefusal } from '../lib/source-api'
 import { findAppDir } from '../lib/app-context'
 import { readAppId } from '../lib/app-identity'
 import { hasWranglerConfig, noWranglerConfigMessage } from '../lib/wrangler-env'
-import { resolveAppTarget, warnIfPhantomApp, assertAppTargetResolvable } from '../lib/app-target'
+import { warnIfPhantomApp } from '../lib/app-target'
+import { commandTarget, APP_ARG } from '../lib/command-target'
 import {
-  assertNoOperationInProgress,
-  assertSyncableRepo,
   currentBranch,
   isAncestor,
-  isPlausibleBranchName,
+  syncBranch,
   listWorktrees,
   resolveCommit,
   updateRef,
@@ -158,13 +156,7 @@ export default defineDeepspaceCommand({
       description: 'Branch to push (default: the current branch)',
       required: false,
     },
-    app: {
-      type: 'string',
-      alias: 'a',
-      description:
-        'App id or subdomain name (default: DEEPSPACE_APP_ID from the nearest wrangler.toml)',
-      required: false,
-    },
+    app: APP_ARG,
     force: {
       type: 'boolean',
       description:
@@ -205,9 +197,7 @@ interface PushOptions {
 }
 
 async function runPush(appDir: string, { branchArg, appArg, force, json }: PushOptions) {
-  assertSyncableRepo(appDir)
-  assertNoOperationInProgress(appDir)
-  const branch = pushBranch(appDir, branchArg)
+  const branch = syncBranch(appDir, branchArg, 'push')
   const tipOid = requireTipCommit(appDir, branch)
 
   const spinner = createSpinner({ quiet: json })
@@ -217,13 +207,13 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
   // default cannot drift to another app when an agent executes it later.
   const wsRefusal = workspaceBranchPushRefusal(branch)
   if (wsRefusal) {
-    const { appId } = await resolvePushTarget(appArg)
+    const { appId } = await resolvePushTarget(appDir, appArg)
     spinner.stop('Workspace branch.')
     throw workspaceBranchRefusal(appDir, branch, appId, wsRefusal)
   }
   refuseSecretsInRange(appDir, branch, tipOid)
 
-  const { token, appId } = await resolvePushTarget(appArg)
+  const { token, appId } = await resolvePushTarget(appDir, appArg)
   const wasUnclaimed = await requirePushableSource(token, appId)
   // The token goes in: every recovery this command hands back (`deepspace
   // pull`, then a merge) writes a commit, and a fresh clone with no global
@@ -283,15 +273,10 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
   }
 }
 
-async function resolvePushTarget(appArg: string | undefined): Promise<{ token: string; appId: string }> {
-  // Blank --app / missing app context is a client-side error — reject it
-  // BEFORE the token read so it never surfaces as not_authenticated.
-  assertAppTargetResolvable(appArg, { register: true })
-  const token = await ensureToken()
-  // Accepts an id OR a subdomain name — a raw name must never pass through
-  // as a literal app id (it would register a phantom app).
-  const appId = await resolveAppTarget(deployBaseUrl(), token, appArg, { register: true })
-  await warnIfPhantomApp(deployBaseUrl(), token, appId, appArg?.trim() || undefined)
+async function resolvePushTarget(appDir: string, appArg: string | undefined): Promise<{ token: string; appId: string }> {
+  const deployUrl = deployBaseUrl()
+  const { token, appId } = await commandTarget(appArg, { appDir, register: true, deployUrl })
+  await warnIfPhantomApp(deployUrl, token, appId, appArg)
   return { token, appId }
 }
 
@@ -304,25 +289,6 @@ interface PushContext {
   tipOid: string
   /** Where a `deepspace pull` recovery runs: the branch's checkout, else the app dir. */
   pullRecoveryCwd: string
-}
-
-/**
- * The branch to push. An explicitly-blank --branch must not silently fall
- * back to the current branch (an unset `--branch "$VAR"` would push the
- * wrong ref).
- */
-function pushBranch(appDir: string, branchArg: string | undefined): string {
-  if (branchArg !== undefined) {
-    const b = branchArg.trim()
-    if (!b) throw new Refusal('--branch was given an empty branch name.', 'invalid_branch')
-    if (!isPlausibleBranchName(b)) throw new Refusal(`--branch "${b}" is not a valid git branch name.`, 'invalid_branch')
-    return b
-  }
-  const branch = currentBranch(appDir)
-  if (!branch) {
-    throw new Refusal('HEAD is detached — pass --branch <name> to choose what to push.', 'detached_head')
-  }
-  return branch
 }
 
 function requireTipCommit(appDir: string, branch: string): string {

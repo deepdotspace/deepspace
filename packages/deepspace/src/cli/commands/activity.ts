@@ -22,7 +22,8 @@
 import * as p from '@clack/prompts'
 import { displayText } from '../lib/cli-format'
 import { ensureToken } from '../auth'
-import { resolveAppTarget, assertAppTargetResolvable } from '../lib/app-target'
+import { prepareAppTarget } from '../lib/app-target'
+import { authenticateTarget, APP_ARG } from '../lib/command-target'
 import { deployBaseUrl } from '../lib/vc-remote'
 import { releaseSourceLabel, repoApi, type RemoteActivityEvent } from '../lib/repo-api'
 import { actorLabels } from '../lib/actor-labels'
@@ -149,28 +150,16 @@ export default defineDeepspaceCommand({
       description: 'Keep polling for new events (Ctrl-C to stop)',
       default: false,
     },
-    app: {
-      type: 'string',
-      alias: 'a',
-      description:
-        'App id or subdomain name (default: DEEPSPACE_APP_ID from the nearest wrangler.toml)',
-      required: false,
-    },
+    app: APP_ARG,
   },
   async run({ args }) {
-    const appArg = typeof args.app === 'string' ? args.app : undefined
     const query = activityQuery(args.since, args.limit)
-    // Blank --app / missing app context is a client-side error — reject it
-    // BEFORE the token read so it never surfaces as not_authenticated.
-    assertAppTargetResolvable(appArg)
+    const target = prepareAppTarget(args.app)
     const follow = Boolean(args.follow)
     const json = Boolean(args.json)
     const spinner = createSpinner({ quiet: json })
     spinner.start(follow ? 'Starting activity feed…' : 'Loading activity…')
-    const token = await ensureToken()
-    // Activity is a pure server read — usable from anywhere with -a; the
-    // wrangler.toml default applies when run inside an app dir.
-    const appId = await resolveAppTarget(deployBaseUrl(), token, appArg)
+    const { token, appId } = await authenticateTarget(target, deployBaseUrl())
     // A follower starts after the latest committed event unless the caller
     // supplied a cursor. The tail read and later activity writes serialize in
     // the same repo DO, so an event cannot slip through the handoff.

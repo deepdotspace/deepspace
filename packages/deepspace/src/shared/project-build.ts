@@ -6,11 +6,30 @@ import {
   validateBindingManifest,
 } from '../server/rooms/binding-manifest'
 
-export interface ProjectArtifact {
-  worker: { main: string; modules: Array<{ name: string; content: string }> }
-  assets: Array<{ path: string; hash: string; size: number; base64: string }>
+export interface AssetDescriptor {
+  /** Public path, e.g. /index.html. */
+  path: string
+  /** Lowercase SHA-256 hex of the file's bytes. */
+  hash: string
+  size: number
+}
+
+export interface WorkerModule {
+  name: string
+  content: string
+}
+
+/** A locally prepared Worker always includes the main module first. */
+export interface DeployWorkerBundle {
+  main: string
+  modules: [WorkerModule, ...WorkerModule[]]
+}
+
+export interface DeployManifest {
+  worker: { main: string; modules: WorkerModule[] }
+  assets: AssetDescriptor[]
   assetConfig: { _headers?: string; _redirects?: string }
-  doManifest: Array<{ binding: string; className: string; sqlite: boolean }>
+  doManifest?: Array<{ binding: string; className: string; sqlite: boolean }>
   customBindings: ReturnType<typeof bindingManifestFromOutputConfig>
   appMigrations: string[]
   extraRoutes: true | string[]
@@ -18,6 +37,13 @@ export interface ProjectArtifact {
   compatibilityFlags: string[]
   notFoundHandling: string | null
 }
+
+/** Hosted publishing carries bytes inline. The CLI streams from its source paths. */
+export interface ProjectArtifact extends DeployManifest {
+  assets: Array<AssetDescriptor & { base64: string }>
+  doManifest: NonNullable<DeployManifest['doManifest']>
+}
+
 // Preserve Wrangler fields owned by the build/deploy pipeline while validating
 // the fields this shared raw-project path reads itself.
 const projectConfigSchema = z
@@ -50,7 +76,11 @@ const projectConfigSchema = z
   .passthrough()
 
 export function projectConfig(text: string) {
-  const parsed = projectConfigSchema.safeParse(parse(text))
+  return validateProjectConfig(parse(text))
+}
+
+export function validateProjectConfig(input: unknown) {
+  const parsed = projectConfigSchema.safeParse(input)
   if (!parsed.success) throw new Error(projectConfigError(parsed.error.issues))
   const config = parsed.data
   projectPath(config.main)
@@ -123,30 +153,81 @@ export function bytesToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
   return btoa(binary)
 }
-export async function prepareRawProject(
-  files: Record<string, string | Uint8Array>,
-): Promise<ProjectArtifact> {
-  const text = (path: string) => {
-    const content = files[path]
-    if (typeof content !== 'string') throw new Error(`Expected UTF-8 source text: ${path}`)
-    return content
-  }
-  const config = projectConfig(text('wrangler.toml'))
+export function isDeployAssetControlFile(name: string): boolean {
+  return name === '.assetsignore' || name === '_headers' || name === '_redirects'
+}
+
+type ProjectFiles = Record<string, string | Uint8Array>
+
+function sourceText(files: ProjectFiles, path: string): string {
+  const content = files[path]
+  if (typeof content !== 'string') throw new Error(`Expected UTF-8 source text: ${path}`)
+  return content
+}
+
+/** Both raw and bundled Workers use Wrangler's resolved bindings and SQLite migrations. */
+export function projectBindings(
+  config: Record<string, unknown> & {
+    migrations?: Array<{ new_sqlite_classes?: string[] }>
+    durable_objects?: { bindings?: Array<{ name: string; class_name: string }> }
+  },
+) {
+  const classes = new Set(config.migrations?.flatMap((m) => m.new_sqlite_classes ?? []) ?? [])
+  const customBindings = bindingManifestFromOutputConfig(config)
+  const validation = validateBindingManifest(customBindings)
+  if (!validation.valid) throw new Error(validation.errors.map((e) => e.reason).join('; '))
+  const doManifest = config.durable_objects?.bindings?.map((binding) => ({
+    binding: binding.name,
+    className: binding.class_name,
+    sqlite: classes.has(binding.class_name),
+  }))
+  return { doManifest, customBindings }
+}
+
+/** Only Worker source and control files are needed here. The CLI keeps public assets on disk. */
+export function rawProjectMetadata(config: ReturnType<typeof projectConfig>, files: ProjectFiles) {
+  const text = (path: string) => sourceText(files, path)
   if (config.no_bundle !== true)
     throw new Error('This project needs a build; use hosted publishing or the CLI build.')
   const main = projectPath(config.main),
     directory = projectPath(config.assets.directory) + '/'
-  if (!files[main]) throw new Error(`Missing Worker entrypoint: ${main}`)
-  const modules = Object.entries(files)
+  const [entry, ...imports] = Object.entries(files)
     .filter(([p]) => !p.startsWith(directory) && /\.(js|mjs)$/i.test(p))
     .map(([name]) => ({ name, content: text(name) }))
     .sort((a, b) => (a.name === main ? -1 : b.name === main ? 1 : a.name.localeCompare(b.name)))
+  if (entry?.name !== main || !entry.content) throw new Error(`Missing Worker entrypoint: ${main}`)
+  const { doManifest, customBindings } = projectBindings(config)
+  const worker: DeployWorkerBundle = { main, modules: [entry, ...imports] }
+  return {
+    worker,
+    assetConfig: Object.fromEntries(
+      ['_headers', '_redirects']
+        .filter((p) => files[directory + p] !== undefined)
+        .map((p) => [p, text(directory + p)]),
+    ),
+    doManifest: doManifest ?? [],
+    customBindings,
+    appMigrations: [],
+    extraRoutes:
+      config.assets.run_worker_first === true
+        ? true
+        : Array.isArray(config.assets.run_worker_first)
+          ? config.assets.run_worker_first
+          : [],
+    compatibilityDate: config.compatibility_date ?? null,
+    compatibilityFlags: config.compatibility_flags ?? [],
+    notFoundHandling: config.assets.not_found_handling ?? null,
+  } satisfies Omit<ProjectArtifact, 'assets'>
+}
+
+export async function prepareRawProject(files: ProjectFiles): Promise<ProjectArtifact> {
+  const config = projectConfig(sourceText(files, 'wrangler.toml'))
+  const metadata = rawProjectMetadata(config, files)
+  const directory = projectPath(config.assets.directory) + '/'
   const assets = await Promise.all(
     Object.entries(files)
       .filter(
-        ([p]) =>
-          p.startsWith(directory) &&
-          !['_headers', '_redirects'].includes(p.slice(directory.length)),
+        ([p]) => p.startsWith(directory) && !isDeployAssetControlFile(p.slice(directory.length)),
       )
       .map(async ([p, content]) => {
         const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content
@@ -163,44 +244,11 @@ export async function prepareRawProject(
         }
       }),
   )
-  const classes = new Set(config.migrations?.flatMap((m) => m.new_sqlite_classes ?? []) ?? [])
-  const customBindings = bindingManifestFromOutputConfig(config)
-  const validation = validateBindingManifest(customBindings)
-  if (!validation.valid) throw new Error(validation.errors.map((e) => e.reason).join('; '))
-  return {
-    worker: { main, modules },
-    assets,
-    assetConfig: Object.fromEntries(
-      ['_headers', '_redirects']
-        .filter((p) => files[directory + p] !== undefined)
-        .map((p) => [p, text(directory + p)]),
-    ),
-    doManifest: (config.durable_objects?.bindings ?? []).map((d) => ({
-      binding: d.name,
-      className: d.class_name,
-      sqlite: classes.has(d.class_name),
-    })),
-    customBindings,
-    appMigrations: [],
-    extraRoutes:
-      config.assets.run_worker_first === true
-        ? true
-        : Array.isArray(config.assets.run_worker_first)
-          ? config.assets.run_worker_first
-          : [],
-    compatibilityDate: config.compatibility_date ?? null,
-    compatibilityFlags: config.compatibility_flags ?? [],
-    notFoundHandling: config.assets.not_found_handling ?? null,
-  }
+  return { ...metadata, assets }
 }
 
 /** The CLI and hosted publisher emit the same deploy request fields. */
-export function projectArtifactForm(
-  bundle: Omit<ProjectArtifact, 'assets' | 'doManifest'> & {
-    assets: Array<{ path: string; hash: string; size: number }>
-    doManifest?: ProjectArtifact['doManifest']
-  },
-): FormData {
+export function projectArtifactForm(bundle: DeployManifest): FormData {
   const form = new FormData()
   const main = bundle.worker.modules.find((m) => m.name === bundle.worker.main)
   if (!main) throw new Error('Built Worker bundle has no main module.')

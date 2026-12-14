@@ -72,8 +72,11 @@ class TestCanvasRoom extends CanvasRoom {
   public broadcasts: ServerMessage[] = []
   public sent: ServerMessage[] = []
 
-  protected broadcast(message: ServerMessage, _exclude?: WebSocket): void {
+  public excluded: WebSocket[] = []
+
+  protected broadcast(message: ServerMessage, exclude?: WebSocket): void {
     this.broadcasts.push(message)
+    if (exclude) this.excluded.push(exclude)
   }
 
   protected sendTo(_ws: WebSocket, message: ServerMessage): void {
@@ -282,6 +285,95 @@ describe('CanvasRoom member writes still work after gate', () => {
         payload: { type: 'rect', x: 0, y: 0, width: 10, height: 10 },
       },
     )
+    expect(room.shapeCount()).toBe(1)
+  })
+})
+
+describe('CanvasRoom history', () => {
+  it('broadcasts accepted shape edits to the author as well as other readers', async () => {
+    const room = makeRoom()
+    const user = memberAttach()
+    const shapeId = 'shape'
+    await room.dispatch(user, { type: MSG.CANVAS_ADD, payload: { id: shapeId } })
+    await room.dispatch(user, { type: MSG.CANVAS_MOVE, payload: { shapeId, x: 4, y: 7 } })
+    await room.dispatch(user, {
+      type: MSG.CANVAS_RESIZE,
+      payload: { shapeId, width: 20, height: 40 },
+    })
+    await room.dispatch(user, {
+      type: MSG.CANVAS_UPDATE,
+      payload: { shapeId, props: { color: 'red' } },
+    })
+    expect(room.broadcasts.map(({ type }) => type)).toEqual([
+      MSG.CANVAS_ADD,
+      MSG.CANVAS_MOVE,
+      MSG.CANVAS_RESIZE,
+      MSG.CANVAS_UPDATE,
+    ])
+    expect(room.excluded).toHaveLength(0)
+  })
+
+  it('restores the previous shape when undoing an add with an existing id', async () => {
+    const room = makeRoom()
+    const user = memberAttach()
+    await room.dispatch(user, { type: MSG.CANVAS_ADD, payload: { id: 'same', x: 1 } })
+    await room.dispatch(user, { type: MSG.CANVAS_ADD, payload: { id: 'same', x: 2 } })
+    await room.dispatch(user, { type: MSG.CANVAS_UNDO, payload: {} })
+    expect(room.broadcasts.at(-1)).toMatchObject({
+      type: MSG.CANVAS_SHAPES,
+      payload: { shapes: [{ id: 'same', x: 1 }] },
+    })
+    await room.dispatch(user, { type: MSG.CANVAS_REDO, payload: {} })
+    expect(room.broadcasts.at(-1)).toMatchObject({
+      type: MSG.CANVAS_SHAPES,
+      payload: { shapes: [{ id: 'same', x: 2 }] },
+    })
+  })
+
+  it('restores additions, moves, partial resizes, property merges and deletions in both directions', async () => {
+    const room = makeRoom()
+    const user = memberAttach()
+    const send = (type: string, payload = {}) => room.dispatch(user, { type, payload })
+    const shapeId = 'shape'
+    await send(MSG.CANVAS_ADD, { id: shapeId, props: { color: 'red' } })
+    await send(MSG.CANVAS_MOVE, { shapeId, x: 2, y: 3 })
+    await send(MSG.CANVAS_RESIZE, { shapeId, x: 0, width: 7, height: 8, createdBy: 'other' })
+    await send(MSG.CANVAS_UPDATE, { shapeId, props: { opacity: 0.5 } })
+    await send(MSG.CANVAS_DELETE, { shapeId })
+    await send(MSG.CANVAS_UNDO)
+    expect(room.broadcasts.at(-1)).toMatchObject({
+      type: MSG.CANVAS_ADD,
+      payload: {
+        shape: {
+          id: shapeId,
+          x: 0,
+          y: 3,
+          width: 7,
+          height: 8,
+          createdBy: user.userId,
+          props: { color: 'red', opacity: 0.5 },
+        },
+      },
+    })
+    await send(MSG.CANVAS_UNDO)
+    await send(MSG.CANVAS_UNDO)
+    expect(room.broadcasts.at(-1)).toMatchObject({
+      type: MSG.CANVAS_SHAPES,
+      payload: { shapes: [{ id: shapeId, x: 2, y: 3, width: 100 }] },
+    })
+    await send(MSG.CANVAS_UNDO)
+    await send(MSG.CANVAS_UNDO)
+    expect(room.shapeCount()).toBe(0)
+    for (let step = 0; step < 4; step++) await send(MSG.CANVAS_REDO)
+    expect(room.broadcasts.at(-1)).toMatchObject({
+      type: MSG.CANVAS_SHAPES,
+      payload: { shapes: [{ id: shapeId, x: 0, y: 3, props: { color: 'red', opacity: 0.5 } }] },
+    })
+    await send(MSG.CANVAS_REDO)
+    expect(room.shapeCount()).toBe(0)
+    await send(MSG.CANVAS_UNDO)
+    await send(MSG.CANVAS_MOVE, { shapeId, x: 1, y: 1 })
+    await send(MSG.CANVAS_REDO)
     expect(room.shapeCount()).toBe(1)
   })
 })

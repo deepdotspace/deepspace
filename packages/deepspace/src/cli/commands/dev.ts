@@ -26,12 +26,12 @@
  * exit envelope is the LAST line, not the only one.
  */
 
-import { registerForLocalRun } from '../lib/app-registration'
+import { LOCAL_RUN_ARGS, localRunTarget, prepareLocalRun, type DevSelection } from '../lib/local-run'
 import { existsSync, readFileSync, statSync, watch } from 'node:fs'
-import { resolve, basename, join, sep } from 'node:path'
+import { basename, join, sep } from 'node:path'
 import spawn from 'cross-spawn'
-import { ensureToken, loginAction } from '../auth'
-import { detectAppName, findAppDir, findChildApps } from '../lib/app-context'
+import { ensureToken, sessionClaims } from '../auth'
+import { detectAppName } from '../lib/app-context'
 import { readAppId } from '../lib/app-identity'
 import {
   detectClaudeWorktree,
@@ -40,14 +40,11 @@ import {
   upsertWorktreeLaunchConfig,
   writeLaunchConfigIfMissing,
 } from '../lib/launch-config'
-import { DEPLOY_URL } from '../env'
-import { writeDevVars } from '../lib/dev-vars'
-import { decodeJwtPayload } from '../../shared/jwt'
 import { isNetworkFailure } from '../lib/cli-errors'
 import { ensureInstallReady } from '../lib/install-status'
 import { preflightNodeVersion, preflightWindowsWorkerd } from '../lib/preflight'
 import { removeMacosJunk } from '../lib/macos-junk'
-import { refreshSecretsCache, resolveSecretsConfigName, secretsCacheSource } from '../lib/secrets'
+import { secretsCacheSource } from '../lib/secrets'
 import { lintProjectSchemas, formatSchemaLintFindings } from '../lib/schema-lint'
 import {
   DEFAULT_PORT,
@@ -68,24 +65,6 @@ import {
   type PreparedWranglerEnvConfig,
 } from '../lib/wrangler-env'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
-
-/**
- * The "no wrangler.toml here" refusal, shared verbatim by `dev` and `test` —
- * the same `not_in_app_repo` code every other command gives this state.
- * Multi-line on purpose: the sibling-app suggestions are the whole point of
- * the message, and the runtime appends the slug to its last line.
- */
-export function noAppDirRefusal(start: string): Refusal {
-  const children = findChildApps(start)
-  const lines = [`No wrangler.toml found at or above ${start}.`]
-  if (children.length > 0) {
-    lines.push('Did you mean to run inside one of these app directories?')
-    for (const c of children) lines.push(`  cd ${c}`)
-  } else {
-    lines.push('Run from a DeepSpace app directory (one containing wrangler.toml).')
-  }
-  return new Refusal(lines.join('\n'), 'not_in_app_repo')
-}
 
 export function devExitSucceeded(code: number | null, stopping: boolean): boolean {
   return stopping || code === null || code === 0
@@ -147,12 +126,6 @@ export interface OfflineDevVars {
   reason: string
 }
 
-/** What this `dev start` selected: the secrets config and the Wrangler env whose app id it runs. */
-export interface DevSelection {
-  secretsConfig: string
-  wranglerEnv?: string
-}
-
 /**
  * Whether `dev start` may run on the `.dev.vars` an earlier start wrote,
  * because refreshing it failed only for lack of a network.
@@ -212,21 +185,7 @@ export default defineDeepspaceCommand({
       description: 'App directory (default: current directory)',
       required: false,
     },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description:
-        'wrangler.toml [env.<name>] block to run (e.g. --env staging). ' +
-        "Applies the env's overrides at build time.",
-      required: false,
-    },
-    'secrets-config': {
-      type: 'string',
-      description:
-        'App secrets config to materialize (default: the --env name, or "prd"). ' +
-        'Use this when the service plane and Wrangler app slot are intentionally different.',
-      required: false,
-    },
+    ...LOCAL_RUN_ARGS,
     port: {
       type: 'string',
       description: `Port to bind (default ${DEFAULT_PORT}, or $DEEPSPACE_PORT)`,
@@ -249,19 +208,10 @@ export default defineDeepspaceCommand({
       if (!args.json) console.log(line)
     }
     preflightNodeVersion('dev start')
-    const wranglerEnv =
-      typeof args.env === 'string' && args.env.trim() ? args.env.trim() : undefined
-    const secretsConfig = resolveSecretsConfigName(args['secrets-config'], wranglerEnv)
+    const selection = localRunTarget(args, args.dir as string | undefined)
+    const { appDir, wranglerEnv, secretsConfig } = selection
     const host =
       typeof args.host === 'string' && args.host.trim() ? args.host.trim() : DEFAULT_DEV_HOST
-
-    // Resolve the app root by walking up from the requested dir (default cwd),
-    // so running from a subdirectory still works instead of hard-failing.
-    const start = resolve((args.dir as string | undefined) ?? '.')
-    const appDir = findAppDir(start)
-    if (!appDir) {
-      throw noAppDirRefusal(start)
-    }
 
     const junk = removeMacosJunk(appDir)
     if (junk > 0) say(`Removed ${junk} macOS metadata file(s) (._*, .DS_Store)`)
@@ -329,7 +279,6 @@ export default defineDeepspaceCommand({
     // mislabel a coded `network_error` transport failure as a logout. Only an
     // unreachable auth service with an earlier `.dev.vars` on disk is
     // absorbed (see offlineDevVars). The decode below keeps its own guard.
-    const selection: DevSelection = { secretsConfig, wranglerEnv }
     let offline: OfflineDevVars | null = null
     let token: string | undefined
     try {
@@ -339,18 +288,7 @@ export default defineDeepspaceCommand({
       if (!offline) throw err
     }
 
-    let payload: { sub: string; name?: string; email?: string } | undefined
-    if (token !== undefined) {
-      try {
-        payload = decodeJwtPayload<{ sub: string; name?: string; email?: string }>(token)
-      } catch {
-        throw new Refusal(
-          'Malformed session token. Run `deepspace auth login` again.',
-          'not_authenticated',
-          { action: loginAction() },
-        )
-      }
-    }
+    const payload = token === undefined ? undefined : sessionClaims(token)
     // `--env` selects which `[env.<name>]` block of wrangler.toml we apply
     // (renames the app, swaps vars, etc.). Surface it in the startup log so
     // it's obvious which app slot a session is hitting when it's set.
@@ -371,40 +309,7 @@ export default defineDeepspaceCommand({
 
     if (payload && token !== undefined) {
       try {
-        // Refresh the app-store secrets cache (config = wrangler env, or
-        // 'prd'). An id-less checkout heals here: apps register on first
-        // use, so a fresh scaffold's `dev start` needs no `app init` step.
-        let generatedSecretsCache: string | undefined
-        // Local-first for an EXISTING id; an id-less checkout whose mint
-        // failed refuses with the mint's own cause (see registerForLocalRun).
-        const appIdForSecrets = await registerForLocalRun(appDir, token, wranglerEnv)
-        if (appIdForSecrets) {
-          try {
-            const refreshed = await refreshSecretsCache(
-              DEPLOY_URL,
-              token,
-              appIdForSecrets,
-              wranglerEnv,
-              secretsConfig,
-            )
-            generatedSecretsCache = refreshed.rendered
-            if (refreshed.summary) say(refreshed.summary)
-          } catch (err: unknown) {
-            // An outage is decided by the outer catch; anything else is a
-            // real secrets refusal.
-            if (isNetworkFailure(err) && existsSync(devVarsPathFor(appDir))) throw err
-            throw new Refusal(
-              `Failed to refresh app secrets: ${err instanceof Error ? err.message : String(err)}`,
-              'secrets_refresh_failed',
-            )
-          }
-        }
-
-        // CLI-001: an unresolvable id surfaces as writeDevVars' own Refusal,
-        // already carrying the env-aware `app init` action.
-        await writeDevVars(appDir, payload.sub, token, wranglerEnv, {
-          generatedSecretsCache,
-        })
+        await prepareLocalRun(selection, token, payload.sub, 'dev', say)
       } catch (err) {
         offline = offlineDevVars(err, appDir, selection)
         if (!offline) throw err

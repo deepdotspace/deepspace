@@ -13,6 +13,7 @@ import { isPausedResponse, markAppAvailable, markAppPaused } from '../platform/a
 
 let cachedToken: string | null = null
 let tokenExpiry = 0
+let sessionGeneration = 0
 
 function unexpiredCachedToken(): string | null {
   return cachedToken && Date.now() < tokenExpiry ? cachedToken : null
@@ -44,6 +45,7 @@ export async function getAuthToken(): Promise<string | null> {
     return cachedToken
   }
 
+  const generation = sessionGeneration
   try {
     const res = await fetch('/api/auth/token', {
       method: 'POST',
@@ -53,7 +55,9 @@ export async function getAuthToken(): Promise<string | null> {
 
     // A paused app's answer is the platform's, not a verdict on the session:
     // keep the token we have. Any answer from the app itself means it runs.
-    if (await isPausedResponse(res)) {
+    const paused = await isPausedResponse(res)
+    if (generation !== sessionGeneration) return null
+    if (paused) {
       markAppPaused()
       return unexpiredCachedToken()
     }
@@ -65,6 +69,7 @@ export async function getAuthToken(): Promise<string | null> {
     markAppAvailable()
 
     const data = (await res.json()) as { token?: string | null }
+    if (generation !== sessionGeneration) return null
     if (!data.token) {
       cachedToken = null
       tokenExpiry = 0
@@ -81,6 +86,8 @@ export async function getAuthToken(): Promise<string | null> {
 
 /** Clear cached token (call on sign-out). */
 export function clearAuthToken(): void {
+  // A response already in flight belongs to the previous session.
+  sessionGeneration++
   cachedToken = null
   tokenExpiry = 0
 }

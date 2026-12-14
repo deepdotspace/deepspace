@@ -7,17 +7,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({
-  ensureToken: vi.fn(async () => 'token'),
-  resolveAppTarget: vi.fn(async (_url: string, _token: string, app?: string) => app ?? APP),
-  requireAppIdArg: vi.fn((app?: string) => String(app)),
-}))
-
-vi.mock('../../auth', () => ({ ensureToken: mocks.ensureToken }))
-vi.mock('../../lib/app-target', () => ({
-  resolveAppTarget: mocks.resolveAppTarget,
-  requireAppIdArg: mocks.requireAppIdArg,
-}))
+vi.mock('../../auth', () => ({ ensureToken: vi.fn(async () => 'token') }))
 
 import transfer from '../transfer'
 

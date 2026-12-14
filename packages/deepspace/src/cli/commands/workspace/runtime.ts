@@ -1,7 +1,7 @@
-import { ensureToken } from '../../auth'
 import { findAppDir } from '../../lib/app-context'
 import { noWranglerConfigMessage } from '../../lib/wrangler-env'
-import { resolveAppTarget, parseAppArg, assertAppTargetResolvable } from '../../lib/app-target'
+import { prepareAppTarget, type AppTarget } from '../../lib/app-target'
+import { authenticateTarget } from '../../lib/command-target'
 import { Refusal } from '../../lib/command'
 import type { CliAction } from '../../lib/output'
 import {
@@ -24,13 +24,7 @@ import { deployBaseUrl, SPACE_REMOTE } from '../../lib/vc-remote'
 import { repoApi, type RepoApi } from '../../lib/repo-api'
 import { appDirInWorktree } from './local'
 
-export const APP_ARG = {
-  type: 'string' as const,
-  alias: 'a',
-  description:
-    'App id or subdomain name (default: DEEPSPACE_APP_ID from the nearest wrangler.toml)',
-  required: false,
-}
+export { APP_ARG } from '../../lib/command-target'
 
 export interface Target {
   appDir: string
@@ -47,23 +41,19 @@ export async function resolveTarget(appArg: string | undefined): Promise<Target>
       'not_in_app_repo',
     )
   }
-  const { error: appErr } = parseAppArg(appArg)
-  if (appErr) throw new Refusal(appErr, 'invalid_app')
+  const target = prepareAppTarget(appArg, { appDir })
   assertSyncableRepo(appDir)
-  assertAppTargetResolvable(appArg)
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(deployBaseUrl(), token, appArg)
-  return { appDir, appId, token, api: repoApi(deployBaseUrl(), token, appId) }
+  return { appDir, ...(await workspaceApi(target)) }
 }
 
-/** Server-only resolution for list-style reads, including calls outside a checkout. */
-export async function resolveApiOnly(
-  appArg: string | undefined,
-): Promise<{ appId: string; api: RepoApi; token: string }> {
-  assertAppTargetResolvable(appArg)
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(deployBaseUrl(), token, appArg)
-  return { appId, api: repoApi(deployBaseUrl(), token, appId), token }
+export async function resolveApiOnly(appArg: string | undefined) {
+  return workspaceApi(prepareAppTarget(appArg))
+}
+
+async function workspaceApi(target: AppTarget) {
+  const deployUrl = deployBaseUrl()
+  const { appId, token } = await authenticateTarget(target, deployUrl)
+  return { appId, token, api: repoApi(deployUrl, token, appId) }
 }
 
 export function inferWorkspaceId(appDir: string, explicit: string | undefined): string {

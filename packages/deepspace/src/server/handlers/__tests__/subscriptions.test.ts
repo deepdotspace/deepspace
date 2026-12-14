@@ -13,13 +13,13 @@
  * fixtures by hand, and then call `executeQuery` directly.
  */
 
+import { columnId } from '../../../shared/record-columns'
 import { describe, it, expect, beforeEach } from 'vitest'
 import Database from 'better-sqlite3'
 import { executeQuery, MAX_FILTERED_SCAN_ROWS, type SubscriptionContext } from '../subscriptions'
 import {
   SchemaRegistry,
   noopPermissionContext,
-  columnId,
   type CollectionSchema,
 } from '../../schemas/registry'
 import { ensureCollectionTable } from '../../rooms/collection-table-migration'

@@ -59,6 +59,17 @@ async function runJson(
 }
 
 describe('secrets refusals carry codes', () => {
+  it.each(['', '   ', true])('rejects explicit invalid --config %j before auth', async (config) => {
+    const ensure = vi
+      .spyOn(authModule, 'ensureToken')
+      .mockRejectedValue(new Error('unexpected auth'))
+    expect(await runJson('set', { app: APP_ID, config, _: ['KEY=value'] })).toMatchObject({
+      ok: false,
+      code: 'invalid_config_name',
+    })
+    expect(ensure).not.toHaveBeenCalled()
+  })
+
   it('logged out → not_authenticated with the login action every sibling ships', async () => {
     vi.spyOn(appContext, 'findAppDir').mockReturnValue(
       appWith(`name = "x"\n[vars]\nDEEPSPACE_APP_ID = "${APP_ID}"\n`),

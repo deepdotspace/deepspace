@@ -4,6 +4,7 @@
  * All collections use table-mode storage (c_* tables with typed columns).
  */
 
+import { type ResolvedColumn, coerceValue, queryColumn, resolveColumn } from '../../shared/record-columns'
 import type { RecordCaller } from './caller'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
 import type { Query, RecordResult, SubscribePayload, UnsubscribePayload } from '../../shared/types'
@@ -12,16 +13,11 @@ import type { ServerMessage } from '../../shared/protocol/messages'
 import {
   type CollectionSchema,
   type PermissionContext,
-  type ResolvedColumn,
   SchemaRegistry,
   canRead,
-  coerceValue,
   getRolePermissions,
-  matchesWhereValue,
-  resolveColumn,
   buildTableSelect,
   rowToData,
-  columnId,
   collectionTableName,
 } from '../schemas/registry'
 import { SYSTEM_COLLECTIONS } from './yjs'
@@ -238,9 +234,7 @@ export function orderColumn(schema: CollectionSchema | undefined, orderBy: unkno
   if (orderBy === 'createdAt') return '_created_at'
   if (orderBy === 'updatedAt') return '_updated_at'
   if (typeof orderBy !== 'string' || !orderBy) return undefined
-  return (schema?.columns ?? [])
-    .map(resolveColumn)
-    .find(c => c.id === columnId(orderBy) || c.name === orderBy)?.id
+  return queryColumn((schema?.columns ?? []).map(resolveColumn), orderBy)?.id
 }
 
 function executeTableQuery(
@@ -339,7 +333,7 @@ function whereFilter(where: Query['where'], columns: ResolvedColumn[]): { clause
   const clauses: string[] = []
   const params: unknown[] = []
   for (const [field, value] of Object.entries(where ?? {})) {
-    const column = columns.find((c) => c.id === columnId(field) || c.name === field)
+    const column = queryColumn(columns, field)
     const target = column ? `"${column.id}"` : field === 'recordId' ? '_row_id' : field === 'createdBy' ? '_created_by' : null
     if (!target) continue
     clauses.push(`${target} = ?`)
@@ -410,30 +404,6 @@ function pagedRead(
 
 /** The fields a read check needs from a record. */
 type ReadableRecord = { recordId: string; data: Record<string, unknown>; createdBy: string }
-
-/**
- * Whether a record in `collection` belongs to a subscription's results: the
- * same collection, readable by the subscriber, and equal on every `where`
- * field (subscriptions filter by equality only), compared in stored form like
- * the SQL query.
- */
-export function recordMatchesSubscription(
-  change: { collection: string; record: ReadableRecord },
-  query: Query,
-  reader: Pick<RecordCaller, 'userId' | 'role'>,
-  schema: CollectionSchema,
-  permissions: PermissionContext,
-): boolean {
-  const { collection, record } = change
-  const columns = (schema.columns ?? []).map(resolveColumn)
-  return (
-    query.collection === collection &&
-    canRead(schema, reader.role, record, reader.userId, permissions) &&
-    Object.entries(query.where ?? {}).every(([field, value]) =>
-      matchesWhereValue(record.data[field], value, columns.find((c) => c.name === field)),
-    )
-  )
-}
 
 /** A stored record change, with the record as it was before an update. */
 export interface RecordChange {

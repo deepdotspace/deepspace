@@ -392,6 +392,8 @@ describe('useR2Files chunked upload', () => {
     options: {
       partSize?: number
       failPart?: number
+      loseCompletionReply?: boolean
+      truncatedStatus?: number
       failComplete?: boolean
       failInit?: boolean
       flakyInit?: boolean
@@ -423,6 +425,20 @@ describe('useR2Files chunked upload', () => {
           return Response.json({ partNumber, etag: `etag-${partNumber}` })
         }
         if (url.includes('/multipart/complete')) {
+          if (options.truncatedStatus) {
+            const status = options.truncatedStatus
+            options.truncatedStatus = undefined
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.error(new Error('truncated'))
+              },
+            })
+            return new Response(stream, { status })
+          }
+          if (options.loseCompletionReply) {
+            options.loseCompletionReply = false
+            throw new TypeError('reply lost after commit')
+          }
           return options.failComplete
             ? Response.json({ error: 'assembly failed' }, { status: 400 })
             : Response.json({ success: true, key: 'apps/a/big.mp4', name: 'big.mp4' })
@@ -550,6 +566,30 @@ describe('useR2Files chunked upload', () => {
     expect(calls.at(-1)).toMatchObject({ method: 'DELETE' })
   })
 
+  it('replays only completion with identical receipts when its reply is lost', async () => {
+    const calls = stubServer({ loseCompletionReply: true })
+    const file = fakeFile(UPLOAD_PART_BYTES + 1)
+    await act(async () => {
+      expect(await files!.upload(file.blob, 'big.mp4')).toMatchObject({ success: true })
+    })
+    const completed = calls.filter((call) => call.url.includes('/multipart/complete'))
+    expect(completed).toHaveLength(2)
+    expect(completed[0]).toEqual(completed[1])
+    expect(file.slices).toHaveLength(2)
+    expect(calls.some((call) => call.method === 'DELETE')).toBe(false)
+  })
+
+  it.each([503, 400])('keeps HTTP %i when the completion body cannot be read', async (status) => {
+    const calls = stubServer({ truncatedStatus: status })
+    await act(async () => {
+      const result = await files!.upload(fakeFile(UPLOAD_PART_BYTES + 1).blob, 'big.mp4')
+      expect(result.success).toBe(status === 503)
+    })
+    expect(calls.filter((call) => call.url.includes('/multipart/complete'))).toHaveLength(
+      status === 503 ? 2 : 1,
+    )
+  })
+
   it('aborts when assembly fails — parts left behind would hold the quota', async () => {
     const calls = stubServer({ failComplete: true })
     let result: R2UploadResult | null = null
@@ -557,6 +597,7 @@ describe('useR2Files chunked upload', () => {
       result = await files!.upload(fakeFile(UPLOAD_PART_BYTES * 2).blob, 'big.mp4')
     })
     expect(result).toMatchObject({ success: false, error: 'assembly failed' })
+    expect(calls.filter((call) => call.url.includes('/multipart/complete'))).toHaveLength(1)
     expect(calls.at(-1)).toMatchObject({ method: 'DELETE' })
   })
 
@@ -702,7 +743,10 @@ describe('useR2Files basePath', () => {
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
         calls.push(`${init?.method ?? 'GET'} ${url.split('?')[0]}`)
-        if (url.includes('/multipart/part')) return Response.json({ partNumber: 1, etag: 'e' })
+        if (url.includes('/multipart/part')) {
+          const partNumber = Number(new URL(url, 'https://x').searchParams.get('partNumber'))
+          return Response.json({ partNumber, etag: 'e' })
+        }
         if (url.includes('/multipart/complete'))
           return Response.json({ success: true, key: 'v1/big.mp4' })
         if (url.includes('/multipart')) {

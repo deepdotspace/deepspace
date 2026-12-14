@@ -13,9 +13,9 @@
  */
 
 import * as p from '@clack/prompts'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
-import { resolveAppTarget, assertAppTargetResolvable, parseWranglerEnvArg } from '../lib/app-target'
+import { prepareAppTarget } from '../lib/app-target'
+import { authenticateTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import { apiFetch, ApiError } from '../lib/api'
 import { isResumedRelease, mintIdempotencyKey, repoApi } from '../lib/repo-api'
 import { createSpinner, type Spinner } from '../lib/spinner'
@@ -81,18 +81,8 @@ export default defineDeepspaceCommand({
       description: 'Release id (rel_…) from `deepspace releases` (default: the previous release)',
       required: false,
     },
-    app: {
-      type: 'string',
-      alias: 'a',
-      description: 'App id or subdomain name (default: the surrounding app directory)',
-      required: false,
-    },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description: "wrangler.toml [env.<name>] slot — selects that environment's app id",
-      required: false,
-    },
+    app: APP_ARG,
+    env: ENV_ARG,
     'allow-do-deletion': {
       type: 'boolean',
       description:
@@ -108,17 +98,11 @@ export default defineDeepspaceCommand({
     },
   },
   async run({ args }) {
-    const appArg = args.app as string | undefined
-    const envArg = args.env as string | undefined
     const requested = requestedReleaseId(args.release)
-    // Blank --app / missing app context is a client-side error — reject it
-    // BEFORE the token read so it never surfaces as not_authenticated.
-    assertAppTargetResolvable(appArg, { wranglerEnv: envArg })
-    const { wranglerEnv } = parseWranglerEnvArg(envArg)
+    const target = prepareAppTarget(args.app, { wranglerEnv: args.env })
     const spinner = createSpinner({ quiet: Boolean(args.json) })
     spinner.start('Preparing rollback…')
-    const token = await ensureToken()
-    const appId = await resolveAppTarget(DEPLOY_URL, token, appArg, { wranglerEnv: envArg })
+    const { token, appId, wranglerEnv } = await authenticateTarget(target)
     const releaseId = requested ?? (await previousReleaseId(repoApi(DEPLOY_URL, token, appId)))
 
     // Rollback mutates the live release and must never run on Enter alone

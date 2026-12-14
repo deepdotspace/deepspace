@@ -16,9 +16,13 @@
 import { recordMatchesWhere, reconnectDelay, STABLE_CONNECTION_MS } from './record-matching'
 import { RecordRoomNotReadyError, WriteCancelledError, WriteUnconfirmedError } from './errors'
 import { parseServerError } from './serverErrors'
-import type { CollectionSchema, Query } from '../../shared/types'
+import type { CollectionSchema } from '../../shared/types'
+import { resolveColumn, type ResolvedColumn } from '../../shared/record-columns'
+import type { RecordStore } from './store'
 import type { RoomUser, RoomConnectionState, RecordData } from './types'
+import { getYjsDocKey } from '../../shared/protocol/yjs-doc-key'
 import { CONFIRMED_WRITE_RETRY_MS, MSG } from '../../shared/protocol/constants'
+import { dispatch, type MessageHandlers, type ServerMessage } from '../../shared/protocol/messages'
 import { appOrigin } from '../platform/origin'
 import { createAppHold } from '../platform/app-availability'
 import { APP_WAIT_PARAM } from '../../shared/protocol/app-availability'
@@ -47,19 +51,6 @@ const WS_OPEN = 1
 const PING_EVERY_MS = 15_000
 const PONG_TIMEOUT_MS = 30_000
 
-/** The slice of RecordStore the engine writes to (structural, for tests). */
-export interface RecordStoreLike {
-  setQueryResult(queryKey: string, records: RecordData[]): void
-  applyChange(
-    queryKey: string,
-    record: RecordData,
-    changeType: 'create' | 'update' | 'delete',
-  ): void
-  hasRecord(queryKey: string, recordId: string): boolean
-  setError(queryKey: string, error: string): void
-  resetToLoading(queryKey: string): void
-}
-
 export interface RecordSocketListeners {
   onStatus(status: RoomConnectionState): void
   onReady(ready: boolean): void
@@ -73,7 +64,8 @@ export interface RecordSocketListeners {
 
 export interface RecordSocketConfig {
   roomId: string
-  store: RecordStoreLike
+  store: RecordStore
+  schemas?: CollectionSchema[]
   /** Fetch the auth token for the connection URL. Failures are swallowed —
    *  the socket connects tokenless and the server decides (anonymous rooms
    *  work; authed rooms reject). */
@@ -93,7 +85,6 @@ export interface RecordSocketConfig {
    * once on mount, so they must survive a socket swap. Default to fresh
    * per-instance containers.
    */
-  subscriptions?: Map<string, string>
   binaryHandlers?: Set<(data: ArrayBuffer) => void>
   yjsJoinHandlers?: Map<string, Set<(canWrite: boolean) => void>>
 }
@@ -143,7 +134,7 @@ export function newRequestId(): string {
 
 export class RecordSocket {
   private ws: WebSocket | null = null
-  private readonly subscriptions: Map<string, string> // subscriptionId → queryKey
+  private readonly columns = new Map<string, ResolvedColumn[]>()
   private readonly binaryHandlers: Set<(data: ArrayBuffer) => void>
   private readonly yjsJoinHandlers: Map<string, Set<(canWrite: boolean) => void>>
   /** requestId → write; Map order is send order. */
@@ -180,7 +171,7 @@ export class RecordSocket {
   private readonly hold = createAppHold()
 
   constructor(private readonly config: RecordSocketConfig) {
-    this.subscriptions = config.subscriptions ?? new Map()
+    this.setSchemas(config.schemas ?? [])
     this.binaryHandlers = config.binaryHandlers ?? new Set()
     this.yjsJoinHandlers = config.yjsJoinHandlers ?? new Map()
   }
@@ -271,7 +262,7 @@ export class RecordSocket {
     // server has no memory of our subscriptions and sends no RESUBSCRIBE
     // (that only fires on membership changes) — without this, a
     // reconnected client silently stops receiving live updates.
-    this.resubscribeAll(ws)
+    this.resubscribeAll(true)
   }
 
   /**
@@ -297,7 +288,7 @@ export class RecordSocket {
     this.holdWrites()
     // Queries show loading (not silently-stale data) until the reconnect
     // resubscribes and fresh results land.
-    for (const queryKey of this.subscriptions.values()) {
+    for (const { queryKey } of config.store.subscriptions) {
       config.store.resetToLoading(queryKey)
     }
     // A paused or gone app: no retry loop. The dispatcher's code, or the
@@ -429,7 +420,7 @@ export class RecordSocket {
 
   // ── sending ───────────────────────────────────────────────────────────────
 
-  sendMessage(message: { type: string; payload: unknown }): void {
+  sendMessage = (message: { type: string; payload: unknown }): void => {
     if (this.ws?.readyState === WS_OPEN) this.ws.send(JSON.stringify(message))
     else this.config.log?.('send dropped (not connected)', message.type)
   }
@@ -550,14 +541,6 @@ export class RecordSocket {
 
   // ── registrations ─────────────────────────────────────────────────────────
 
-  registerSubscription(subscriptionId: string, queryKey: string): void {
-    this.subscriptions.set(subscriptionId, queryKey)
-  }
-
-  unregisterSubscription(subscriptionId: string): void {
-    this.subscriptions.delete(subscriptionId)
-  }
-
   onBinaryMessage(handler: (data: ArrayBuffer) => void): () => void {
     this.binaryHandlers.add(handler)
     return () => {
@@ -579,14 +562,19 @@ export class RecordSocket {
 
   // ── message dispatch ──────────────────────────────────────────────────────
 
-  private resubscribeAll(ws: WebSocket): void {
-    for (const [subscriptionId, queryKey] of this.subscriptions) {
-      try {
-        const query = JSON.parse(queryKey)
-        ws.send(JSON.stringify({ type: MSG.SUBSCRIBE, payload: { subscriptionId, query } }))
-      } catch {
-        /* skip invalid query keys */
-      }
+  private setSchemas(schemas: CollectionSchema[]): void {
+    this.columns.clear()
+    for (const schema of schemas) {
+      this.columns.set(schema.name, (schema.columns ?? []).map(resolveColumn))
+    }
+  }
+
+  private resubscribeAll(newSocket = false): void {
+    const { store } = this.config
+    for (const entry of store.subscriptions) {
+      // Only a socket replacement makes the previous response impossible.
+      if (newSocket) entry.refresh = 'idle'
+      store.requestPage(entry.subscriptionId, this.sendMessage)
     }
   }
 
@@ -612,19 +600,10 @@ export class RecordSocket {
       return
     }
 
-    let msg: { type: string; payload: unknown }
-    try {
-      msg = JSON.parse(event.data as string)
-    } catch {
-      console.error('[RecordSocket] Failed to parse message')
-      return
-    }
-    const handler = Object.hasOwn(this.messageHandlers, msg.type) ? this.messageHandlers[msg.type] : undefined
-    handler?.(msg.payload)
+    dispatch<ServerMessage>(event.data, this.messageHandlers)
   }
 
-  /** One handler per server message type; unknown types are ignored. */
-  private readonly messageHandlers: Record<string, (payload: unknown) => void> = {
+  private readonly messageHandlers: MessageHandlers<ServerMessage> = {
     [MSG.USER_INFO]: (payload) => {
       this.config.listeners.onRole((payload as { role: string }).role)
       this.config.listeners.onReady(true)
@@ -633,18 +612,18 @@ export class RecordSocket {
       this.sendMessage({ type: MSG.USER_LIST, payload: {} })
       this.flushWrites()
     },
-    [MSG.USER_LIST]: (payload) => this.config.listeners.onUsers((payload as { users: RoomUser[] }).users),
+    [MSG.USER_LIST]: (payload) => this.config.listeners.onUsers(payload.users as RoomUser[]),
     [MSG.QUERY_RESULT]: (payload) => {
-      const { subscriptionId, records } = payload as { subscriptionId: string; records: RecordData[] }
-      const queryKey = this.subscriptions.get(subscriptionId)
-      if (queryKey !== undefined) this.config.store.setQueryResult(queryKey, records)
+      const { subscriptionId, records } = payload
+      const queryKey = this.config.store.finishPage(subscriptionId, this.sendMessage)
+      if (queryKey !== undefined) this.config.store.setQueryResult(queryKey, records as RecordData[])
     },
     [MSG.RECORD_CHANGE]: (payload) => this.applyRecordChange(payload as RecordChangePayload),
     [MSG.ERROR]: (payload) => {
-      const { subscriptionId, error } = payload as { subscriptionId?: string; error: string }
+      const { subscriptionId, error } = payload
       const { store, listeners } = this.config
       if (subscriptionId) {
-        const queryKey = this.subscriptions.get(subscriptionId)
+        const queryKey = this.config.store.finishPage(subscriptionId, this.sendMessage)
         if (queryKey !== undefined) store.setError(queryKey, error)
         return
       }
@@ -653,21 +632,11 @@ export class RecordSocket {
       else listeners.onValidationError?.(parsed.title, parsed.detail)
     },
     [MSG.YJS_JOIN]: (payload) => {
-      const { collection, recordId, fieldName, canWrite } = payload as {
-        collection: string
-        recordId: string
-        fieldName: string
-        canWrite: boolean
-      }
-      this.yjsJoinHandlers.get(`${collection}:${recordId}:${fieldName}`)?.forEach((h) => h(canWrite))
+      const { collection, recordId, fieldName, canWrite } = payload
+      this.yjsJoinHandlers.get(getYjsDocKey(collection, recordId, fieldName))?.forEach((h) => h(canWrite))
     },
     [MSG.ACK]: (payload) => {
-      const { requestId, success, error, ...rest } = payload as {
-        requestId: string
-        success: boolean
-        error?: string
-        [key: string]: unknown
-      }
+      const { requestId, success, error, ...rest } = payload as typeof payload & { error?: string }
       const write = this.outbox.get(requestId)
       if (!write) return
       if (write.timer) clearTimeout(write.timer)
@@ -675,10 +644,14 @@ export class RecordSocket {
       if (success) write.resolve(rest)
       else write.reject(new Error(error || 'Mutation rejected'))
     },
-    [MSG.LIST_SCHEMAS]: (payload) => this.config.listeners.onSchemas?.((payload as { schemas?: CollectionSchema[] }).schemas ?? []),
+    [MSG.LIST_SCHEMAS]: (payload) => {
+      const schemas = (payload.schemas ?? []) as CollectionSchema[]
+      this.setSchemas(schemas)
+      this.config.listeners.onSchemas?.(schemas)
+    },
     // Team membership changed: re-subscribe every active query.
     [MSG.RESUBSCRIBE]: () => {
-      if (this.ws?.readyState === WS_OPEN) this.resubscribeAll(this.ws)
+      if (this.ws?.readyState === WS_OPEN) this.resubscribeAll()
     },
   }
 
@@ -689,19 +662,17 @@ export class RecordSocket {
    */
   private applyRecordChange({ collection, record, changeType }: RecordChangePayload): void {
     const { store } = this.config
-    for (const [subscriptionId, queryKey] of this.subscriptions) {
-      let query: Query
-      try {
-        query = JSON.parse(queryKey) as Query
-      } catch {
-        continue
-      }
+    for (const { subscriptionId, queryKey, query, windowed } of store.subscriptions) {
       if (query.collection !== collection) continue
-      if (query.orderBy !== undefined || query.limit !== undefined) {
-        this.sendMessage({ type: MSG.SUBSCRIBE, payload: { subscriptionId, query } })
+      if (windowed) {
+        store.requestPage(subscriptionId, this.sendMessage)
         continue
       }
-      const change = subscriptionChange(changeType, recordMatchesWhere(record, query.where), store.hasRecord(queryKey, record.recordId))
+      const change = subscriptionChange(
+        changeType,
+        recordMatchesWhere(record, query.where, this.columns.get(collection)),
+        store.hasRecord(queryKey, record.recordId),
+      )
       if (change) store.applyChange(queryKey, record, change)
     }
   }

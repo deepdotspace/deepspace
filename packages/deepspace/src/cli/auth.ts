@@ -126,6 +126,32 @@ export async function ensureToken(options: EnsureTokenOptions = {}): Promise<str
   return token
 }
 
+interface SessionClaims {
+  sub: string
+  name?: string
+  email?: string
+  image?: string | null
+  iss?: string
+  iat?: number
+  exp?: number
+  agentAccount?: boolean
+}
+
+/** Decode only after ensureToken succeeds, so network failures keep their original code. */
+export function sessionClaims(token: string): SessionClaims {
+  try {
+    const claims = decodeJwtPayload<SessionClaims>(token)
+    if (typeof claims?.sub === 'string' && claims.sub.trim()) return claims
+  } catch {
+    // Invalid JSON and missing subject have the same remedy.
+  }
+  throw new Refusal(
+    'Malformed session token. Run `deepspace auth login` again.',
+    'not_authenticated',
+    { action: loginAction() },
+  )
+}
+
 /**
  * The `auth login` action every not_authenticated refusal ships — or none.
  * The bare action only succeeds interactively (browser login) or headless

@@ -4,15 +4,19 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  assertAppTargetResolvable,
+  prepareAppTarget,
   matchAppSelector,
   parseAppArg,
   parseWranglerEnvArg,
   resolveAppSelector,
-  resolveAppTarget,
   requireAppIdArg,
 } from '../app-target'
+import { commandTarget } from '../command-target'
+import * as auth from '../../auth'
+import * as identity from '../app-identity'
 import * as appRegistration from '../app-registration'
+
+vi.mock('../../auth', () => ({ ensureToken: vi.fn(async () => 'tok') }))
 
 const APP = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
 
@@ -81,11 +85,11 @@ describe('--app blank guard wiring (throws code:"invalid_app" before any fs/netw
   // The blank branch of each resolver throws BEFORE findAppDir/resolveAppSelector/
   // detectAppName, so these need no fs or network — they lock the parseAppArg →
   // InputError('invalid_app') join for all three --app entry points.
-  it('resolveAppTarget rejects an explicit blank with code invalid_app', async () => {
-    await expect(resolveAppTarget('http://x', 'tok', '   ')).rejects.toMatchObject({
+  it('commandTarget rejects an explicit blank with code invalid_app', async () => {
+    await expect(commandTarget('   ')).rejects.toMatchObject({
       code: 'invalid_app',
     })
-    await expect(resolveAppTarget('http://x', 'tok', '')).rejects.toMatchObject({
+    await expect(commandTarget('')).rejects.toMatchObject({
       code: 'invalid_app',
     })
   })
@@ -124,6 +128,35 @@ describe('named-environment app targets', () => {
     }
   }
 
+  it('uses the locally validated id once, even when registration is permitted', async () => {
+    await inApp(async () => {
+      const read = vi.spyOn(identity, 'readAppId')
+      const register = vi.spyOn(appRegistration, 'ensureAppRegistered')
+      try {
+        await expect(
+          commandTarget(undefined, { wranglerEnv: ' staging ', register: true }),
+        ).resolves.toEqual({ appId: stagingId, wranglerEnv: 'staging', token: 'tok' })
+        expect(read).toHaveBeenCalledTimes(1)
+        expect(register).not.toHaveBeenCalled()
+      } finally {
+        read.mockRestore()
+        register.mockRestore()
+      }
+    })
+  })
+
+  it('never asks for credentials for invalid or ambiguous targets', async () => {
+    vi.mocked(auth.ensureToken).mockClear()
+    await expect(commandTarget(' ')).rejects.toMatchObject({ code: 'invalid_app' })
+    await expect(commandTarget(undefined, { wranglerEnv: ' ' })).rejects.toMatchObject({
+      code: 'invalid_env',
+    })
+    await expect(commandTarget(APP, { wranglerEnv: 'staging' })).rejects.toMatchObject({
+      code: 'ambiguous_target',
+    })
+    expect(auth.ensureToken).not.toHaveBeenCalled()
+  })
+
   it('preserves blank-vs-absent environment names', () => {
     expect(parseWranglerEnvArg(undefined)).toEqual({})
     expect(parseWranglerEnvArg('  staging  ')).toEqual({ wranglerEnv: 'staging' })
@@ -133,30 +166,28 @@ describe('named-environment app targets', () => {
   it('resolves the selected environment identity without network access', async () => {
     await inApp(async () => {
       await expect(
-        resolveAppTarget('https://deploy.test', 'token', undefined, {
+        commandTarget(undefined, {
           wranglerEnv: 'staging',
         }),
-      ).resolves.toBe(stagingId)
-      await expect(resolveAppTarget('https://deploy.test', 'token', undefined)).resolves.toBe(
-        topLevelId,
-      )
+      ).resolves.toMatchObject({ appId: stagingId, wranglerEnv: 'staging' })
+      await expect(commandTarget(undefined)).resolves.toMatchObject({ appId: topLevelId })
     })
   })
 
   it('refuses missing environments instead of falling back to the top-level app', async () => {
     await inApp(async () => {
-      await expect(
-        resolveAppTarget('https://deploy.test', 'token', undefined, { wranglerEnv: 'preview' }),
-      ).rejects.toMatchObject({ code: 'no_app_id_for_env' })
+      await expect(commandTarget(undefined, { wranglerEnv: 'preview' })).rejects.toMatchObject({
+        code: 'no_app_id_for_env',
+      })
     })
   })
 
   it('refuses --app with --env and a blank --env before authentication', async () => {
     await inApp(() => {
-      expect(
-        thrownCode(() => assertAppTargetResolvable(topLevelId, { wranglerEnv: 'staging' })),
-      ).toBe('ambiguous_target')
-      expect(thrownCode(() => assertAppTargetResolvable(undefined, { wranglerEnv: '  ' }))).toBe(
+      expect(thrownCode(() => prepareAppTarget(topLevelId, { wranglerEnv: 'staging' }))).toBe(
+        'ambiguous_target',
+      )
+      expect(thrownCode(() => prepareAppTarget(undefined, { wranglerEnv: '  ' }))).toBe(
         'invalid_env',
       )
     })
@@ -183,7 +214,7 @@ describe('"which app?" — one failure per state', () => {
     await inDir(null, () => {
       let thrown: unknown
       try {
-        assertAppTargetResolvable(undefined)
+        prepareAppTarget(undefined)
       } catch (e) {
         thrown = e
       }
@@ -199,18 +230,16 @@ describe('"which app?" — one failure per state', () => {
     // ownership verb must never consume a quota slot as a resolve side
     // effect, so the default keeps the `app_not_initialized` refusal.
     await inDir('name = "my-app"\n[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n', async () => {
-      expect(thrownCode(() => assertAppTargetResolvable(undefined))).toBe('app_not_initialized')
-      await expect(resolveAppTarget('https://deploy.test', 'tok', undefined)).rejects.toMatchObject(
-        { code: 'app_not_initialized' },
-      )
-      expect(() => assertAppTargetResolvable(undefined, { register: true })).not.toThrow()
+      expect(thrownCode(() => prepareAppTarget(undefined))).toBe('app_not_initialized')
+      await expect(commandTarget(undefined)).rejects.toMatchObject({ code: 'app_not_initialized' })
+      expect(() => prepareAppTarget(undefined, { register: true })).not.toThrow()
       const ensure = vi
         .spyOn(appRegistration, 'ensureAppRegistered')
         .mockResolvedValue({ appId: APP, minted: true, committedScaffold: false })
       try {
-        await expect(
-          resolveAppTarget('https://deploy.test', 'tok', undefined, { register: true }),
-        ).resolves.toBe(APP)
+        await expect(commandTarget(undefined, { register: true })).resolves.toMatchObject({
+          appId: APP,
+        })
         expect(ensure).toHaveBeenCalledWith(process.cwd(), 'tok', undefined)
       } finally {
         ensure.mockRestore()
@@ -221,17 +250,15 @@ describe('"which app?" — one failure per state', () => {
     // DeepSpace app — minting would rewrite a stranger's Workers config — so
     // it refuses even for a registering verb.
     await inDir('name = "my-app"\n', () => {
-      expect(
-        thrownCode(() => assertAppTargetResolvable(undefined, { register: true })),
-      ).toBe('app_not_initialized')
+      expect(thrownCode(() => prepareAppTarget(undefined, { register: true }))).toBe(
+        'app_not_initialized',
+      )
     })
     // And an --env name the config never declares must still refuse — a typo
     // must not silently mint a fresh app for it.
     await inDir('name = "my-app"\n', () => {
       expect(
-        thrownCode(() =>
-          assertAppTargetResolvable(undefined, { wranglerEnv: 'staging', register: true }),
-        ),
+        thrownCode(() => prepareAppTarget(undefined, { wranglerEnv: 'staging', register: true })),
       ).toBe('no_app_id_for_env')
     })
   })
@@ -240,7 +267,7 @@ describe('"which app?" — one failure per state', () => {
     await inDir('name = "my-app"\n[vars]\nDEEPSPACE_APP_ID = "not-an-app-id"\n', async () => {
       let thrown: unknown
       try {
-        assertAppTargetResolvable(undefined)
+        prepareAppTarget(undefined)
       } catch (e) {
         thrown = e
       }
@@ -251,7 +278,7 @@ describe('"which app?" — one failure per state', () => {
       // No `app init` action: that is what mints a fresh id over the top of
       // this one and orphans the app the directory belonged to.
       expect((thrown as { action?: unknown }).action).toBeUndefined()
-      await expect(resolveAppTarget('https://deploy.test', 'token', undefined)).rejects.toMatchObject({
+      await expect(commandTarget(undefined)).rejects.toMatchObject({
         code: 'invalid_app_id',
       })
     })
@@ -259,8 +286,8 @@ describe('"which app?" — one failure per state', () => {
 
   it('a valid id resolves', async () => {
     await inDir(`name = "my-app"\n[vars]\nDEEPSPACE_APP_ID = "${validId}"\n`, async () => {
-      expect(() => assertAppTargetResolvable(undefined)).not.toThrow()
-      await expect(resolveAppTarget('https://deploy.test', 'token', undefined)).resolves.toBe(validId)
+      expect(() => prepareAppTarget(undefined)).not.toThrow()
+      await expect(commandTarget(undefined)).resolves.toMatchObject({ appId: validId })
     })
   })
 })
@@ -340,8 +367,7 @@ describe('resolveAppSelector', () => {
 })
 
 describe('committed-placeholder healing (placeholder_committed)', () => {
-  const git = (cwd: string, args: string[]) =>
-    execFileSync('git', args, { cwd, stdio: 'ignore' })
+  const git = (cwd: string, args: string[]) => execFileSync('git', args, { cwd, stdio: 'ignore' })
 
   /** A git repo whose wrangler.toml `content` is COMMITTED. */
   const committedRepo = (content: string): string => {
@@ -391,7 +417,10 @@ describe('committed-placeholder healing (placeholder_committed)', () => {
 
   it('an UNCOMMITTED placeholder (fresh scaffold, unborn HEAD) still heals', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ds-placeholder-'))
-    writeFileSync(join(dir, 'wrangler.toml'), 'name = "a"\n[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
+    writeFileSync(
+      join(dir, 'wrangler.toml'),
+      'name = "a"\n[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n',
+    )
     git(dir, ['init', '-q', '-b', 'main'])
     try {
       expect(appRegistration.healBlocker(dir)).toBeNull()

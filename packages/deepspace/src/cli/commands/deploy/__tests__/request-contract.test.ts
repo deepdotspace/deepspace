@@ -8,7 +8,14 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { commitRefusal, deployForm, formatDeployWorkerError, requireDeployCapabilities, type DeployCommitOptions } from '../request'
+import {
+  commitRefusal,
+  deployForm,
+  formatDeployWorkerError,
+  requireDeployCapabilities,
+  requireWorkerModulesCapability,
+  type DeployCommitOptions,
+} from '../request'
 import { secretsConfigCreateAction } from '../secrets'
 import { unavailableDoGuardRefusal } from '../../rollback'
 import type { DeployOutput } from '../output'
@@ -135,13 +142,22 @@ describe('requireDeployCapabilities', () => {
     )
   }
 
-  it('passes when the server advertises both required capabilities', async () => {
+  it('checks the built module count against the original health response', async () => {
     stubHealth({
       capabilities: { assetTransport: 'content-addressed-v1', secretsSource: 'store-read-v1' },
     })
-    await expect(
-      requireDeployCapabilities('https://deploy.test', null, fakeOutput()),
-    ).resolves.toBeUndefined()
+    const gate = { deployUrl: 'https://deploy.test', spinner: null, output: fakeOutput() }
+    const capabilities = await requireDeployCapabilities(gate.deployUrl, gate.spinner, gate.output)
+    const { bundle } = commitOptions()
+    expect(() => requireWorkerModulesCapability(gate, capabilities, bundle)).not.toThrow()
+    bundle.worker.modules.push({ name: 'other.js', content: 'export const value = 1' })
+    expect(() => requireWorkerModulesCapability(gate, capabilities, bundle)).toThrow(
+      'worker_module_transport_unsupported',
+    )
+    expect(() =>
+      requireWorkerModulesCapability(gate, { ...capabilities, workerModules: 'multipart-v1' }, bundle),
+    ).not.toThrow()
+    expect(fetch).toHaveBeenCalledOnce()
   })
 
   it('the probe is retried and bounded — one 503 blip is not a refusal', async () => {

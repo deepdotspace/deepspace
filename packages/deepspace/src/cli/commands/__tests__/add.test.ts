@@ -1021,3 +1021,112 @@ describe('mobile feature assembly', () => {
     }
   })
 })
+
+describe('feature registry repairs', () => {
+  it.each([
+    ['tasks', 'src/schemas.ts', 'challengesSchema', './schemas/tasks-schema', 'challengesSchema,'],
+    [
+      'testing',
+      'src/actions/index.ts',
+      'cpuBurnAction',
+      './cpu-burn',
+      "'cpu-burn': cpuBurnAction,",
+    ],
+    [
+      'messaging',
+      'src/schemas.ts',
+      'messagingSchemas',
+      './schemas/messaging-schema',
+      '...messagingSchemas,',
+    ],
+  ])(
+    'repairs an import without registration and stays idempotent for %s',
+    (feature, file, name, from, entry) => {
+      const { dir, cleanup } = makeApp()
+      try {
+        const path = join(dir, file)
+        const line = `import { ${name} } from '${from}'`
+        writeFileSync(path, `${line}\n// ${entry}\n` + readFileSync(path, 'utf8'))
+        expect(installInto(dir, [feature]).status).toBe(0)
+        const repaired = readFileSync(path, 'utf8')
+        expect(repaired.split(line)).toHaveLength(2)
+        expect(repaired).toContain(`\n  ${entry}`)
+        expect(installInto(dir, [feature]).status).toBe(0)
+        expect(readFileSync(path, 'utf8')).toBe(repaired)
+      } finally {
+        cleanup()
+      }
+    },
+  )
+
+  it('keeps a schema registered through an aliased import without duplicating it', () => {
+    const { dir, cleanup } = makeApp()
+    try {
+      const path = join(dir, 'src/schemas.ts')
+      expect(installInto(dir, ['tasks']).status).toBe(0)
+      const renamed = readFileSync(path, 'utf8')
+        .replace('import { challengesSchema }', 'import { challengesSchema as tasks }')
+        .replace('  challengesSchema,', '  tasks,')
+      writeFileSync(path, renamed)
+      expect(installInto(dir, ['tasks']).status).toBe(0)
+      expect(readFileSync(path, 'utf8')).toBe(renamed)
+      writeFileSync(path, renamed.replace('  tasks,\n', ''))
+      expect(installInto(dir, ['tasks']).status).toBe(0)
+      expect(readFileSync(path, 'utf8')).toBe(renamed)
+    } finally {
+      cleanup()
+    }
+  })
+
+  it.each([
+    "import type { challengesSchema } from './schemas/tasks-schema'",
+    "import { type Other as challengesSchema } from './other'",
+    "import { type /* keep */ challengesSchema } from './schemas/tasks-schema'",
+  ])('does not insert a second binding on top of an existing type-only import %s', (line) => {
+    const { dir, cleanup } = makeApp()
+    try {
+      const path = join(dir, 'src/schemas.ts')
+      const source = line + '\n' + readFileSync(path, 'utf8')
+      writeFileSync(path, source)
+      expect(installInto(dir, ['tasks']).outcome).toMatchObject({
+        code: 'manual_integration_required',
+      })
+      expect(readFileSync(path, 'utf8')).toBe(source)
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('restores a missing import without duplicating the schema entry', () => {
+    const { dir, cleanup } = makeApp()
+    try {
+      const path = join(dir, 'src/schemas.ts')
+      expect(installInto(dir, ['tasks']).status).toBe(0)
+      const complete = readFileSync(path, 'utf8')
+      const line = "import { challengesSchema } from './schemas/tasks-schema'"
+      writeFileSync(path, complete.replace(line + '\n\n', ''))
+      expect(installInto(dir, ['tasks']).status).toBe(0)
+      expect(readFileSync(path, 'utf8')).toBe(complete)
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('keeps a conflicting action registration and asks for manual integration', () => {
+    const { dir, cleanup } = makeApp()
+    try {
+      const path = join(dir, 'src/actions/index.ts')
+      const original = readFileSync(path, 'utf8').replace('= {}', "= { 'cpu-burn': myAction }")
+      writeFileSync(path, original)
+      expect(installInto(dir, ['testing']).outcome).toMatchObject({
+        ok: false,
+        code: 'manual_integration_required',
+      })
+      const current = readFileSync(path, 'utf8')
+      expect(current).toContain("'cpu-burn': myAction")
+      expect(current).not.toContain('cpuBurnAction')
+    } finally {
+      cleanup()
+    }
+  })
+})

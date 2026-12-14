@@ -13,22 +13,10 @@
  * the slug, and the exit codes come from there, not from this file.
  */
 
-import { ensureToken, loginAction } from '../auth'
+import { ensureToken, sessionClaims } from '../auth'
 import { DASHBOARD_URL } from '../env'
-import { decodeJwtPayload } from '../../shared/jwt'
-import { defineDeepspaceCommand, Refusal } from '../lib/command'
+import { defineDeepspaceCommand } from '../lib/command'
 import { readAgentCredential } from '../agent-credentials'
-
-interface JwtPayload {
-  sub?: string
-  name?: string
-  email?: string
-  image?: string | null
-  iss?: string
-  iat?: number
-  exp?: number
-  agentAccount?: boolean
-}
 
 export default defineDeepspaceCommand({
   meta: { name: 'whoami', description: 'Show the currently logged-in user' },
@@ -37,20 +25,7 @@ export default defineDeepspaceCommand({
     // `not_authenticated` refusal with the login action, and the session
     // exchange codes an unreachable auth server as `network_error` — so a
     // retry is never mistaken for a re-login, with no local classifier.
-    const jwt = await ensureToken()
-
-    let payload: JwtPayload
-    try {
-      payload = decodeJwtPayload<JwtPayload>(jwt)
-    } catch {
-      throw new Refusal(
-        'Malformed session token. Run `deepspace auth login` again.',
-        'not_authenticated',
-        {
-          action: loginAction(),
-        },
-      )
-    }
+    const payload = sessionClaims(await ensureToken())
 
     const isTestAccount = !!payload.email?.endsWith('@deepspace.test')
     const accountType: 'agent' | 'developer' | 'test-account' | 'unknown' =

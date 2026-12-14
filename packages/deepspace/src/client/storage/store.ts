@@ -1,11 +1,12 @@
 /**
  * RecordStore
  *
- * Manages query subscriptions with version-tracked caching.
+ * Manages query subscriptions and their snapshots.
  * Uses external store pattern for React integration.
  */
 
-import type { RecordData } from './types'
+import { MSG } from '../../shared/protocol/constants'
+import type { RecordData, Query } from './types'
 
 /**
  * Immutable snapshot handed to `useSyncExternalStore`. A new object is minted
@@ -15,16 +16,23 @@ import type { RecordData } from './types'
  * first result (records reference unchanged) never propagates and the UI is
  * stuck in "loading" forever.
  */
-export interface QuerySnapshot {
+export interface QuerySnapshot<T = unknown> {
   status: 'loading' | 'ready' | 'error'
-  records: RecordData[]
+  records: RecordData<T>[]
   error?: string
 }
 
 interface QueryState {
-  version: number // Incremented on every change
-  snapshot: QuerySnapshot // Stable reference until any field changes
+  subscribers: number
+  subscriptionId: string
+  snapshot: QuerySnapshot
+  queryKey: string
+  query: Query
+  windowed: boolean
+  refresh: 'idle' | 'pending' | 'dirty'
 }
+
+type Send = (message: { type: string; payload: unknown }) => void
 
 // Stable empty array - never changes reference
 const EMPTY_RECORDS: RecordData[] = []
@@ -32,22 +40,54 @@ const EMPTY_RECORDS: RecordData[] = []
 const EMPTY_SNAPSHOT: QuerySnapshot = { status: 'loading', records: EMPTY_RECORDS }
 
 export class RecordStore {
+  // The key used by React and the ID echoed by the server index the same state.
   private queries = new Map<string, QueryState>()
+  private byId = new Map<string, QueryState>()
   private listeners = new Map<string, Set<() => void>>()
-  /** Reference count for each query - only send SUBSCRIBE on first, UNSUBSCRIBE on last */
-  private refCounts = new Map<string, number>()
-  /** Track the single subscriptionId per queryKey (for deduplication) */
-  private activeSubscriptions = new Map<string, string>()
+  private nextId = 0
 
-  subscribe(queryKey: string, listener: () => void): () => void {
+  get subscriptions(): IterableIterator<QueryState> {
+    return this.byId.values()
+  }
+
+  registerSubscription = (subscriptionId: string, queryKey: string): QueryState => {
+    let entry = this.queries.get(queryKey)
+    if (!entry) {
+      const query: Query = JSON.parse(queryKey)
+      entry = {
+        queryKey,
+        query,
+        subscriptionId,
+        windowed: query.orderBy !== undefined || query.limit !== undefined,
+        refresh: 'idle',
+        subscribers: 0,
+        snapshot: EMPTY_SNAPSHOT,
+      }
+      this.queries.set(queryKey, entry)
+    } else {
+      this.byId.delete(entry.subscriptionId)
+      entry.subscriptionId = subscriptionId
+      entry.refresh = 'idle'
+    }
+    this.byId.set(subscriptionId, entry)
+    return entry
+  }
+
+  unregisterSubscription = (id: string): void => {
+    const entry = this.byId.get(id)
+    if (entry && entry.subscribers <= 0) this.queries.delete(entry.queryKey)
+    this.byId.delete(id)
+  }
+
+  subscribe(queryKey: string, listener: () => void, send?: Send): () => void {
     const set = this.listeners.get(queryKey) ?? new Set()
     set.add(listener)
     this.listeners.set(queryKey, set)
+    if (send) this.initQuery(queryKey, send)
     return () => {
       set.delete(listener)
-      if (set.size === 0) {
-        this.listeners.delete(queryKey)
-      }
+      if (set.size === 0) this.listeners.delete(queryKey)
+      if (send) this.releaseQuery(queryKey, send)
     }
   }
 
@@ -60,60 +100,64 @@ export class RecordStore {
     return this.queries.get(queryKey)?.snapshot ?? EMPTY_SNAPSHOT
   }
 
-  /**
-   * Initialize a query subscription.
-   * Returns true if this is the FIRST subscriber (should send SUBSCRIBE).
-   */
-  initQuery(queryKey: string): boolean {
-    const prevCount = this.refCounts.get(queryKey) ?? 0
-    this.refCounts.set(queryKey, prevCount + 1)
-
-    if (!this.queries.has(queryKey)) {
-      this.queries.set(queryKey, {
-        version: 0,
-        snapshot: { status: 'loading', records: EMPTY_RECORDS },
-      })
+  /** While a page is in flight, any number of changes need just one follow-up. */
+  requestPage(subscriptionId: string, send: Send): void {
+    const entry = this.byId.get(subscriptionId)
+    if (!entry) return
+    if (entry.refresh !== 'idle') {
+      entry.refresh = 'dirty'
+      return
     }
-
-    // Return true if this is the first subscriber
-    return prevCount === 0
+    const { query } = entry
+    if (entry.windowed) entry.refresh = 'pending'
+    send({ type: MSG.SUBSCRIBE, payload: { subscriptionId, query } })
   }
 
-  /**
-   * Release a query subscription.
-   * Returns true if this was the LAST subscriber (should send UNSUBSCRIBE).
-   */
-  releaseQuery(queryKey: string): boolean {
-    const count = (this.refCounts.get(queryKey) ?? 1) - 1
-
-    if (count <= 0) {
-      this.refCounts.delete(queryKey)
-      this.activeSubscriptions.delete(queryKey)
-      return true // Last subscriber
-    }
-
-    this.refCounts.set(queryKey, count)
-    return false // Still has subscribers
+  finishPage(subscriptionId: string, send: Send): string | undefined {
+    const entry = this.byId.get(subscriptionId)
+    if (!entry) return
+    const dirty = entry.refresh === 'dirty'
+    entry.refresh = 'idle'
+    if (dirty) this.requestPage(subscriptionId, send)
+    return entry.queryKey
   }
 
-  /** Store the subscriptionId for a queryKey (for routing server responses) */
+  /** IDs belong to a query lifetime, not to the component that first requested it. */
+  initQuery(queryKey: string, send?: Send): boolean {
+    const active = this.queries.get(queryKey)
+    if (active) {
+      active.subscribers++
+      return false
+    }
+    const id = `sub-${++this.nextId}`
+    this.registerSubscription(id, queryKey).subscribers = 1
+    if (send) this.requestPage(id, send)
+    return true
+  }
+
+  releaseQuery(queryKey: string, send?: Send): boolean {
+    const active = this.queries.get(queryKey)
+    if (!active) return true
+    if (--active.subscribers > 0) return false
+    const { subscriptionId } = active
+    this.byId.delete(subscriptionId)
+    this.queries.delete(queryKey)
+    send?.({ type: MSG.UNSUBSCRIBE, payload: { subscriptionId } })
+    return true
+  }
+
   setSubscriptionId(queryKey: string, subscriptionId: string): void {
-    this.activeSubscriptions.set(queryKey, subscriptionId)
+    this.registerSubscription(subscriptionId, queryKey)
   }
 
-  /** Get the subscriptionId for a queryKey */
   getSubscriptionId(queryKey: string): string | undefined {
-    return this.activeSubscriptions.get(queryKey)
+    return this.queries.get(queryKey)?.subscriptionId
   }
 
-  /**
-   * Replace the state for a query with a fresh snapshot and bump the version,
-   * then notify listeners. Single write-path so every mutator mints a new
-   * snapshot reference (which is what drives `useSyncExternalStore` re-renders).
-   */
   private commit(queryKey: string, snapshot: QuerySnapshot): void {
-    const version = (this.queries.get(queryKey)?.version ?? 0) + 1
-    this.queries.set(queryKey, { version, snapshot })
+    const active = this.queries.get(queryKey)
+    if (!active) return
+    active.snapshot = snapshot
     this.notify(queryKey)
   }
 
@@ -185,6 +229,8 @@ export class RecordStore {
 
   // Cleanup when query is no longer needed
   removeQuery(queryKey: string): void {
+    const id = this.getSubscriptionId(queryKey)
+    if (id) this.unregisterSubscription(id)
     this.queries.delete(queryKey)
     this.listeners.delete(queryKey)
   }

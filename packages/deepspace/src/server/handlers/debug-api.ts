@@ -2,11 +2,11 @@
  * HTTP Debug API handlers for RecordRoom
  */
 
+import { resolveColumn } from '../../shared/record-columns'
 import * as Y from 'yjs'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
 import type { Query, YjsDocKey } from '../../shared/types'
 import {
-  resolveColumn,
   buildTableSelect,
   rowToData,
   collectionTableName,

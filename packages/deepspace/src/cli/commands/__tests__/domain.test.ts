@@ -1,14 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import domain from '../domain'
 import * as auth from '../../auth'
-import * as target from '../../lib/app-target'
 import * as api from '../../lib/api'
 const APP = 'app_0000000000000000000000HPK1'
 let stdout: string[]
 beforeEach(() => {
   stdout = []
   vi.spyOn(auth, 'ensureToken').mockResolvedValue('token')
-  vi.spyOn(target, 'resolveAppTarget').mockResolvedValue(APP)
   vi.spyOn(console, 'log').mockImplementation((value) => {
     stdout.push(String(value))
   })
@@ -33,7 +31,7 @@ describe('external domain commands', () => {
       .mockResolvedValue({
         domain: { domain: 'example.net', appId: APP, status: 'pending_dns', dnsRecords: [] },
       })
-    const output = await run('attach', { external: true })
+    const output = await run('attach', { app: APP, external: true })
     expect(spy).toHaveBeenCalledTimes(1)
     expect(spy.mock.calls[0][2]).toBe('/api/domains/external')
     expect(JSON.parse(spy.mock.calls[0][3]!.body as string)).toEqual({
@@ -58,7 +56,7 @@ describe('external domain commands', () => {
     vi.spyOn(api, 'apiFetch').mockResolvedValue({
       domain: { domain: 'example.net', appId: APP, status: 'pending_tls', dnsRecords },
     })
-    expect(await run('verify', {})).toMatchObject({
+    expect(await run('verify', { app: APP })).toMatchObject({
       ok: true,
       status: 'pending_tls',
       dnsRecords,
@@ -69,7 +67,7 @@ describe('external domain commands', () => {
     vi.spyOn(api, 'apiFetch').mockResolvedValue({
       domain: { domain: 'example.net', appId: APP, status: 'active' },
     })
-    const output = await run('verify', {})
+    const output = await run('verify', { app: APP })
     expect(output.status).toBe('active')
     expect(output.action).toBeUndefined()
   })
@@ -82,7 +80,7 @@ describe('external domain commands', () => {
         ],
       })
       .mockResolvedValueOnce({ success: true, appId: APP })
-    expect(await run('attach', {})).toMatchObject({ ok: true, domain: 'example.net', appId: APP })
+    expect(await run('attach', { app: APP })).toMatchObject({ ok: true, domain: 'example.net', appId: APP })
     expect(spy.mock.calls[1][2]).toBe('/api/domains/purchase-id/reattach')
   })
   it('never offers to change renewal for an external registrar', async () => {

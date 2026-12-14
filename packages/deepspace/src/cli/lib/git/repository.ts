@@ -13,6 +13,25 @@ export function isPlausibleBranchName(name: string): boolean {
   return !/(\.\.|\/\/|@\{|[\x00-\x20\x7f~^:?*[\\])/.test(name)
 }
 
+/** An explicit blank must never silently select the current branch. */
+export function syncBranch(cwd: string, raw: string | undefined, verb: 'push' | 'pull'): string {
+  // Pull has historically diagnosed malformed input even in an unsyncable checkout.
+  function checkCheckout() {
+    assertSyncableRepo(cwd)
+    assertNoOperationInProgress(cwd)
+  }
+  if (verb === 'push') checkCheckout()
+  const name = raw?.trim()
+  if (name === '') throw new InputError('--branch was given an empty branch name.', 'invalid_branch')
+  if (name && !isPlausibleBranchName(name)) {
+    throw new InputError(`--branch "${name}" is not a valid git branch name.`, 'invalid_branch')
+  }
+  if (verb === 'pull') checkCheckout()
+  const branch = name ?? currentBranch(cwd)
+  if (!branch) throw new InputError(`HEAD is detached — pass --branch <name> to choose what to ${verb}.`, 'detached_head')
+  return branch
+}
+
 /** Require a full, SHA-1 Git repository supported by the cloud repo protocol. */
 export function assertSyncableRepo(cwd: string): void {
   const inside = runGit(cwd, ['rev-parse', '--is-inside-work-tree'], { allowFail: true })

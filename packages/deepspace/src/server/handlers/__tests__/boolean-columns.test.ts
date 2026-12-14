@@ -8,11 +8,14 @@
  * unchanged-value checks that compare a caller's value with the stored row.
  */
 
+import { resolveColumn } from '../../../shared/record-columns'
+import { recordMatchesWhere } from '../../../client/storage/record-matching'
+import { subscriptionChange } from '../../../client/storage/record-socket'
 import Database from 'better-sqlite3'
 import { describe, expect, it } from 'vitest'
 import type { CollectionSchema } from '../../../shared/types'
 import { getRecord, putRecord, type RecordContext } from '../records'
-import { executeQuery, recordMatchesSubscription } from '../subscriptions'
+import { executeQuery } from '../subscriptions'
 import { ensureCollectionTable } from '../../rooms/collection-table-migration'
 import { SchemaRegistry, noopPermissionContext } from '../../schemas/registry'
 
@@ -100,10 +103,9 @@ describe('boolean columns', () => {
     const off = executeQuery(ctx, { collection: 'skills', where: { enabled: false } }, { userId: 'u', role: 'admin', rbac: true })
     expect(off.map((r) => r.recordId)).toEqual(['off'])
 
-    const live = getRecord(ctx.sql, 'skills', 'on', skills)!
-    const record = { recordId: 'on', data: live.data, createdBy: live.createdBy }
+    const record = { recordId: 'on', ...getRecord(ctx.sql, 'skills', 'on', skills)! }
     const matches = (value: unknown) =>
-      recordMatchesSubscription({ collection: 'skills', record: record }, { collection: 'skills', where: { enabled: value } }, { userId: 'u', role: 'admin' }, skills, noopPermissionContext)
+      recordMatchesWhere(record, { enabled: value }, skills.columns.map(resolveColumn))
     expect(matches(true)).toBe(true)
     expect(matches(1)).toBe(true)
     expect(matches(false)).toBe(false)
@@ -156,4 +158,44 @@ describe('boolean columns', () => {
     putRecord(ctx, { userId: 'u', role: 'admin', rbac: true }, { collection: 'tasks', recordId: 't', data: { done: false } })
     expect(getRecord(ctx.sql, 'tasks', 't', tasks)!.data.touchedAt).not.toBe('marker')
   })
+})
+
+describe('SQL and live filter parity', () => {
+  for (const where of [{ enabled: '1' }, { title: 1 }, { details: { priority: 2 } }]) {
+    it(
+      'keeps the initial result when only an unrelated field changes ' + JSON.stringify(where),
+      () => {
+        const schema: CollectionSchema = {
+          ...skills,
+          columns: [
+            ...skills.columns,
+            { name: 'details', storage: 'text', interpretation: { kind: 'json' } },
+          ],
+        }
+        const ctx = makeContext([schema])
+        const caller = { userId: 'u', role: 'admin', rbac: true }
+        const data = { title: '1', enabled: true, details: { priority: 2 } }
+        const write = (pinned: boolean) =>
+          putRecord(ctx, caller, {
+            collection: 'skills',
+            recordId: 'one',
+            data: { ...data, pinned },
+          })
+        expect(write(false).success).toBe(true)
+        const query = { collection: 'skills', where }
+        expect(executeQuery(ctx, query, caller)).toHaveLength(1)
+        expect(write(true).success).toBe(true)
+        const rows = executeQuery(ctx, query, caller)
+        expect(rows).toHaveLength(1)
+        const record = JSON.parse(JSON.stringify(rows[0]))
+        expect(
+          subscriptionChange(
+            'update',
+            recordMatchesWhere(record, where, schema.columns.map(resolveColumn)),
+            true,
+          ),
+        ).toBe('update')
+      },
+    )
+  }
 })

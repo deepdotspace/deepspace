@@ -9,6 +9,7 @@ import React, {
   createContext,
   useContext,
   useEffect,
+  useLayoutEffect,
   useState,
   useCallback,
   useRef,
@@ -16,18 +17,11 @@ import React, {
   type ReactNode,
 } from 'react'
 import type { CollectionSchema } from '../../shared/types'
-import { useAuth, getAuthToken } from '../auth'
+import { useAuth, getAuthToken, clearAuthToken } from '../auth'
 import { isLocalDevHost } from '../debug'
 import { getAppAvailability } from '../platform/app-availability'
-import { RecordStore } from './store'
-import { ScopeRegistryProvider } from './ScopeRegistry'
-import type {
-  UserProfile,
-  RoomUser,
-  RoomConnectionState,
-  RecordProviderProps,
-  WriteError,
-} from './types'
+import { ScopeRegistryProvider, type ScopeEntry } from './ScopeRegistry'
+import type { UserProfile, RoomUser, RecordProviderProps, WriteError } from './types'
 
 type FetchUserProfile = () => Promise<UserProfile | null>
 
@@ -35,8 +29,7 @@ type FetchUserProfile = () => Promise<UserProfile | null>
 // RecordContext (per-scope connection state)
 // ============================================================================
 
-export interface RecordContextValue {
-  store: RecordStore
+export interface RecordContextValue extends ScopeEntry {
   roomId: string
   /** Collection names registered by this scope's schemas (used for scope resolution priority). */
   registeredCollections?: Set<string>
@@ -47,23 +40,10 @@ export interface RecordContextValue {
   allUsers: RoomUser[]
   /** True once the first MSG.USER_LIST response has been received. */
   usersLoaded: boolean
-  status: RoomConnectionState
-  ready: boolean
   /** Schemas discovered via MSG.LIST_SCHEMAS from the server. Available after ready. */
   discoveredSchemas?: CollectionSchema[]
   setUserRole: (userId: string, role: string) => void
   requestUserList: () => void
-  registerSubscription: (subscriptionId: string, queryKey: string) => void
-  unregisterSubscription: (subscriptionId: string) => void
-  sendMessage: (message: { type: string; payload: unknown }) => void
-  sendBinary: (data: Uint8Array) => void
-  onBinaryMessage: (handler: (data: ArrayBuffer) => void) => () => void
-  registerYjsJoinHandler: (docKey: string, handler: (canWrite: boolean) => void) => () => void
-  sendConfirmed: (
-    message: { type: string; payload: Record<string, unknown> },
-    timeoutMs?: number,
-    waitForReadyMs?: number,
-  ) => Promise<unknown>
 }
 
 export const RecordContext = createContext<RecordContextValue | null>(null)
@@ -108,6 +88,7 @@ export function useRecordAuth(): RecordAuthContextValue | null {
 
 interface RecordProviderStateProps {
   children: ReactNode
+  readerId: string | null
   fetchUser: FetchUserProfile
   allowAnonymous?: boolean
   getAuthToken?: () => Promise<string | null>
@@ -125,6 +106,7 @@ function keepsProfile(profile: UserProfile | null): boolean {
 
 function RecordProviderState({
   children,
+  readerId,
   fetchUser,
   allowAnonymous = false,
   getAuthToken: getAuthTokenProp,
@@ -132,6 +114,15 @@ function RecordProviderState({
 }: RecordProviderStateProps): React.ReactElement {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null)
   const [userProfileLoading, setUserProfileLoading] = useState(true)
+  // The session can switch directly between accounts without an intermediate
+  // signed-out render. Hide the previous profile before any child renders.
+  const [reader, setReader] = useState(readerId)
+  if (reader !== readerId) {
+    setReader(readerId)
+    setUserProfile(null)
+    setUserProfileLoading(true)
+  }
+  const currentReader = useRef(readerId)
 
   // Hold the latest app callback in a ref and expose a stable wrapper, so an
   // inline arrow prop doesn't churn authValue (and every RecordScope under
@@ -146,16 +137,17 @@ function RecordProviderState({
   const refetchUserProfile = useCallback(async () => {
     try {
       const profile = await fetchUser()
-      if (keepsProfile(profile)) setUserProfile(profile)
+      if (currentReader.current === readerId && keepsProfile(profile)) setUserProfile(profile)
     } catch (err) {
       console.error('[RecordProvider] Failed to refetch user profile:', err)
     }
-  }, [fetchUser])
+  }, [fetchUser, readerId])
 
   // Fetch user profile on mount and refresh periodically.
   // fetchUser returns null when not signed in — that's fine, no retry needed.
   useEffect(() => {
     let mounted = true
+    currentReader.current = readerId
     setUserProfileLoading(true)
     fetchUser()
       .then((profile) => {
@@ -182,7 +174,7 @@ function RecordProviderState({
       mounted = false
       clearInterval(interval)
     }
-  }, [fetchUser])
+  }, [fetchUser, readerId])
 
   const authValue: RecordAuthContextValue = useMemo(
     () => ({
@@ -313,7 +305,16 @@ export function RecordProvider({
   getAuthToken: getAuthTokenProp,
   onWriteError = defaultOnWriteError,
 }: RecordProviderProps): React.ReactElement {
-  const { isLoaded, isSignedIn } = useAuth()
+  const { isLoaded, isSignedIn, userId } = useAuth()
+
+  // A session can change in another tab. Invalidate the previous JWT before
+  // profile reads, even when signing out removes RecordProviderState entirely.
+  const previousReader = useRef(userId)
+  useLayoutEffect(() => {
+    if (previousReader.current === userId) return
+    previousReader.current = userId
+    clearAuthToken()
+  }, [userId])
 
   // Derive user profile from the JWT — no API call needed.
   // Returns null when not signed in (no error, no console spam).
@@ -371,6 +372,7 @@ export function RecordProvider({
   // wrapper, so its identity never reaches a dependency array.
   return (
     <RecordProviderState
+      readerId={userId}
       fetchUser={fetchUser}
       allowAnonymous={allowAnonymous}
       getAuthToken={getAuthTokenFn}

@@ -39,11 +39,10 @@ import {
   appFilePath,
   normalizeFilesBasePath,
   describeFilesFailure,
-  encodeKeyPath,
   oversizeMessage,
-  planUploadParts,
   type AppFileScope,
 } from '../../shared/app-files'
+import { uploadMultipart } from '../../shared/multipart-upload'
 
 // ============================================================================
 // Types
@@ -76,7 +75,8 @@ function oversize(bytes: number, limit = MAX_APP_FILE_BYTES): R2UploadResult | n
 }
 
 async function readUploadResult(response: Response): Promise<R2UploadResult> {
-  const text = await response.text()
+  // Preserve HTTP status for retry decisions even when the error body is lost.
+  const text = await response.text().catch(() => '')
   if (response.ok) {
     try {
       return JSON.parse(text) as R2UploadResult
@@ -281,27 +281,6 @@ function withUploadKey(params: string, key: string | undefined): string {
   return params ? `${params}&${pair}` : pair
 }
 
-interface MultipartSession {
-  uploadId: string
-  uploadKey: string
-  reservationId: string
-  partSize: number
-}
-
-/**
- * Upload a file too large for one request, as a sequence of parts.
- *
- * `Blob.slice` is a lazy view rather than a copy, so the range is materialized
- * only while it is being sent: peak memory is one part, not one file, and a
- * 1 GiB video never becomes 1 GiB of tab memory. Its exact size becomes the
- * Content-Length the server requires. Parts go one at a time: they must,
- * because R2 sizes non-final parts uniformly and a half-uploaded object must be
- * abandonable in one call.
- *
- * The server names the key and confirms the fixed part size. A mismatched
- * reply means the client and server speak different protocol versions, so it
- * is refused before any content moves.
- */
 async function uploadInParts(
   file: File | Blob,
   name: string,
@@ -312,91 +291,29 @@ async function uploadInParts(
   onProgress?: UploadProgress,
 ): Promise<R2UploadResult> {
   const headers = await authHeaders()
-  const json = { ...headers, 'Content-Type': 'application/json' }
-  const requestId = crypto.randomUUID()
-  const initBody = JSON.stringify({
-    requestId,
+  const { result } = await uploadMultipart({
+    file,
     name,
-    mimeType: file.type || 'application/octet-stream',
-    size: file.size,
-  })
-  // The caller-named key matters only at init: the server anchors it there
-  // and answers with the session's `uploadKey`, which is what parts carry.
-  const sendInit = (): Promise<Response> =>
-    fetch(`${basePath}/multipart?${withUploadKey(scopeParams, key)}`, {
-      method: 'POST',
-      headers: json,
-      body: initBody,
-    })
-  let initResponse = await sendInit().catch(() => null)
-  if (!initResponse || initResponse.status === 429 || initResponse.status >= 500) {
-    initResponse = await sendInit().catch(() => null)
-  }
-  if (!initResponse) {
-    return { success: false, error: 'The files service could not be reached.' }
-  }
-  if (!initResponse.ok) return await readUploadResult(initResponse)
-  const session = (await initResponse.json()) as MultipartSession
-  if (
-    !session.uploadId ||
-    !session.uploadKey ||
-    !session.reservationId ||
-    session.partSize !== UPLOAD_PART_BYTES
-  ) {
-    return {
-      success: false,
-      error: `The files service returned an unusable part size or multipart session (${session.partSize}).`,
-    }
-  }
-
-  const query =
-    `${scopeParams}&uploadKey=${encodeKeyPath(session.uploadKey)}` +
-    `&uploadId=${encodeURIComponent(session.uploadId)}` +
-    `&reservationId=${encodeURIComponent(session.reservationId)}`
-  const plan = planUploadParts(file.size)
-  const parts: Array<{ partNumber: number; etag: string }> = []
-  let assembled = false
-  try {
-    for (const part of plan) {
-      // The slice is rebuilt per attempt: a body is consumed once, so a retry
-      // needs its own.
-      const send = (): Promise<Response> =>
-        fetch(`${basePath}/multipart/part?${query}&partNumber=${part.partNumber}`, {
-          method: 'PUT',
-          headers,
-          body: file.slice(part.start, part.end),
-        })
-      let response = await send().catch(() => null)
-      // ONE retry, only for the answers the platform marks retryable —
-      // otherwise a transient on part 40 of 52 throws away everything already
-      // uploaded. Not a loop: a second failure is the answer.
-      if (!response || response.status === 429 || response.status >= 500) {
-        const retried = await send().catch(() => null)
-        if (retried) response = retried
+    requestId: crypto.randomUUID(),
+    initQuery: withUploadKey('', key),
+    onProgress,
+    invalidResponse: (message) => Object.assign(new Error(message), { status: 0 }),
+    async request(path, init) {
+      const url = basePath + path + (path.endsWith('?') ? '' : '&') + scopeParams
+      const response = await fetch(url, {
+        ...init,
+        headers: { ...headers, ...init.headers },
+      }).catch(() => {
+        throw Object.assign(new Error('The files service could not be reached.'), { status: 0 })
+      })
+      if (!response.ok) {
+        const { error } = await readUploadResult(response)
+        throw Object.assign(new Error(error), { status: response.status })
       }
-      if (!response) return { success: false, error: 'The files service could not be reached.' }
-      if (!response.ok) return await readUploadResult(response)
-      parts.push((await response.json()) as { partNumber: number; etag: string })
-      onProgress?.(part.end, file.size)
-    }
-    const completed = await fetch(`${basePath}/multipart/complete?${query}`, {
-      method: 'POST',
-      headers: json,
-      body: JSON.stringify({ parts }),
-    })
-    assembled = completed.ok
-    return await readUploadResult(completed)
-  } finally {
-    // Anything short of an assembled object leaves parts holding space in the
-    // customer's allocation. R2 would reap the session in 7 days; releasing it
-    // now is the difference between a retry loop that costs nothing and one
-    // that fills the app up.
-    if (!assembled) {
-      await fetch(`${basePath}/multipart?${query}`, { method: 'DELETE', headers }).catch(
-        () => undefined,
-      )
-    }
-  }
+      return response
+    },
+  })
+  return result
 }
 
 // ============================================================================

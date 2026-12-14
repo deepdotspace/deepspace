@@ -1,5 +1,15 @@
 # deepspace
 
+## 0.47.2
+
+### Patch Changes
+
+- Keep live queries and room connections in sync across filter, room and user changes. Coalesce page refreshes, resume jobs on the next alarm, recover interrupted multipart uploads, validate deploys before pushing and repair partial feature registrations.
+
+  Use the same app and secrets configuration for local development and tests. Reject blank environment names before startup. Isolate collaborative documents across readers. Show canvas edits to their authors and restore replaced shapes on undo. Reduce quota lookups during multipart uploads and check upload ownership when retrying cleanup.
+
+  Keep shared records and writes in their original rooms across navigation and account changes. Reject invalid deploy and secrets selectors before authentication. Preserve aliased feature imports and prevent late upload parts from renewing released reservations.
+
 ## 0.47.1
 
 ### Patch Changes

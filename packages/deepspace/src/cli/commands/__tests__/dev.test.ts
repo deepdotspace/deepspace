@@ -136,7 +136,7 @@ describe('app_not_found remedy is env-scoped', () => {
   })
 
   it('no caller re-builds its own app-init remedy', () => {
-    for (const file of ['../dev.ts', '../test.ts', '../secrets.ts', '../deploy/secrets.ts']) {
+    for (const file of ['../../lib/local-run.ts', '../dev.ts', '../test.ts', '../secrets.ts', '../deploy/secrets.ts']) {
       const source = readFileSync(fileURLToPath(new URL(file, import.meta.url)), 'utf8')
       expect(source, file).not.toMatch(/'app',\s*'init'/)
     }

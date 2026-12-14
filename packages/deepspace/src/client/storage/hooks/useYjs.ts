@@ -4,25 +4,19 @@
  * Real-time collaborative editing using Yjs.
  */
 
-import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import * as Y from 'yjs'
-import { useRecordContext } from '../context'
+import { useCollectionScope } from './useCollectionScope'
 import { debugLog } from '../../debug'
-import { MSG_YJS_SYNC, MSG_YJS_AWARENESS, MSG } from '@/shared/protocol/constants'
+import { getYjsDocKey } from '@/shared/protocol/yjs-doc-key'
+import { MSG } from '@/shared/protocol/constants'
+import { type Awareness, MSG_SYNC_UPDATE, syncFrame } from '@/shared/protocol/yjs'
 import {
-  MSG_SYNC_STEP1,
-  MSG_SYNC_STEP2,
-  MSG_SYNC_UPDATE,
-  Awareness,
-  type AwarenessOrigin,
-  createEncoder,
-  createDecoder,
-  toUint8Array,
-  writeVarUint,
-  writeVarUint8Array,
-  readVarUint,
-  readVarUint8Array,
-} from '@/shared/protocol/yjs'
+  receiveYjsFrame,
+  relayLocalAwareness,
+  useYjsDocument,
+  useYjsTextBinding,
+} from './useYjsDocument'
 
 // ============================================================================
 // useYjsField
@@ -57,132 +51,44 @@ export function useYjsField(
   recordId: string,
   fieldName: string,
 ): UseYjsFieldResult {
-  const { sendMessage, sendBinary, onBinaryMessage, registerYjsJoinHandler, ready } =
-    useRecordContext()
+  const { store, sendMessage, sendBinary, onBinaryMessage, registerYjsJoinHandler, ready } =
+    useCollectionScope(collection, 'useYjsField')
   const [synced, setSynced] = useState(false)
   const [canWrite, setCanWrite] = useState(false)
   const [updateCount, setUpdateCount] = useState(0)
   const canWriteRef = useRef(false)
-  const docKey = `${collection}:${recordId}:${fieldName}`
+  const docKey = getYjsDocKey(collection, recordId, fieldName)
 
-  const { doc, awareness } = useMemo(() => {
-    const nextDoc = new Y.Doc()
-    return { doc: nextDoc, awareness: new Awareness(nextDoc) }
-    // The wire-level field key is the Yjs document identity. Reusing either
-    // resource across keys can answer B's sync handshake with A's state.
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- docKey is the Yjs document identity
-  }, [docKey])
+  const { doc, awareness } = useYjsDocument(docKey, store)
 
-  useEffect(() => {
-    return () => {
-      awareness.destroy()
-      doc.destroy()
-    }
-  }, [awareness, doc])
-
-  useLayoutEffect(() => {
+  const [currentDoc, setCurrentDoc] = useState(doc)
+  if (currentDoc !== doc) {
+    setCurrentDoc(doc)
     setSynced(false)
     setCanWrite(false)
     setUpdateCount(0)
-    canWriteRef.current = false
-  }, [docKey])
+  }
 
-  // Keep ref in sync with state for use in callbacks
-  useEffect(() => {
-    canWriteRef.current = canWrite
-  }, [canWrite])
+  useLayoutEffect(() => {
+    canWriteRef.current = ready && canWrite
+  }, [ready, canWrite])
 
   // Handle join response from server
   useEffect(() => {
     return registerYjsJoinHandler(docKey, setCanWrite)
   }, [docKey, registerYjsJoinHandler])
 
-  // Handle incoming binary messages (sync + awareness)
   useEffect(() => {
-    const handleBinaryMessage = (data: ArrayBuffer) => {
-      const decoder = createDecoder(new Uint8Array(data))
-      const messageType = readVarUint(decoder)
+    return onBinaryMessage((data) => {
+      const result = receiveYjsFrame(awareness, data, docKey)
+      if (!result) return
+      if (result.response) sendBinary(result.response)
+      if (result.type !== 'update') setSynced(true)
+    })
+  }, [awareness, docKey, sendBinary, onBinaryMessage])
 
-      // Handle awareness messages
-      if (messageType === MSG_YJS_AWARENESS) {
-        const msgDocKey = new TextDecoder().decode(readVarUint8Array(decoder))
-        if (msgDocKey !== docKey) return
-        const payload = readVarUint8Array(decoder)
-        awareness.applyUpdate(payload)
-        return
-      }
-
-      if (messageType !== MSG_YJS_SYNC) return
-
-      const msgDocKey = new TextDecoder().decode(readVarUint8Array(decoder))
-      if (msgDocKey !== docKey) return
-
-      const syncType = readVarUint(decoder)
-      const payload = readVarUint8Array(decoder)
-
-      switch (syncType) {
-        case MSG_SYNC_STEP1: {
-          // Server sent state vector - respond with our diff
-          const ourDiff = Y.encodeStateAsUpdate(doc, payload)
-          const encoder = createEncoder()
-          writeVarUint(encoder, MSG_YJS_SYNC)
-          writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-          writeVarUint(encoder, MSG_SYNC_STEP2)
-          writeVarUint8Array(encoder, ourDiff)
-          sendBinary(toUint8Array(encoder))
-          setSynced(true)
-          break
-        }
-        case MSG_SYNC_STEP2: {
-          // Server sent full state diff
-          Y.applyUpdate(doc, payload, 'server')
-          setSynced(true)
-          break
-        }
-        case MSG_SYNC_UPDATE: {
-          // Server relayed update from another client
-          Y.applyUpdate(doc, payload, 'server')
-          break
-        }
-      }
-    }
-
-    return onBinaryMessage(handleBinaryMessage)
-  }, [doc, awareness, docKey, sendBinary, onBinaryMessage])
-
-  // Send local awareness changes to server
   useEffect(() => {
-    if (!ready) return
-
-    const handleAwarenessUpdate = (
-      {
-        added,
-        updated,
-        removed,
-      }: {
-        added: number[]
-        updated: number[]
-        removed: number[]
-      },
-      origin?: AwarenessOrigin,
-    ) => {
-      // Only our own changes go out: echoing remote updates (or peers that
-      // expired locally) back to the server multiplied awareness traffic.
-      if (origin === 'remote' || origin === 'timeout') return
-      const changedClients = added.concat(updated).concat(removed)
-      if (changedClients.length === 0) return
-
-      const encoder = createEncoder()
-      writeVarUint(encoder, MSG_YJS_AWARENESS)
-      writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-      writeVarUint8Array(encoder, awareness.encodeUpdate(changedClients))
-      sendBinary(toUint8Array(encoder))
-    }
-
-    awareness.on('update', handleAwarenessUpdate)
-    return () => {
-      awareness.off('update', handleAwarenessUpdate)
-    }
+    if (ready) return relayLocalAwareness(awareness, sendBinary, docKey)
   }, [awareness, docKey, sendBinary, ready])
 
   // Join channel when ready - re-join on reconnect
@@ -214,12 +120,7 @@ export function useYjsField(
       // Only send local updates when we have write permission
       if (origin === 'server' || !canWriteRef.current) return
 
-      const encoder = createEncoder()
-      writeVarUint(encoder, MSG_YJS_SYNC)
-      writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-      writeVarUint(encoder, MSG_SYNC_UPDATE)
-      writeVarUint8Array(encoder, update)
-      sendBinary(toUint8Array(encoder))
+      sendBinary(syncFrame(docKey, MSG_SYNC_UPDATE, update))
     }
 
     doc.on('update', handleUpdate)
@@ -229,7 +130,7 @@ export function useYjsField(
   }, [doc, docKey, sendBinary])
 
   // synced is only true when WebSocket is connected AND initial sync is complete
-  return { doc, awareness, synced: ready && synced, canWrite, updateCount }
+  return { doc, awareness, synced: ready && synced, canWrite: ready && canWrite, updateCount }
 }
 
 // ============================================================================
@@ -272,33 +173,10 @@ export function useYjsText(
   fieldName: string,
 ): UseYjsTextResult {
   const { doc, synced, canWrite, updateCount } = useYjsField(collection, recordId, fieldName)
-  const yText = useMemo(() => doc.getText(fieldName), [doc, fieldName])
-  const [textState, setTextState] = useState(() => ({ doc, value: '' }))
-  const text = textState.doc === doc ? textState.value : ''
-
+  const { text, setText, syncText } = useYjsTextBinding(doc, fieldName, canWrite)
   useEffect(() => {
-    if (!synced) return
-    const value = yText.toString()
-    setTextState((current) =>
-      current.doc === doc && current.value === value ? current : { doc, value },
-    )
-  }, [doc, yText, synced, updateCount])
-
-  const setText = useCallback(
-    (value: string) => {
-      setTextState((current) =>
-        current.doc === doc && current.value === value ? current : { doc, value },
-      )
-
-      if (canWrite) {
-        doc.transact(() => {
-          yText.delete(0, yText.length)
-          yText.insert(0, value)
-        })
-      }
-    },
-    [doc, yText, canWrite],
-  )
+    if (synced) syncText()
+  }, [syncText, synced, updateCount])
 
   return { text, setText, synced, canWrite }
 }

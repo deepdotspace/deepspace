@@ -48,7 +48,6 @@ import { ApiError } from '../../lib/api'
 import { executableAction } from '../../lib/output'
 import * as appContext from '../../lib/app-context'
 import * as authModule from '../../auth'
-import * as appTargetModule from '../../lib/app-target'
 import * as repoApiModule from '../../lib/repo-api'
 import * as vcRemoteModule from '../../lib/vc-remote'
 import * as vcPushModule from '../../lib/vc-push'
@@ -935,7 +934,6 @@ describe('workspace drop — the unread-tip guard', () => {
       view: { ...view, workspace: { ...view.workspace, status: 'dropped' } },
     })
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(vcRemoteModule, 'ensureSpaceRemote').mockReturnValue('https://example.invalid/repo')
     vi.spyOn(vcRemoteModule, 'runGitRemote').mockReturnValue({
       stdout: Buffer.alloc(0),
@@ -1039,7 +1037,6 @@ describe('workspace sync — a finished workspace routes to drop', () => {
     }
     vi.spyOn(appContext, 'findAppDir').mockReturnValue(repo)
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(vcRemoteModule, 'ensureSpaceRemote').mockReturnValue('https://example.invalid/repo')
     vi.spyOn(repoApiModule, 'repoApi').mockReturnValue({
       getWorkspace: vi.fn().mockResolvedValue({ view: landed }),
@@ -1066,7 +1063,6 @@ describe('workspace list — one API call, no local git work', () => {
     // The point of dropping the overlap report: list answers from the repo
     // API alone. A regression re-introducing git work here trips the spies.
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     const ensureSpaceRemote = vi
       .spyOn(vcRemoteModule, 'ensureSpaceRemote')
       .mockReturnValue('https://example.invalid/repo')
@@ -1116,7 +1112,6 @@ describe('workspace status — fetches a published tip it does not hold', () => 
     const absentTip = 'd'.repeat(40)
     vi.spyOn(appContext, 'findAppDir').mockReturnValue(repo)
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(vcRemoteModule, 'ensureSpaceRemote').mockReturnValue('https://example.invalid/repo')
     const runGitRemote = vi.spyOn(vcRemoteModule, 'runGitRemote').mockReturnValue({
       stdout: Buffer.alloc(0),

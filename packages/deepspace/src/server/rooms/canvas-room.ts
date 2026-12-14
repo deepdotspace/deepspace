@@ -15,36 +15,18 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import * as Y from 'yjs'
+import type { CanvasShape, Viewport } from '../../shared/types/rooms'
 import { BaseRoom, type UserAttachment } from './base-room'
+import { applyCanvasEdit, type CanvasEdit } from '../../shared/canvas'
+import { serverBuild, type ClientMessage } from '../../shared/protocol/messages'
 import { MSG } from '../../shared/protocol/constants'
-import { ROLES } from '../../shared/roles'
+import { isWriterRole } from '../../shared/roles'
 
 // ============================================================================
 // Types
 // ============================================================================
 
-export interface CanvasShape {
-  id: string
-  type: string
-  x: number
-  y: number
-  width: number
-  height: number
-  rotation?: number
-  props: Record<string, unknown>
-  createdBy: string
-  createdAt: string
-  updatedAt: string
-}
-
-export interface Viewport {
-  userId: string
-  x: number
-  y: number
-  width: number
-  height: number
-  zoom: number
-}
+export type { CanvasShape, Viewport } from '../../shared/types/rooms'
 
 interface CanvasAttachment extends UserAttachment {
   viewport: Viewport | null
@@ -66,10 +48,9 @@ const CANVAS_WRITE_TYPES: ReadonlySet<string> = new Set([
 ])
 
 interface UndoEntry {
-  type: 'add' | 'delete' | 'update'
   shapeId: string
-  before?: Record<string, unknown>
-  after?: Record<string, unknown>
+  before?: CanvasShape
+  after?: CanvasShape
 }
 
 // ============================================================================
@@ -80,8 +61,7 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
   private doc: Y.Doc | null = null
   private initialized = false
   private viewports: Map<string, Viewport> = new Map()
-  private undoStacks: Map<string, UndoEntry[]> = new Map()
-  private redoStacks: Map<string, UndoEntry[]> = new Map()
+  private history = new Map<string, { undo: UndoEntry[]; redo: UndoEntry[] }>()
 
   constructor(state: DurableObjectState, env: unknown) {
     super(state, env)
@@ -125,12 +105,23 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
     this.sql.exec(
       `INSERT INTO canvas_state (id, doc, updated_at) VALUES (1, ?, ?)
        ON CONFLICT(id) DO UPDATE SET doc = ?, updated_at = ?`,
-      state, now, state, now,
+      state,
+      now,
+      state,
+      now,
     )
   }
 
-  private getShapesMap(): Y.Map<Record<string, unknown>> {
-    return this.getDoc().getMap('shapes') as Y.Map<Record<string, unknown>>
+  private getShapesMap(): Y.Map<CanvasShape> {
+    return this.getDoc().getMap<CanvasShape>('shapes')
+  }
+
+  private snapshot() {
+    const shapes: CanvasShape[] = []
+    this.getShapesMap().forEach((shape, key) => {
+      shapes.push({ ...shape, id: shape.id ?? key })
+    })
+    return serverBuild.canvasShapes(shapes, Array.from(this.viewports.values()))
   }
 
   // --------------------------------------------------------------------------
@@ -145,8 +136,7 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
   protected onConnect(ws: WebSocket, user: UserAttachment): CanvasAttachment {
     this.ensureInitialized()
 
-    const role = (user.role as string | undefined) ?? ROLES.VIEWER
-    const canWrite = role === ROLES.MEMBER || role === ROLES.ADMIN
+    const canWrite = isWriterRole(user.role)
 
     const attachment: CanvasAttachment = {
       ...user,
@@ -159,15 +149,7 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
     // controls instead of bouncing every click off the server.
     this.sendTo(ws, { type: MSG.AUTH, payload: { canWrite } })
 
-    // Send current shapes
-    const shapes = this.getAllShapes()
-    this.sendTo(ws, {
-      type: MSG.CANVAS_SHAPES,
-      payload: {
-        shapes,
-        viewports: Array.from(this.viewports.values()),
-      },
-    })
+    this.sendTo(ws, this.snapshot())
 
     return attachment
   }
@@ -175,10 +157,10 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
   protected async onMessage(
     ws: WebSocket,
     user: UserAttachment,
-    message: { type: string; [key: string]: unknown }
+    message: { type: string; [key: string]: unknown },
   ): Promise<void> {
     this.ensureInitialized()
-    const { type, payload } = message as { type: string; payload: Record<string, unknown> }
+    const { type, payload } = message as ClientMessage
 
     // Viewers and unauthenticated anon connections can observe but not
     // mutate. Reject write attempts at the gate so a bug in any single
@@ -193,7 +175,7 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
 
     switch (type) {
       case MSG.CANVAS_ADD: {
-        const shape = payload as unknown as Partial<CanvasShape>
+        const shape = payload as Partial<CanvasShape>
         const id = shape.id ?? crypto.randomUUID()
         const now = new Date().toISOString()
 
@@ -211,89 +193,45 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
           updatedAt: now,
         }
 
-        this.getShapesMap().set(id, newShape as unknown as Record<string, unknown>)
-
-        this.pushUndo(user.userId, { type: 'add', shapeId: id, after: newShape as unknown as Record<string, unknown> })
-        this.clearRedo(user.userId)
-
-        this.broadcast({ type: MSG.CANVAS_ADD, payload: { shape: newShape } })
+        const shapes = this.getShapesMap()
+        const before = shapes.get(id)
+        shapes.set(id, newShape)
+        this.remember(user.userId, { shapeId: id, before, after: newShape })
+        this.broadcast(serverBuild.canvasAdd(newShape))
         break
       }
 
       case MSG.CANVAS_MOVE: {
-        const { shapeId, x, y } = payload as { shapeId: string; x: number; y: number }
-        const shapesMap = this.getShapesMap()
-        const existing = shapesMap.get(shapeId)
-        if (!existing) break
-
-        const before = { ...existing }
-        const updated = { ...existing, x, y, updatedAt: new Date().toISOString() }
-        shapesMap.set(shapeId, updated)
-
-        this.pushUndo(user.userId, { type: 'update', shapeId, before, after: updated })
-        this.clearRedo(user.userId)
-
-        this.broadcast({ type: MSG.CANVAS_MOVE, payload: { shapeId, x, y } }, ws)
+        const { shapeId, x, y } = payload
+        this.edit(user.userId, serverBuild.canvasMove(shapeId, x, y))
         break
       }
 
       case MSG.CANVAS_RESIZE: {
-        const { shapeId, width, height, x, y } = payload as { shapeId: string; width: number; height: number; x?: number; y?: number }
-        const shapesMap = this.getShapesMap()
-        const existing = shapesMap.get(shapeId)
-        if (!existing) break
-
-        const before = { ...existing }
-        const updated = { ...existing, width, height, updatedAt: new Date().toISOString() }
-        if (x !== undefined) (updated as Record<string, unknown>).x = x
-        if (y !== undefined) (updated as Record<string, unknown>).y = y
-        shapesMap.set(shapeId, updated)
-
-        this.pushUndo(user.userId, { type: 'update', shapeId, before, after: updated })
-        this.clearRedo(user.userId)
-
-        this.broadcast({ type: MSG.CANVAS_RESIZE, payload: { shapeId, width, height, x, y } }, ws)
-        break
-      }
-
-      case MSG.CANVAS_DELETE: {
-        const { shapeId } = payload as { shapeId: string }
-        const shapesMap = this.getShapesMap()
-        const existing = shapesMap.get(shapeId)
-        if (!existing) break
-
-        shapesMap.delete(shapeId)
-
-        this.pushUndo(user.userId, { type: 'delete', shapeId, before: existing })
-        this.clearRedo(user.userId)
-
-        this.broadcast({ type: MSG.CANVAS_DELETE, payload: { shapeId } })
+        const { shapeId, width, height, x, y } = payload
+        this.edit(user.userId, serverBuild.canvasResize(shapeId, width, height, x, y))
         break
       }
 
       case MSG.CANVAS_UPDATE: {
-        const { shapeId, props } = payload as { shapeId: string; props: Record<string, unknown> }
-        const shapesMap = this.getShapesMap()
-        const existing = shapesMap.get(shapeId)
-        if (!existing) break
+        const { shapeId, props } = payload
+        this.edit(user.userId, serverBuild.canvasUpdate(shapeId, props))
+        break
+      }
 
-        const before = { ...existing }
-        const updated = {
-          ...existing,
-          props: { ...(existing.props as Record<string, unknown> ?? {}), ...props },
-          updatedAt: new Date().toISOString(),
-        }
-        shapesMap.set(shapeId, updated)
-
-        this.pushUndo(user.userId, { type: 'update', shapeId, before, after: updated })
-        this.clearRedo(user.userId)
-
-        this.broadcast({ type: MSG.CANVAS_UPDATE, payload: { shapeId, props } }, ws)
+      case MSG.CANVAS_DELETE: {
+        const { shapeId } = payload
+        const shapes = this.getShapesMap()
+        const before = shapes.get(shapeId)
+        if (!before) break
+        shapes.delete(shapeId)
+        this.remember(user.userId, { shapeId, before })
+        this.broadcast(serverBuild.canvasDelete(shapeId))
         break
       }
 
       case MSG.CANVAS_VIEWPORT: {
-        const viewport = payload as unknown as Viewport
+        const viewport = payload as Viewport
         viewport.userId = user.userId
         this.viewports.set(user.userId, viewport)
         this.broadcast({ type: MSG.CANVAS_VIEWPORT, payload: { viewport } }, ws)
@@ -301,124 +239,65 @@ export class CanvasRoom<E = Record<string, unknown>> extends BaseRoom<E> {
       }
 
       case MSG.CANVAS_UNDO: {
-        this.handleUndo(user.userId)
+        this.restore(user.userId, 'undo')
         break
       }
 
       case MSG.CANVAS_REDO: {
-        this.handleRedo(user.userId)
+        this.restore(user.userId, 'redo')
         break
       }
 
       default:
-        this.sendTo(ws, { type: MSG.ERROR, payload: { error: `Unknown canvas message type: ${type}` } })
+        this.sendTo(ws, {
+          type: MSG.ERROR,
+          payload: { error: `Unknown canvas message type: ${type}` },
+        })
     }
   }
 
   protected onDisconnect(_ws: WebSocket, user: UserAttachment): void {
     this.viewports.delete(user.userId)
-    this.undoStacks.delete(user.userId)
-    this.redoStacks.delete(user.userId)
+    this.history.delete(user.userId)
     this.broadcast({ type: MSG.CANVAS_VIEWPORT, payload: { userId: user.userId, removed: true } })
   }
 
-  // --------------------------------------------------------------------------
-  // Undo / Redo
-  // --------------------------------------------------------------------------
-
-  private pushUndo(userId: string, entry: UndoEntry): void {
-    if (!this.undoStacks.has(userId)) this.undoStacks.set(userId, [])
-    const stack = this.undoStacks.get(userId)!
-    stack.push(entry)
-    if (stack.length > 100) stack.shift()
+  private edit(userId: string, edit: CanvasEdit): void {
+    const { shapeId } = edit.payload
+    const shapes = this.getShapesMap()
+    const before = shapes.get(shapeId)
+    if (!before) return
+    const after = applyCanvasEdit(before, edit)
+    after.updatedAt = new Date().toISOString()
+    shapes.set(shapeId, after)
+    this.remember(userId, { shapeId, before, after })
+    // useCanvas applies accepted edits from the room, including the author's own edits.
+    this.broadcast(edit)
   }
 
-  private clearRedo(userId: string): void {
-    this.redoStacks.set(userId, [])
+  private remember(userId: string, entry: UndoEntry): void {
+    const history = this.history.get(userId) ?? { undo: [], redo: [] }
+    history.undo.push(entry)
+    if (history.undo.length > 100) history.undo.shift()
+    history.redo.length = 0
+    this.history.set(userId, history)
   }
 
-  private handleUndo(userId: string): void {
-    const stack = this.undoStacks.get(userId)
-    if (!stack || stack.length === 0) return
-
-    const entry = stack.pop()!
-    const shapesMap = this.getShapesMap()
-
-    if (!this.redoStacks.has(userId)) this.redoStacks.set(userId, [])
-    this.redoStacks.get(userId)!.push(entry)
-
-    switch (entry.type) {
-      case 'add':
-        shapesMap.delete(entry.shapeId)
-        this.broadcast({ type: MSG.CANVAS_DELETE, payload: { shapeId: entry.shapeId } })
-        break
-      case 'delete':
-        if (entry.before) {
-          shapesMap.set(entry.shapeId, entry.before)
-          this.broadcast({ type: MSG.CANVAS_ADD, payload: { shape: entry.before } })
-        }
-        break
-      case 'update':
-        if (entry.before) {
-          shapesMap.set(entry.shapeId, entry.before)
-          this.broadcast({
-            type: MSG.CANVAS_SHAPES,
-            payload: {
-              shapes: this.getAllShapes(),
-              viewports: Array.from(this.viewports.values()),
-            },
-          })
-        }
-        break
+  /** Missing before means an add. Missing after means a delete. */
+  private restore(userId: string, direction: 'undo' | 'redo'): void {
+    const history = this.history.get(userId)
+    if (!history) return
+    const entry = history[direction].pop()
+    if (!entry) return
+    history[direction === 'undo' ? 'redo' : 'undo'].push(entry)
+    const shape = direction === 'undo' ? entry.before : entry.after
+    const shapes = this.getShapesMap()
+    if (!shape) {
+      shapes.delete(entry.shapeId)
+      this.broadcast(serverBuild.canvasDelete(entry.shapeId))
+      return
     }
-  }
-
-  private handleRedo(userId: string): void {
-    const stack = this.redoStacks.get(userId)
-    if (!stack || stack.length === 0) return
-
-    const entry = stack.pop()!
-    const shapesMap = this.getShapesMap()
-
-    if (!this.undoStacks.has(userId)) this.undoStacks.set(userId, [])
-    this.undoStacks.get(userId)!.push(entry)
-
-    switch (entry.type) {
-      case 'add':
-        if (entry.after) {
-          shapesMap.set(entry.shapeId, entry.after)
-          this.broadcast({ type: MSG.CANVAS_ADD, payload: { shape: entry.after } })
-        }
-        break
-      case 'delete':
-        shapesMap.delete(entry.shapeId)
-        this.broadcast({ type: MSG.CANVAS_DELETE, payload: { shapeId: entry.shapeId } })
-        break
-      case 'update':
-        if (entry.after) {
-          shapesMap.set(entry.shapeId, entry.after)
-          this.broadcast({
-            type: MSG.CANVAS_SHAPES,
-            payload: {
-              shapes: this.getAllShapes(),
-              viewports: Array.from(this.viewports.values()),
-            },
-          })
-        }
-        break
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Helpers
-  // --------------------------------------------------------------------------
-
-  private getAllShapes(): CanvasShape[] {
-    const shapesMap = this.getShapesMap()
-    const shapes: CanvasShape[] = []
-    shapesMap.forEach((value, key) => {
-      shapes.push({ id: key, ...value } as unknown as CanvasShape)
-    })
-    return shapes
+    shapes.set(entry.shapeId, shape)
+    this.broadcast(entry.before && entry.after ? this.snapshot() : serverBuild.canvasAdd(shape))
   }
 }

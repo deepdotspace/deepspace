@@ -49,6 +49,11 @@ import {
   MSG_SYNC_STEP1,
   MSG_SYNC_STEP2,
   MSG_SYNC_UPDATE,
+  encodeSyncStep1,
+  encodeSyncStep2,
+  encodeUpdate,
+  syncFrame,
+  awarenessFrame,
   createEncoder,
   createDecoder,
   toUint8Array,
@@ -387,20 +392,9 @@ export class YjsRoom<E = Record<string, unknown>> extends BaseRoom<E> {
 
     // Initial sync: our state vector (STEP1) and the full state (STEP2).
     const doc = this.getDoc()
-    const step1 = createEncoder()
-    writeVarUint(step1, MSG_SYNC)
-    writeVarUint(step1, MSG_SYNC_STEP1)
-    writeVarUint8Array(step1, Y.encodeStateVector(doc))
-    ws.send(toUint8Array(step1).buffer)
-
+    ws.send(encodeSyncStep1(doc).buffer)
     const fullState = Y.encodeStateAsUpdate(doc)
-    if (fullState.length > 1) {
-      const step2 = createEncoder()
-      writeVarUint(step2, MSG_SYNC)
-      writeVarUint(step2, MSG_SYNC_STEP2)
-      writeVarUint8Array(step2, fullState)
-      ws.send(toUint8Array(step2).buffer)
-    }
+    if (fullState.length > 1) ws.send(syncFrame(undefined, MSG_SYNC_STEP2, fullState).buffer)
 
     ws.send(JSON.stringify({ type: 'auth', canWrite: attachment.canWrite }))
     this.sendAwarenessSnapshot(ws)
@@ -462,12 +456,7 @@ export class YjsRoom<E = Record<string, unknown>> extends BaseRoom<E> {
     const syncType = readVarUint(decoder)
     switch (syncType) {
       case MSG_SYNC_STEP1: {
-        const diff = Y.encodeStateAsUpdate(this.getDoc(), readVarUint8Array(decoder))
-        const enc = createEncoder()
-        writeVarUint(enc, MSG_SYNC)
-        writeVarUint(enc, MSG_SYNC_STEP2)
-        writeVarUint8Array(enc, diff)
-        ws.send(toUint8Array(enc).buffer)
+        ws.send(encodeSyncStep2(this.getDoc(), readVarUint8Array(decoder)).buffer)
         break
       }
       case MSG_SYNC_STEP2:
@@ -547,10 +536,7 @@ export class YjsRoom<E = Record<string, unknown>> extends BaseRoom<E> {
       writeVarUint8Array(inner, update.stateBytes)
     }
 
-    const outer = createEncoder()
-    writeVarUint(outer, MSG_AWARENESS)
-    writeVarUint8Array(outer, toUint8Array(inner))
-    return toUint8Array(outer)
+    return awarenessFrame(undefined, toUint8Array(inner))
   }
 
   private sendAwarenessSnapshot(ws: WebSocket): void {
@@ -575,11 +561,7 @@ export class YjsRoom<E = Record<string, unknown>> extends BaseRoom<E> {
 
   /** Sends one document update to every socket except `exclude` (its author). */
   private broadcastUpdate(update: Uint8Array, exclude?: WebSocket): void {
-    const enc = createEncoder()
-    writeVarUint(enc, MSG_SYNC)
-    writeVarUint(enc, MSG_SYNC_UPDATE)
-    writeVarUint8Array(enc, update)
-    const message = toUint8Array(enc)
+    const message = encodeUpdate(update)
     for (const ws of this.state.getWebSockets()) {
       if (ws === exclude) continue
       try {

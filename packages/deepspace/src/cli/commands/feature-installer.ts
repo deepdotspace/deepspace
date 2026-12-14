@@ -22,6 +22,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { parse, tokenizer, type Token } from 'acorn'
+import { transformSync } from 'esbuild'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -347,146 +349,148 @@ function installFiles(
   return { copied, skipped, files: { created, preexisting, missing } }
 }
 
-function unresolvedSchema(
-  schema: FeatureSchema,
-  reason: string,
-  emit: FeatureInstallerOutput,
-): UnresolvedIntegration {
-  const entry = schema.spreadOperator ? `...${schema.exportName}` : schema.exportName
-  emit('')
-  emit('   Add manually to src/schemas.ts:')
-  emit(`     import { ${schema.exportName} } from '${schema.importPath}'`)
-  emit(`     // then add ${entry} to the schemas array`)
-  return {
-    area: 'schema',
-    reason,
-    steps: [
-      `Add import { ${schema.exportName} } from '${schema.importPath}' to src/schemas.ts.`,
-      `Add ${entry} to the exported schemas array.`,
-    ],
+type Registration = FeatureSchema | FeatureAction
+
+// esbuild erases type-only imports. Before inserting a new binding, check
+// the original import clauses too, including inline types and local aliases.
+function importBinds(source: string, name: string): boolean {
+  const tokens = tokenizer(source, { ecmaVersion: 'latest', sourceType: 'module' })
+  const text = (token: Token) => source.slice(token.start, token.end)
+  let inImport = false
+  for (const token of tokens) {
+    const label = token.type.label
+    if (label === 'import') inImport = true
+    else if (label === 'string' || label === '(' || label === '.' || label === ';') inImport = false
+    else if (inImport && text(token) === name && text(tokens.getToken()) !== 'as') return true
   }
+  return false
 }
 
-function integrateSchema(
-  config: FeatureConfig,
-  targetDir: string,
-  emit: FeatureInstallerOutput,
-): UnresolvedIntegration[] {
-  if (!config.schema) return []
-  const schemasPath = join(targetDir, 'src', 'schemas.ts')
-  if (!existsSync(schemasPath)) {
-    return [unresolvedSchema(config.schema, 'src/schemas.ts was not found.', emit)]
-  }
-
-  let content = readFileSync(schemasPath, 'utf-8')
-  const { exportName, importPath, spreadOperator } = config.schema
-  const importPattern = new RegExp(`^import\\s+\\{[^}]*\\b${exportName}\\b`, 'm')
-  if (importPattern.test(content)) {
-    emit(`   Schema already present: ${exportName}`)
-    return []
-  }
-  if (
-    !content.includes('export const schemas') ||
-    !/export const schemas:\s*CollectionSchema\[\]\s*=\s*\[/.test(content)
-  ) {
-    const reason = 'src/schemas.ts has an unexpected structure.'
-    emit(`   Could not auto-integrate schema (${reason})`)
-    return [unresolvedSchema(config.schema, reason, emit)]
-  }
-
-  const importLine = `import { ${exportName} } from '${importPath}'`
-  const withImport = content.replace(
-    /export const schemas/,
-    `${importLine}\n\nexport const schemas`,
-  )
-  const schemaEntry = spreadOperator ? `...${exportName}` : exportName
-  const withEntry = withImport.replace(
-    /export const schemas:\s*CollectionSchema\[\]\s*=\s*\[/,
-    `export const schemas: CollectionSchema[] = [\n  ${schemaEntry},`,
-  )
-  if (withImport === content || withEntry === withImport) {
-    const reason = 'src/schemas.ts could not be updated safely.'
-    emit(`   Could not auto-integrate schema (${reason})`)
-    return [unresolvedSchema(config.schema, reason, emit)]
-  }
-  content = withEntry
-  writeFileSync(schemasPath, content)
-  emit(`   Schema integrated: ${exportName} -> schemas.ts`)
-  return []
-}
-
-function unresolvedActions(
-  actions: FeatureAction[],
-  reason: string,
-  emit: FeatureInstallerOutput,
-): UnresolvedIntegration {
-  emit('')
-  emit('   Add manually to src/actions/index.ts:')
-  for (const action of actions) {
-    emit(`     import { ${action.exportName} } from '${action.importPath}'`)
-    emit(`     // then add '${action.registerAs}': ${action.exportName} to the actions object`)
-  }
-  return {
-    area: 'actions',
-    reason,
-    steps: actions.flatMap((action) => [
-      `Add import { ${action.exportName} } from '${action.importPath}' to src/actions/index.ts.`,
-      `Register '${action.registerAs}': ${action.exportName} in the exported actions object.`,
-    ]),
-  }
-}
-
-function integrateActions(
-  config: FeatureConfig,
-  targetDir: string,
-  emit: FeatureInstallerOutput,
-): UnresolvedIntegration[] {
-  if (!config.actions?.length) return []
-  const actionsPath = join(targetDir, 'src', 'actions', 'index.ts')
-  if (!existsSync(actionsPath)) {
-    return [unresolvedActions(config.actions, 'src/actions/index.ts was not found.', emit)]
-  }
-
-  let content = readFileSync(actionsPath, 'utf-8')
-  const registryPattern =
-    /export const actions:\s*Record<string,\s*ActionHandler(?:<[^>]*>)?>\s*=\s*\{/
-  if (!registryPattern.test(content)) {
-    const reason = 'src/actions/index.ts has an unexpected structure.'
-    emit(`   Could not auto-integrate actions (${reason})`)
-    return [unresolvedActions(config.actions, reason, emit)]
-  }
-
-  let integrated = 0
-  const unresolved: UnresolvedIntegration[] = []
-  for (const action of config.actions) {
-    const importPattern = new RegExp(`^import\\s+\\{[^}]*\\b${action.exportName}\\b`, 'm')
-    if (importPattern.test(content)) {
-      emit(`   Action already present: ${action.registerAs}`)
-      continue
-    }
-    const importLine = `import { ${action.exportName} } from '${action.importPath}'`
-    const withImport = content.replace(
-      /export const actions:/,
-      `${importLine}\n\nexport const actions:`,
-    )
-    const registryEntry = `  '${action.registerAs}': ${action.exportName},`
-    const withEntry = withImport.replace(registryPattern, (match) => `${match}\n${registryEntry}`)
-    if (withImport === content || withEntry === withImport) {
-      emit(`   Could not integrate action: ${action.registerAs}`)
-      unresolved.push(
-        unresolvedActions(
-          [action],
-          `Action '${action.registerAs}' could not be registered safely.`,
-          emit,
-        ),
+/** Inspect runtime imports and literal registry entries, ignoring comments and type-only imports. */
+function registrationState(source: string, entry: Registration) {
+  const { code } = transformSync(source, {
+    loader: 'ts',
+    tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
+  })
+  const { body } = parse(code, { ecmaVersion: 'latest', sourceType: 'module' })
+  let importedAs: string | undefined
+  for (const node of body) {
+    if (node.type !== 'ImportDeclaration' || node.source.value !== entry.importPath) continue
+    for (const spec of node.specifiers) {
+      if (
+        spec.type !== 'ImportSpecifier' ||
+        spec.imported.type !== 'Identifier' ||
+        spec.imported.name !== entry.exportName
       )
-      continue
+        continue
+      if (importedAs) return null
+      importedAs = spec.local.name
     }
-    content = withEntry
-    integrated++
-    emit(`   Action integrated: ${action.registerAs} (${action.exportName})`)
   }
-  if (integrated > 0) writeFileSync(actionsPath, content)
+  const name = importedAs ?? entry.exportName
+  if (!importedAs && importBinds(source, name)) return null
+  for (const node of body) {
+    if (node.type !== 'ExportNamedDeclaration' || node.declaration?.type !== 'VariableDeclaration')
+      continue
+    for (const { id, init } of node.declaration.declarations) {
+      if (id.type !== 'Identifier') continue
+      let registered = false
+      if ('registerAs' in entry) {
+        if (id.name !== 'actions' || init?.type !== 'ObjectExpression') continue
+        for (const prop of init.properties) {
+          if (prop.type !== 'Property' || prop.computed) return null
+          const key =
+            prop.key.type === 'Literal'
+              ? prop.key.value
+              : prop.key.type === 'Identifier'
+                ? prop.key.name
+                : null
+          if (key !== entry.registerAs) continue
+          if (registered || prop.value.type !== 'Identifier' || prop.value.name !== name)
+            return null
+          registered = true
+        }
+      } else {
+        if (id.name !== 'schemas' || init?.type !== 'ArrayExpression') continue
+        for (const item of init.elements) {
+          const spread = item?.type === 'SpreadElement'
+          const value = spread ? item.argument : item
+          if (value?.type !== 'Identifier') continue
+          if (name !== entry.exportName && value.name === entry.exportName) return null
+          if (value.name !== name) continue
+          if (registered || spread !== !!entry.spreadOperator) return null
+          registered = true
+        }
+      }
+      return { importedAs, registered }
+    }
+  }
+  return null
+}
+
+/** Only insert at the starter declaration. Verify the edited source before writing it. */
+function integrateRegistry(
+  targetDir: string,
+  entries: Registration[],
+  emit: FeatureInstallerOutput,
+): UnresolvedIntegration[] {
+  if (!entries.length) return []
+  const actions = 'registerAs' in entries[0]
+  const area = actions ? 'actions' : 'schema'
+  const file = actions ? 'src/actions/index.ts' : 'src/schemas.ts'
+  const path = join(targetDir, file)
+  const marker = actions
+    ? /^export const actions:\s*Record<string,\s*ActionHandler(?:<[^>]*>)?>\s*=\s*\{/m
+    : /^export const schemas:\s*CollectionSchema\[\]\s*=\s*\[/m
+  const original = existsSync(path) ? readFileSync(path, 'utf8') : ''
+  let source = original
+  const unresolved: UnresolvedIntegration[] = []
+  for (const entry of entries) {
+    const { exportName, importPath } = entry
+    const importLine = `import { ${exportName} } from '${importPath}'`
+    const registration = (name: string) =>
+      'registerAs' in entry
+        ? `'${entry.registerAs}': ${name}`
+        : entry.spreadOperator
+          ? `...${name}`
+          : name
+    try {
+      const state = registrationState(source, entry)
+      if (state?.importedAs && state.registered) {
+        emit(`   Already registered: ${exportName}`)
+        continue
+      }
+      if (state && marker.test(source)) {
+        const candidate = source.replace(
+          marker,
+          (declaration) =>
+            (state.importedAs ? '' : importLine + '\n\n') +
+            declaration +
+            (state.registered ? '' : `\n  ${registration(state.importedAs ?? exportName)},`),
+        )
+        const verified = registrationState(candidate, entry)
+        if (verified?.importedAs && verified.registered) {
+          source = candidate
+          emit(`   Integrated ${exportName} into ${file}`)
+          continue
+        }
+      }
+    } catch {
+      // A parse failure or conflicting local binding requires a manual edit.
+    }
+    const reason = existsSync(path)
+      ? `${file} could not be updated safely.`
+      : `${file} was not found.`
+    const steps = [
+      `Ensure ${file} has one runtime import for ${exportName} from '${importPath}'. Resolve any conflicting local name.`,
+      actions
+        ? `Register ${registration(exportName)} in the exported actions object.`
+        : `Add ${registration(exportName)} to the exported schemas array.`,
+    ]
+    emit(`   ${reason} ${steps.join(' ')}`)
+    unresolved.push({ area, reason, steps })
+  }
+  if (source !== original) writeFileSync(path, source)
   return unresolved
 }
 
@@ -970,8 +974,8 @@ export function installFeature(options: FeatureInstallOptions): FeatureInstallOu
   )
 
   const unresolvedIntegrations = [
-    ...integrateSchema(config, targetDir, emit),
-    ...integrateActions(config, targetDir, emit),
+    ...integrateRegistry(targetDir, config.schema ? [config.schema] : [], emit),
+    ...integrateRegistry(targetDir, config.actions ?? [], emit),
     ...integrateWrangler(config, targetDir, emit),
     ...integrateCode(config, targetDir, emit),
     ...integrateRoute(config, targetDir, emit),

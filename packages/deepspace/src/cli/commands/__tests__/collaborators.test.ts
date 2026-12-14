@@ -9,7 +9,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import collaborators from '../collaborators'
 import * as authModule from '../../auth'
-import * as appTarget from '../../lib/app-target'
 import * as apiModule from '../../lib/api'
 
 const APP = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
@@ -30,12 +29,11 @@ async function runAdd(
   json: boolean,
 ): Promise<{ stdout: string[]; envelope: Record<string, unknown> | null }> {
   vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-  vi.spyOn(appTarget, 'resolveAppTarget').mockResolvedValue(APP)
   vi.spyOn(apiModule, 'apiFetch').mockResolvedValue(response as never)
   const stdout: string[] = []
   vi.spyOn(console, 'log').mockImplementation((line?: unknown) => stdout.push(String(line)))
   process.exitCode = undefined
-  await addCommand().run({ args: { email: EMAIL, json } })
+  await addCommand().run({ args: { app: APP, email: EMAIL, json } })
   return {
     stdout,
     envelope: json ? (JSON.parse(stdout[0]) as Record<string, unknown>) : null,

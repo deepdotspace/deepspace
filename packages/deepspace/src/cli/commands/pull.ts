@@ -11,13 +11,10 @@
 
 import * as p from '@clack/prompts'
 import { realpathSync } from 'node:fs'
-import { ensureToken } from '../auth'
 import { findAppDir } from '../lib/app-context'
 import { noWranglerConfigMessage } from '../lib/wrangler-env'
-import { resolveAppTarget, assertAppTargetResolvable, parseWranglerEnvArg } from '../lib/app-target'
+import { commandTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import {
-  assertNoOperationInProgress,
-  assertSyncableRepo,
   checkoutHead,
   currentBranch,
   fastForwardCurrentBranch,
@@ -26,7 +23,7 @@ import {
   listWorktrees,
   resolveCommit,
   updateRef,
-  isPlausibleBranchName,
+  syncBranch,
 } from '../lib/git/repository'
 import { workspaceIdFromBranch } from '../lib/workspace-id'
 import { shQuote } from '../lib/cli-format'
@@ -147,29 +144,21 @@ export default defineDeepspaceCommand({
       description: 'Branch to pull (default: the current branch)',
       required: false,
     },
-    app: {
-      type: 'string',
-      alias: 'a',
-      description:
-        'App id or subdomain name (default: DEEPSPACE_APP_ID from the nearest wrangler.toml)',
-      required: false,
-    },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description:
-        "wrangler.toml [env.<name>] block — pulls that environment's app (r1 AX: pull was the one checkout verb without it)",
-      required: false,
-    },
+    app: APP_ARG,
+    env: ENV_ARG,
   },
   async run({ args }) {
     const branchArg = args.branch === undefined ? undefined : String(args.branch)
     const appDir = findAppDir()
     if (!appDir) throw new Refusal(noWranglerConfigMessage(process.cwd()), 'not_in_app_repo')
-    const branch = pullBranch(appDir, branchArg)
+    const branch = syncBranch(appDir, branchArg, 'pull')
     const spinner = createSpinner({ quiet: Boolean(args.json) })
     spinner.start(`Preparing to pull ${branch}…`)
-    const { token, appId } = await resolvePullApp({ app: args.app, env: args.env })
+    const { token, appId } = await commandTarget(args.app, {
+      appDir,
+      wranglerEnv: args.env,
+      deployUrl: deployBaseUrl(),
+    })
     const pull: PullContext = { appDir, appId, token, branch, refName: `refs/heads/${branch}`, spinner }
 
     // JSON refs first: "no repo" and "no such branch" get actionable messages
@@ -237,39 +226,6 @@ interface PullContext {
   branch: string
   refName: string
   spinner: Spinner
-}
-
-/**
- * An explicitly-blank --branch must not silently fall back to the current
- * branch (an unset `--branch "$VAR"` would pull the wrong ref). The argument
- * is validated before repository state so a shallow checkout cannot mask this
- * pre-repository input error.
- */
-function pullBranch(appDir: string, branchArg: string | undefined): string {
-  if (branchArg !== undefined) {
-    const b = branchArg.trim()
-    if (!b) throw new Refusal('--branch was given an empty branch name.', 'invalid_branch')
-    if (!isPlausibleBranchName(b)) throw new Refusal(`--branch "${b}" is not a valid git branch name.`, 'invalid_branch')
-  }
-  assertSyncableRepo(appDir)
-  assertNoOperationInProgress(appDir)
-  const branch = branchArg?.trim() || currentBranch(appDir)
-  if (!branch) throw new Refusal('HEAD is detached — pass --branch <name> to choose what to pull.', 'detached_head')
-  return branch
-}
-
-/**
- * Blank --app / missing app context is a client-side error — reject it
- * BEFORE the token read so it never surfaces as not_authenticated.
- */
-async function resolvePullApp(args: { app?: unknown; env?: unknown }): Promise<{ token: string; appId: string }> {
-  const appArg = typeof args.app === 'string' ? args.app : undefined
-  const { wranglerEnv, error: envError } = parseWranglerEnvArg(typeof args.env === 'string' ? args.env : undefined)
-  if (envError) throw new Refusal(envError, 'invalid_env')
-  assertAppTargetResolvable(appArg, { wranglerEnv })
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(deployBaseUrl(), token, appArg, { wranglerEnv })
-  return { token, appId }
 }
 
 /**

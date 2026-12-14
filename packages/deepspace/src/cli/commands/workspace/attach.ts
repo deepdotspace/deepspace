@@ -1,21 +1,18 @@
 import * as p from '@clack/prompts'
 import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
-import { ensureToken } from '../../auth'
 import { findAppDir } from '../../lib/app-context'
-import { parseAppArg, resolveAppTarget } from '../../lib/app-target'
 import { defineDeepspaceCommand, Refusal } from '../../lib/command'
 import { runGit } from '../../lib/git/process'
 import { listWorktrees, resolveCommit, switchToNewBranch } from '../../lib/git/repository'
 import { isWorkspaceId, resolveWorkspaceWorktree, workspaceBranchName } from '../../lib/workspace-id'
 import {
-  deployBaseUrl,
   ensureSpaceRemote,
   runGitRemote,
   SPACE_REMOTE,
   spacePrivateRef,
 } from '../../lib/vc-remote'
-import { repoApi, type RemoteWorkspaceView, type RepoApi } from '../../lib/repo-api'
+import type { RemoteWorkspaceView, RepoApi } from '../../lib/repo-api'
 import { createSpinner, type Spinner } from '../../lib/spinner'
 import { errorCode } from '../../lib/cli-errors'
 import type { CliAction } from '../../lib/output'
@@ -27,7 +24,7 @@ import {
   rematerializeWorkspaceWorktree,
 } from './local'
 import { workspaceSyncRelation } from './analysis'
-import { APP_ARG, resolveTarget } from './runtime'
+import { APP_ARG, resolveApiOnly, resolveTarget } from './runtime'
 
 /** Same directory, symlinks resolved — git canonicalizes worktree paths on
  *  every platform (macOS `/tmp/x` lists as `/private/tmp/x`; a Linux
@@ -105,9 +102,7 @@ export const attachWorkspaceCommand = defineDeepspaceCommand({
     }
     const insideRepo = findAppDir()
     const appArg = typeof args.app === 'string' ? args.app : undefined
-    const { app: appSelector, error: appError } = parseAppArg(appArg)
-    if (appError) throw new Refusal(appError, 'invalid_app')
-    if (!insideRepo && appSelector === undefined) {
+    if (!insideRepo && appArg === undefined) {
       throw new Refusal(
         'Not inside an app repo — pass the app explicitly: deepspace workspace attach <ws_id> [dir] -a <app id or name>.',
         'not_in_app_repo',
@@ -122,7 +117,7 @@ export const attachWorkspaceCommand = defineDeepspaceCommand({
       json: Boolean(args.json),
       spinner,
     }
-    return insideRepo ? attachInCheckout(attach, appArg) : attachFreshClone(attach, appSelector)
+    return insideRepo ? attachInCheckout(attach, appArg) : attachFreshClone(attach, appArg)
   },
 })
 
@@ -326,10 +321,9 @@ function syncRecovery(
 /** Fresh-clone mode materializes only this workspace's hidden ref. */
 async function attachFreshClone(attach: AttachRequest, appSelector: string | undefined) {
   const { id, branch, spinner } = attach
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(deployBaseUrl(), token, appSelector)
+  const { token, appId, api } = await resolveApiOnly(appSelector)
   spinner.message(`Attaching ${id} into a fresh clone…`)
-  const view = await activeWorkspace(repoApi(deployBaseUrl(), token, appId), attach)
+  const view = await activeWorkspace(api, attach)
   const dir = resolve(process.cwd(), attach.dirArg || `ws-${id.slice(3).toLowerCase()}`)
   if (existsSync(dir)) {
     spinner.stop('Target exists.')

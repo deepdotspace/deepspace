@@ -297,6 +297,52 @@ describe('not-ready writes reach onWriteError', () => {
     }
   })
 
+  it('never sends a new room’s layout effect write through the old socket', async () => {
+    let result: Promise<unknown> | undefined
+    function WriteOnChange({ room }: { room: string }) {
+      const { removeConfirmed } = useMutations('tasks')
+      React.useLayoutEffect(() => {
+        if (room === 'second') result = removeConfirmed('r1').catch((error) => error)
+      }, [room, removeConfirmed])
+      return null
+    }
+    const app = (roomId: string) => (
+      <RecordProvider allowAnonymous onWriteError={vi.fn()}>
+        <RecordScope roomId={roomId} schemas={[tasksSchema]}>
+          <WriteOnChange room={roomId} />
+        </RecordScope>
+      </RecordProvider>
+    )
+    sockets.acceptOnRoom = 'first'
+    try {
+      await render(app('first'))
+      await render(app('second'))
+      await expect(result).resolves.toBeInstanceOf(RecordRoomNotReadyError)
+    } finally {
+      sockets.acceptOnRoom = null
+    }
+  })
+
+  it('cancels a retained mutation callback after switching rooms', async () => {
+    const app = (roomId: string) => (
+      <RecordProvider allowAnonymous onWriteError={vi.fn()}>
+        <RecordScope roomId={roomId} schemas={[tasksSchema]}>
+          <MutationProbe />
+        </RecordScope>
+      </RecordProvider>
+    )
+    await render(app('first'))
+    const previous = mutations!
+    await render(app('second'))
+    sockets.acceptOnRoom = 'second'
+    try {
+      await expect(previous.removeConfirmed('r1')).rejects.toBeInstanceOf(WriteCancelledError)
+      await expect(mutations!.removeConfirmed('r1')).resolves.toBeUndefined()
+    } finally {
+      sockets.acceptOnRoom = null
+    }
+  })
+
   it('a write made after its scope unmounted is cancelled, not "still connecting"', async () => {
     const spy = vi.fn<(e: WriteError) => void>()
     mutations = null

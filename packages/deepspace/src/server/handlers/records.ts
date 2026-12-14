@@ -4,6 +4,7 @@
  * All collections use table-mode storage (c_* tables with typed columns).
  */
 
+import { type ResolvedColumn, columnId, epochSeconds, queryColumn, resolveColumn } from '../../shared/record-columns'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
 import type { RecordResult, PutPayload, DeletePayload } from '../../shared/types'
 import type { RecordCaller } from './caller'
@@ -19,7 +20,6 @@ import {
 import {
   type CollectionSchema,
   type PermissionContext,
-  type ResolvedColumn,
   canCreate,
   canUpdate,
   canDelete,
@@ -28,14 +28,11 @@ import {
   checkUnclaimedOwnerTransition,
   SYSTEM_ASSIGNED_COLUMNS,
   SYSTEM_MANAGED_COLUMNS,
-  resolveColumn,
   sameStoredValue,
-  columnId,
   collectionTableName,
   rowToData,
   dataToColumnValues,
   buildTableSelect,
-  epochSeconds,
 } from '../schemas/registry'
 import {
   broadcastChange,
@@ -955,7 +952,7 @@ function checkWhere(
     (key) =>
       key !== 'recordId' &&
       key !== 'createdBy' &&
-      !columns.some((c) => c.id === columnId(key) || c.name === key),
+      !queryColumn(columns, key),
   )
   if (unknown.length > 0) {
     refuse(

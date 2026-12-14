@@ -274,6 +274,20 @@ export function validateBindingManifest(
   return { valid: true, bindings: manifest as CustomBindingManifest }
 }
 
+/** Extraction and validation must agree, including when Wrangler supplied a malformed binding. */
+function rateLimitBinding(name: string, value: Record<string, unknown>): CustomBinding | string {
+  const namespace_id = pluckString(value, 'namespace_id')
+  const limit = pluckNumber(value.simple, 'limit')
+  const period = pluckNumber(value.simple, 'period')
+  if (!namespace_id || !/^\d+$/u.test(namespace_id) || Number(namespace_id) <= 0)
+    return `ratelimit binding "${name}" requires a positive integer namespace_id string`
+  if (limit === null || !Number.isInteger(limit) || limit <= 0)
+    return `ratelimit binding "${name}" requires simple.limit (positive integer)`
+  if (period !== 10 && period !== 60)
+    return `ratelimit binding "${name}" requires simple.period (10 or 60)`
+  return { type: 'ratelimit', name, namespace_id, simple: { limit, period } }
+}
+
 function requiredFieldError(b: CustomBinding): string | null {
   switch (b.type) {
     case 'plain_text':
@@ -333,17 +347,10 @@ function requiredFieldError(b: CustomBinding): string | null {
         return `hyperdrive binding "${b.name}": auto-provisioning not yet supported (provide a real id)`
       }
       return null
-    case 'ratelimit':
-      if (!/^\d+$/u.test(b.namespace_id) || Number(b.namespace_id) <= 0) {
-        return `ratelimit binding "${b.name}" requires a positive integer namespace_id string`
-      }
-      if (!Number.isInteger(b.simple?.limit) || b.simple.limit <= 0) {
-        return `ratelimit binding "${b.name}" requires simple.limit (positive integer)`
-      }
-      if (b.simple.period !== 10 && b.simple.period !== 60) {
-        return `ratelimit binding "${b.name}" requires simple.period (10 or 60)`
-      }
-      return null
+    case 'ratelimit': {
+      const binding = rateLimitBinding(b.name, b)
+      return typeof binding === 'string' ? binding : null
+    }
     case 'ai':
     case 'browser_rendering':
     case 'analytics_engine':
@@ -503,12 +510,10 @@ export function bindingManifestFromOutputConfig(
   // output. Translate it to the Workers upload binding only at this boundary.
   for (const r of asObjectArray(outputConfig.ratelimits)) {
     const name = pluckString(r, 'name')
-    const namespace_id = pluckString(r, 'namespace_id')
-    const simple = isObject(r.simple) ? r.simple : null
-    const limit = pluckNumber(simple, 'limit')
-    const period = pluckNumber(simple, 'period')
-    if (!name || !namespace_id || limit === null || (period !== 10 && period !== 60)) continue
-    out.push({ type: 'ratelimit', name, namespace_id, simple: { limit, period } })
+    if (!name) continue
+    const binding = rateLimitBinding(name, r)
+    if (typeof binding === 'string') throw new Error(binding)
+    out.push(binding)
   }
 
   return out

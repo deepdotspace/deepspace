@@ -12,46 +12,25 @@
 
 /// <reference types="@cloudflare/workers-types" />
 
+import type { JobStatus, JobView } from '../../shared/types/rooms'
 import { BaseRoom, type UserAttachment } from './base-room'
 import { loggableError } from '../../shared/log-events'
 import { MSG } from '../../shared/protocol/constants'
-import { ROLES } from '../../shared/roles'
+import { isWriterRole } from '../../shared/roles'
 import { serverBuild, type ServerMessage } from '../../shared/protocol/messages'
 
 // ============================================================================
 // Types
 // ============================================================================
 
-export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled'
+export type { JobStatus } from '../../shared/types/rooms'
 
 /**
  * Job record exposed to `onJob` handlers and clients. Payloads are typed
  * as `unknown` at the SDK layer; subclasses narrow via a generic param.
  */
-export interface Job<P = unknown> {
-  id: string
-  type: string
-  status: JobStatus
+export interface Job<P = unknown> extends JobView<P> {
   payload: P
-  result?: unknown
-  error?: string
-  progress?: number
-  progressMessage?: string
-  attempts: number
-  maxAttempts: number
-  enqueuedAt: string
-  startedAt?: string | null
-  completedAt?: string | null
-  /**
-   * Who enqueued the job, and the only trusted identity on it. Set from the
-   * socket's verified user for a client enqueue, or by worker code through
-   * `enqueueJob(..., { enqueuedBy })` / `this.enqueue(..., { enqueuedBy })`;
-   * `null` when server code enqueued it without one. `payload` is
-   * caller-supplied: any client allowed to enqueue can send any payload, so
-   * a handler that acts for a user must read the user from here, never from
-   * `payload.userId`.
-   */
-  enqueuedBy?: string | null
   /** Set when a previous run called `ctx.continue(state)`. */
   resumeFrom?: unknown
 }
@@ -164,9 +143,6 @@ export abstract class JobRoom<
   /** In-flight jobs in this isolate; lets same-isolate JOB_CANCEL fire the signal. */
   private readonly inFlight = new Map<string, AbortController>()
 
-  /** Set by `ctx.continue` inside `executeJob`; reset before every run. */
-  private continueState: { checkpoint: unknown; afterMs: number } | null = null
-
   constructor(state: DurableObjectState, env: unknown, config: JobRoomConfig = {}) {
     super(state, env)
     this.defaultMaxAttempts = Math.max(1, config.defaultMaxAttempts ?? 1)
@@ -175,7 +151,7 @@ export abstract class JobRoom<
     this.retryBackoffMs = Math.max(0, config.retryBackoffMs ?? 1000)
     this.backgroundJobTypes = new Set(config.backgroundJobTypes ?? [])
     this.authorizeWrite =
-      config.authorizeWrite ?? ((user) => user.role === ROLES.MEMBER || user.role === ROLES.ADMIN)
+      config.authorizeWrite ?? ((user) => isWriterRole(user.role))
     this.authorizeRead = config.authorizeRead ?? this.authorizeWrite
     this.authorizeAllJobs = config.authorizeAllJobs ?? (() => false)
     this.clientJobTypes = config.clientJobTypes ? new Set(config.clientJobTypes) : null
@@ -543,23 +519,31 @@ export abstract class JobRoom<
   private async drainDueJobs(): Promise<void> {
     // Wait for the current handler to finish, including after cancellation.
     if (this.inFlight.size > 0) return
-    // Freeze the cutoff at the start: rows whose `next_run_at` is
-    // written during this drain (retries, `ctx.continue`) fall out
-    // and pick up on the next alarm with a fresh budget. Without
-    // this, `ctx.continue({ afterMs: 0 })` re-enters the same tick.
+    // A zero-delay retry or continuation can have exactly the cutoff time.
+    // Visit each job once, in FIFO order, leaving new jobs for the next alarm.
     const cutoff = new Date().toISOString()
+    const last = this.sql.exec('SELECT MAX(rowid) AS id FROM jobs').toArray()[0].id
+    if (last === null) return
+    let enqueuedAt = ''
+    let sequence = 0
     while (true) {
       const row = this.sql
         .exec(
-          `SELECT * FROM jobs
+          `SELECT rowid AS sequence, * FROM jobs
             WHERE status = 'queued'
               AND (next_run_at IS NULL OR next_run_at <= ?)
-            ORDER BY enqueued_at ASC
+              AND rowid <= ? AND (enqueued_at, rowid) > (?, ?)
+            ORDER BY enqueued_at, rowid
             LIMIT 1`,
           cutoff,
+          last,
+          enqueuedAt,
+          sequence,
         )
-        .toArray()[0] as unknown as JobRow | undefined
+        .toArray()[0] as unknown as (JobRow & { sequence: number }) | undefined
       if (!row) return
+      enqueuedAt = row.enqueued_at
+      sequence = row.sequence
       const execution = this.executeJob(row)
       if (this.backgroundJobTypes.has(row.type)) {
         this.state.waitUntil(
@@ -588,7 +572,6 @@ export abstract class JobRoom<
 
     const controller = new AbortController()
     this.inFlight.set(row.id, controller)
-    this.continueState = null
 
     const job: Job = {
       ...rowToJobView(row),
@@ -597,19 +580,16 @@ export abstract class JobRoom<
       startedAt,
     }
 
-    let outcome: 'succeeded' | 'failed' | 'continued' = 'succeeded'
+    const ctx = this.makeContext(row.id, attempt, controller.signal)
     let result: unknown
-    let errorMessage: string | undefined
-    let retryable = true
-
+    let failure: { message: string; retryable: boolean } | undefined
     try {
-      const ctx = this.makeContext(row.id, attempt, controller.signal)
       result = await this.onJob(job as Job<P>, ctx)
-      if (this.continueState) outcome = 'continued'
     } catch (e) {
-      outcome = 'failed'
-      errorMessage = e instanceof Error ? e.message : String(e)
-      retryable = !(e instanceof NonRetryableJobError)
+      failure = {
+        message: e instanceof Error ? e.message : String(e),
+        retryable: !(e instanceof NonRetryableJobError),
+      }
       // ONE string: Workers Logs renders an Error object passed to console.*
       // as its frames only (see CronRoom.executeTask); loggableError carries
       // message + frames + bounded causes, capped at the reader's budget.
@@ -620,15 +600,11 @@ export abstract class JobRoom<
 
     // Preserve cancellations and retries made while the handler was running.
     const current = this.readRunState(row.id)
-    if (current?.status !== 'running' || current.attempts !== attempt) {
-      this.continueState = null
-      return
-    }
+    if (current?.status !== 'running' || current.attempts !== attempt) return
 
-    if (outcome === 'continued') {
-      const state = this.continueState!
-      this.continueState = null
-      const nextRunAt = new Date(Date.now() + Math.max(0, state.afterMs)).toISOString()
+    if (!failure && ctx.continuation) {
+      const state = ctx.continuation
+      const nextRunAt = new Date(Date.now() + state.afterMs).toISOString()
       this.sql.exec(
         `UPDATE jobs
            SET status = 'queued',
@@ -646,7 +622,7 @@ export abstract class JobRoom<
 
     const completedAt = new Date().toISOString()
 
-    if (outcome === 'succeeded') {
+    if (!failure) {
       this.sql.exec(
         `UPDATE jobs
            SET status = 'succeeded',
@@ -669,7 +645,7 @@ export abstract class JobRoom<
 
     // Failure path. Retry if we have attempts left, counted against the row
     // as it is now: the handler may have lowered max_attempts while it ran.
-    if (retryable && attempt < current.maxAttempts) {
+    if (failure.retryable && attempt < current.maxAttempts) {
       // Back off the retry by `retryBackoffMs` so a tight crash-loop
       // doesn't burn the alarm wall budget. Clear progress so the next
       // attempt starts fresh — a job that died at 80% should not show
@@ -684,7 +660,7 @@ export abstract class JobRoom<
                progress = NULL,
                progress_message = NULL
          WHERE id = ?`,
-        errorMessage ?? 'unknown error',
+        failure.message,
         nextRunAt,
         row.id,
       )
@@ -703,7 +679,7 @@ export abstract class JobRoom<
              progress = NULL,
              progress_message = NULL
        WHERE id = ?`,
-      errorMessage ?? 'unknown error',
+      failure.message,
       completedAt,
       row.id,
     )
@@ -711,8 +687,9 @@ export abstract class JobRoom<
     if (updated) this.broadcast(serverBuild.jobFailed(updated))
   }
 
-  private makeContext(jobId: string, attempt: number, signal: AbortSignal): JobContext {
-    return {
+  private makeContext(jobId: string, attempt: number, signal: AbortSignal) {
+    // An old handler retaining its context can never checkpoint a later run.
+    const ctx: JobContext & { continuation?: { checkpoint: unknown; afterMs: number } } = {
       progress: (value: number, message?: string) => {
         const current = this.readRunState(jobId)
         if (current?.status !== 'running' || current.attempts !== attempt) return
@@ -729,13 +706,14 @@ export abstract class JobRoom<
       continue: (state: unknown, options?: { afterMs?: number }) => {
         // Last call wins if invoked multiple times, matching the intuition
         // that handlers can revise their checkpoint as work progresses.
-        this.continueState = {
+        ctx.continuation = {
           checkpoint: state,
           afterMs: Math.max(0, options?.afterMs ?? 0),
         }
       },
       signal,
     }
+    return ctx
   }
 
   private readRunState(
@@ -744,7 +722,9 @@ export abstract class JobRoom<
     const row = this.sql
       .exec(`SELECT status, attempts, max_attempts FROM jobs WHERE id = ?`, jobId)
       .toArray()[0] as { status: JobStatus; attempts: number; max_attempts: number } | undefined
-    return row ? { status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts } : null
+    return row
+      ? { status: row.status, attempts: row.attempts, maxAttempts: row.max_attempts }
+      : null
   }
 
   /**

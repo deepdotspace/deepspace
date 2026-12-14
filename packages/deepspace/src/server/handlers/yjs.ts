@@ -3,6 +3,7 @@
  */
 
 import * as Y from 'yjs'
+import { getYjsDocKey, parseYjsDocKey } from '../../shared/protocol/yjs-doc-key'
 import { resolveCollection } from './subscriptions'
 import { loggableError } from '../../shared/log-events'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
@@ -20,6 +21,8 @@ import {
 } from '../../shared/protocol/constants'
 import {
   MSG_SYNC_STEP1,
+  awarenessFrame,
+  syncFrame,
   MSG_SYNC_STEP2,
   MSG_SYNC_UPDATE,
   createEncoder,
@@ -40,19 +43,7 @@ import {
 } from '../schemas/registry'
 import { getRecord } from './records'
 
-/** Parse a Yjs doc key (collection:recordId:fieldName). recordId may contain colons. */
-function parseYjsDocKey(
-  docKey: YjsDocKey,
-): { collection: string; recordId: string; fieldName: string } | null {
-  const firstColon = docKey.indexOf(':')
-  const lastColon = docKey.lastIndexOf(':')
-  if (firstColon === -1 || lastColon === -1 || firstColon === lastColon) return null
-  return {
-    collection: docKey.slice(0, firstColon),
-    recordId: docKey.slice(firstColon + 1, lastColon),
-    fieldName: docKey.slice(lastColon + 1),
-  }
-}
+export { getYjsDocKey } from '../../shared/protocol/yjs-doc-key'
 
 function hasYjsSubscription(attachment: ConnectionAttachment, target: YjsSubscription): boolean {
   return attachment.yjsSubscriptions.some(
@@ -94,13 +85,6 @@ export interface YjsContext {
   getPermissionContext(): PermissionContext
   send(ws: WebSocket, message: { type: string; payload: unknown }): void
   sendBinary(ws: WebSocket, data: Uint8Array): void
-}
-
-/**
- * Create a Yjs doc key from collection, recordId, and fieldName
- */
-export function getYjsDocKey(collection: string, recordId: string, fieldName: string): YjsDocKey {
-  return `${collection}:${recordId}:${fieldName}`
 }
 
 /**
@@ -433,21 +417,7 @@ export function broadcastAwareness(
   payload: Uint8Array,
   excludeWs: WebSocket | null,
 ): void {
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_YJS_AWARENESS)
-  writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-  writeVarUint8Array(encoder, payload)
-  sendToSubscribers(ctx, docKey, toUint8Array(encoder), excludeWs)
-}
-
-/** A sync frame: the message type, the doc key, the sync step and its payload. */
-function syncFrame(docKey: YjsDocKey, syncType: number, payload: Uint8Array): Uint8Array {
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_YJS_SYNC)
-  writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
-  writeVarUint(encoder, syncType)
-  writeVarUint8Array(encoder, payload)
-  return toUint8Array(encoder)
+  sendToSubscribers(ctx, docKey, awarenessFrame(docKey, payload), excludeWs)
 }
 
 /** Send one frame to every subscriber of a doc except `excludeWs`. */

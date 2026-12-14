@@ -72,3 +72,22 @@ describe('getAuthToken while the app is paused', () => {
     expect(getAppAvailability()).toBe('available')
   })
 })
+
+it('does not cache a token that arrives after switching accounts', async () => {
+  let finish!: (response: Response) => void
+  fetchMock.mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve
+    }),
+  )
+  const previous = getAuthToken()
+  clearAuthToken()
+  const now = Date.now() / 1000
+  const current = jwt(now + 300)
+  fetchMock.mockResolvedValueOnce(Response.json({ token: current }))
+  expect(await getAuthToken()).toBe(current)
+  finish(Response.json({ token: jwt(now + 500) }))
+  expect(await previous).toBeNull()
+  expect(await getAuthToken()).toBe(current)
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})

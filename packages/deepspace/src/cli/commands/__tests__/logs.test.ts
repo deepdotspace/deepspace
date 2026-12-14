@@ -17,6 +17,7 @@ import logs, {
 import * as apiModule from '../../lib/api'
 import * as authModule from '../../auth'
 import * as appTargetModule from '../../lib/app-target'
+import * as appIdentity from '../../lib/app-identity'
 import * as appContext from '../../lib/app-context'
 import { renderCliError } from '../../lib/cli-errors'
 
@@ -246,8 +247,6 @@ describe('logs --json discriminator frames', () => {
     }) as never)
     vi.spyOn(console, 'log').mockImplementation(() => {})
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-    vi.spyOn(appTargetModule, 'assertAppTargetResolvable').mockImplementation(() => {})
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(appTargetModule, 'listApps').mockResolvedValue([
       { appId: APP_ID, status: 'active', createdAt: 'x', deployedAt: 'y', name: null, url: null },
     ])
@@ -258,7 +257,7 @@ describe('logs --json discriminator frames', () => {
     const command = logs as unknown as {
       run: (ctx: { args: Record<string, unknown> }) => Promise<unknown>
     }
-    await command.run({ args: { json: true, ...args } })
+    await command.run({ args: { app: APP_ID, json: true, ...args } })
     stdoutSpy.mockRestore()
     return out
       .join('')
@@ -297,8 +296,6 @@ describe('logs --json discriminator frames', () => {
     vi.spyOn(authModule, 'ensureToken')
       .mockResolvedValueOnce('token')
       .mockRejectedValue(new Error('session expired'))
-    vi.spyOn(appTargetModule, 'assertAppTargetResolvable').mockImplementation(() => {})
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(appTargetModule, 'listApps').mockResolvedValue([
       { appId: APP_ID, status: 'active', createdAt: 'x', deployedAt: 'y', name: null, url: null },
     ])
@@ -321,7 +318,7 @@ describe('logs --json discriminator frames', () => {
     const command = logs as unknown as {
       run: (ctx: { args: Record<string, unknown> }) => Promise<unknown>
     }
-    await expect(command.run({ args: { json: true, follow: true } })).rejects.toThrow(
+    await expect(command.run({ args: { app: APP_ID, json: true, follow: true } })).rejects.toThrow(
       /session expired/,
     )
     stdoutSpy.mockRestore()
@@ -370,8 +367,6 @@ describe('logs on a never-deployed app', () => {
 
   it('refuses app_not_deployed with a `deepspace deploy` action instead of "no logs in the last 15m"', async () => {
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('tok')
-    vi.spyOn(appTargetModule, 'assertAppTargetResolvable').mockImplementation(() => {})
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(appTargetModule, 'listApps').mockResolvedValue([
       {
         appId: APP_ID,
@@ -383,6 +378,7 @@ describe('logs on a never-deployed app', () => {
       },
     ])
     vi.spyOn(appContext, 'findAppDir').mockReturnValue('/apps/demo')
+    vi.spyOn(appIdentity, 'readAppId').mockReturnValue(APP_ID)
     const fetchSpy = vi.fn()
     vi.stubGlobal('fetch', fetchSpy)
     expect(await run({})).toMatchObject({
@@ -396,8 +392,6 @@ describe('logs on a never-deployed app', () => {
 
   it('ships no action when the app came from --app (the deploy must run from its own checkout)', async () => {
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('tok')
-    vi.spyOn(appTargetModule, 'assertAppTargetResolvable').mockImplementation(() => {})
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(APP_ID)
     vi.spyOn(appTargetModule, 'listApps').mockResolvedValue([
       {
         appId: APP_ID,

@@ -7,10 +7,10 @@
  * There is nothing to set here, so this command only answers.
  */
 
-import { ensureToken } from '../auth'
 import { findAppDir } from '../lib/app-context'
 import { readAppId } from '../lib/app-identity'
-import { resolveAppTarget } from '../lib/app-target'
+import { prepareAppTarget } from '../lib/app-target'
+import { authenticateTarget, APP_ARG } from '../lib/command-target'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { getAppSource, type AppSourceState } from '../lib/source-api'
 import { deployBaseUrl } from '../lib/vc-remote'
@@ -26,12 +26,7 @@ export default defineDeepspaceCommand({
       description: 'No longer accepted — source latches on first use, not by declaration',
       required: false,
     },
-    app: {
-      type: 'string',
-      alias: 'a',
-      description: 'App id or subdomain name (default: current app)',
-      required: false,
-    },
+    app: APP_ARG,
   },
   async run({ args }) {
     if (typeof args.provider === 'string' && args.provider.trim()) {
@@ -46,26 +41,21 @@ export default defineDeepspaceCommand({
         'source_inferred',
       )
     }
-    // Truly read-only: an id-less checkout is REPORTED, never minted. Every
-    // other verb heals through the resolver because it needs the app to do
-    // its work; this one only answers questions, so resolving it must not
-    // register anything.
-    const appArg = typeof args.app === 'string' ? args.app : undefined
-    if (appArg === undefined) {
-      const appDir = findAppDir()
-      if (appDir && !readAppId(appDir)) {
-        if (!args.json) {
-          console.log('App: not registered yet — it registers on first use (deploy, secrets, dev…)')
-          console.log(
-            'Source: unclaimed — first source use latches permanently: a deploy with a GitHub remote claims GitHub; a first push or deploy without one claims DeepSpace.',
-          )
-        }
-        return { data: { appId: null, source: null, revision: 0, registered: false } }
+    // Only source reports a local unregistered app as a successful result.
+    const appDir = args.app === undefined ? findAppDir() : null
+    const localId = appDir ? readAppId(appDir) : null
+    if (appDir && !localId) {
+      if (!args.json) {
+        console.log('App: not registered yet — it registers on first use (deploy, secrets, dev…)')
+        console.log(
+          'Source: unclaimed — first source use latches permanently: a deploy with a GitHub remote claims GitHub; a first push or deploy without one claims DeepSpace.',
+        )
       }
+      return { data: { appId: null, source: null, revision: 0, registered: false } }
     }
-    const token = await ensureToken()
     const deployUrl = deployBaseUrl()
-    const appId = await resolveAppTarget(deployUrl, token, appArg)
+    const target = localId ? { appId: localId } : prepareAppTarget(args.app)
+    const { token, appId } = await authenticateTarget(target, deployUrl)
     const state = await getAppSource(deployUrl, token, appId)
     reportSource(appId, state, args.json)
     return {

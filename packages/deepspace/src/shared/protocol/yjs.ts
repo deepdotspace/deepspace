@@ -9,6 +9,7 @@
  */
 
 import * as Y from 'yjs'
+import { MSG_YJS_AWARENESS, MSG_YJS_SYNC } from './constants'
 
 // Message type constants
 export const MSG_SYNC = 0
@@ -80,37 +81,34 @@ export function hasContent(decoder: { data: Uint8Array; pos: number }): boolean 
 // Sync Protocol
 // ============================================================================
 
-/**
- * Encode sync step 1: our state vector
- */
+/** RecordRoom multiplexes fields by key. A dedicated YjsRoom needs no key. */
+export function syncFrame(docKey: string | undefined, syncType: number, payload: Uint8Array): Uint8Array {
+  const encoder = createEncoder()
+  writeVarUint(encoder, docKey === undefined ? MSG_SYNC : MSG_YJS_SYNC)
+  if (docKey !== undefined) writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
+  writeVarUint(encoder, syncType)
+  writeVarUint8Array(encoder, payload)
+  return toUint8Array(encoder)
+}
+
+export function awarenessFrame(docKey: string | undefined, payload: Uint8Array): Uint8Array {
+  const encoder = createEncoder()
+  writeVarUint(encoder, docKey === undefined ? MSG_AWARENESS : MSG_YJS_AWARENESS)
+  if (docKey !== undefined) writeVarUint8Array(encoder, new TextEncoder().encode(docKey))
+  writeVarUint8Array(encoder, payload)
+  return toUint8Array(encoder)
+}
+
 export function encodeSyncStep1(doc: Y.Doc): Uint8Array {
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_SYNC)
-  writeVarUint(encoder, MSG_SYNC_STEP1)
-  writeVarUint8Array(encoder, Y.encodeStateVector(doc))
-  return toUint8Array(encoder)
+  return syncFrame(undefined, MSG_SYNC_STEP1, Y.encodeStateVector(doc))
 }
 
-/**
- * Encode sync step 2: diff based on received state vector
- */
 export function encodeSyncStep2(doc: Y.Doc, stateVector: Uint8Array): Uint8Array {
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_SYNC)
-  writeVarUint(encoder, MSG_SYNC_STEP2)
-  writeVarUint8Array(encoder, Y.encodeStateAsUpdate(doc, stateVector))
-  return toUint8Array(encoder)
+  return syncFrame(undefined, MSG_SYNC_STEP2, Y.encodeStateAsUpdate(doc, stateVector))
 }
 
-/**
- * Encode an incremental update
- */
 export function encodeUpdate(update: Uint8Array): Uint8Array {
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_SYNC)
-  writeVarUint(encoder, MSG_SYNC_UPDATE)
-  writeVarUint8Array(encoder, update)
-  return toUint8Array(encoder)
+  return syncFrame(undefined, MSG_SYNC_UPDATE, update)
 }
 
 export interface SyncResult {
@@ -133,32 +131,29 @@ export function handleSyncMessage(doc: Y.Doc, data: Uint8Array): SyncResult {
   }
   
   const syncType = readVarUint(decoder)
-  
-  switch (syncType) {
-    case MSG_SYNC_STEP1: {
-      // Received state vector, send our diff
-      const stateVector = readVarUint8Array(decoder)
-      const response = encodeSyncStep2(doc, stateVector)
-      return { type: 'step1', response, stateVector }
-    }
-    
-    case MSG_SYNC_STEP2: {
-      // Received diff, apply it
-      const update = readVarUint8Array(decoder)
-      Y.applyUpdate(doc, update)
-      return { type: 'step2', update }
-    }
-    
-    case MSG_SYNC_UPDATE: {
-      // Received incremental update, apply it
-      const update = readVarUint8Array(decoder)
-      Y.applyUpdate(doc, update)
-      return { type: 'update', update }
-    }
-    
-    default:
-      throw new Error(`Unknown sync type: ${syncType}`)
+  const result = readSyncStep(doc, decoder, syncType)
+  if (!result) throw new Error(`Unknown sync type: ${syncType}`)
+  return result
+}
+
+/** Apply a sync frame after its room header. Preserve origin so a remote update cannot echo. */
+export function readSyncStep(
+  doc: Y.Doc,
+  decoder: ReturnType<typeof createDecoder>,
+  syncType: number,
+  origin?: unknown,
+  docKey?: string,
+): SyncResult | undefined {
+  if (syncType === MSG_SYNC_STEP1) {
+    const stateVector = readVarUint8Array(decoder)
+    const response = syncFrame(docKey, MSG_SYNC_STEP2, Y.encodeStateAsUpdate(doc, stateVector))
+    return { type: 'step1', response, stateVector }
   }
+  // Socket clients can receive newer steps before they upgrade.
+  if (syncType !== MSG_SYNC_STEP2 && syncType !== MSG_SYNC_UPDATE) return
+  const update = readVarUint8Array(decoder)
+  Y.applyUpdate(doc, update, origin)
+  return { type: syncType === MSG_SYNC_STEP2 ? 'step2' : 'update', update }
 }
 
 // ============================================================================
@@ -416,10 +411,7 @@ export class Awareness {
  * Encode a full awareness message
  */
 export function encodeAwarenessMessage(awareness: Awareness, clientIds?: number[]): Uint8Array {
-  const encoder = createEncoder()
-  writeVarUint(encoder, MSG_AWARENESS)
-  writeVarUint8Array(encoder, awareness.encodeUpdate(clientIds))
-  return toUint8Array(encoder)
+  return awarenessFrame(undefined, awareness.encodeUpdate(clientIds))
 }
 
 /**

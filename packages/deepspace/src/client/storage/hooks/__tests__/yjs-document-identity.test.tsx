@@ -3,6 +3,7 @@
 import { act, type ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import * as Y from 'yjs'
+import { useRecordAuth } from '../../context'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MSG_YJS_SYNC } from '@/shared/protocol/constants'
 import {
@@ -15,6 +16,7 @@ import {
   createDecoder,
   createEncoder,
   handleAwarenessMessage,
+  handleSyncMessage,
   readVarUint,
   readVarUint8Array,
   toUint8Array,
@@ -33,6 +35,7 @@ const recordHarness = vi.hoisted(() => {
     binaryHandlers,
     joinHandlers,
     context: {
+      store: {},
       ready: true,
       sendMessage: vi.fn(),
       sendBinary: vi.fn(),
@@ -50,12 +53,16 @@ const recordHarness = vi.hoisted(() => {
   }
 })
 
+vi.mock('../useCollectionScope', () => ({
+  useCollectionScope: () => recordHarness.context,
+}))
+
 vi.mock('../../context', () => ({
-  useRecordContext: () => recordHarness.context,
+  useRecordAuth: vi.fn(),
 }))
 
 vi.mock('../../../auth', () => ({
-  getAuthToken: async () => null,
+  getAuthToken: vi.fn(async () => null),
 }))
 
 type BinaryPayload = ArrayBufferLike | ArrayBufferView
@@ -110,6 +117,16 @@ let root: Root
 let roomResult: UseYjsRoomResult | null = null
 let fieldResult: UseYjsFieldResult | null = null
 let textResult: UseYjsTextResult | null = null
+
+function mockReader(getAuthToken: () => Promise<string | null>, id = 'reader') {
+  vi.mocked(useRecordAuth).mockReturnValue({
+    getAuthToken,
+    userProfile: { id, name: id, email: id + '@example.test' },
+    userProfileLoading: false,
+    refetchUserProfile: async () => {},
+    allowAnonymous: false,
+  })
+}
 
 function RoomProbe({ docId, fieldName = 'content' }: { docId: string; fieldName?: string }) {
   roomResult = useYjsRoom(docId, fieldName)
@@ -242,6 +259,7 @@ function fieldReplyText(data: BinaryPayload, expectedKey: string): string {
 }
 
 beforeEach(() => {
+  vi.mocked(useRecordAuth).mockReset()
   roomResult = null
   fieldResult = null
   textResult = null
@@ -265,6 +283,47 @@ afterEach(async () => {
 })
 
 describe('Yjs document identity ownership', () => {
+  it('uses provider credentials and replaces the document on a reader change in the same room', async () => {
+    const token = vi.fn().mockResolvedValueOnce('a').mockResolvedValueOnce('b')
+    mockReader(token, 'reader-a')
+    await render(<RoomProbe docId="common" />)
+    const first = FakeWebSocket.instances.at(-1)!
+    expect(new URL(first.url).searchParams.get('token')).toBe('a')
+    await act(async () => first.receive(JSON.stringify({ type: 'auth', canWrite: true })))
+    await act(async () => roomResult!.setText('first reader'))
+    const oldDoc = roomResult!.doc
+    const staleEdit = roomResult!.setText
+
+    mockReader(token, 'reader-b')
+    await render(<RoomProbe docId="common" />)
+    const next = FakeWebSocket.instances.at(-1)!
+    expect(first.readyState).toBe(FakeWebSocket.CLOSED)
+    expect(new URL(next.url).searchParams.get('token')).toBe('b')
+    expect(roomResult!.doc).not.toBe(oldDoc)
+    await act(async () => staleEdit('late draft'))
+    expect(roomResult!.canWrite).toBe(false)
+    expect(roomResult!.text).toBe('')
+    await act(async () => next.receive(encodeRoomStep1()))
+    expect(roomReplyText(next.sent[0])).toBe('')
+  })
+
+  it('does not carry a field across record stores with the same document key', async () => {
+    const key = 'documents:record:one:content'
+    await render(<FieldProbe recordId="record:one" />)
+    await act(async () => recordHarness.joinHandlers.get(key)?.(true))
+    await act(async () => fieldResult!.doc.getText('content').insert(0, 'old scope'))
+    const oldDoc = fieldResult!.doc
+    recordHarness.context.store = {}
+    await render(<FieldProbe recordId="record:one" />)
+    expect(fieldResult!.doc).not.toBe(oldDoc)
+    expect(fieldResult!.canWrite).toBe(false)
+    recordHarness.context.sendBinary.mockClear()
+    await act(async () => {
+      for (const handler of recordHarness.binaryHandlers) handler(encodeFieldStep1(key))
+    })
+    expect(fieldReplyText(recordHarness.context.sendBinary.mock.calls[0][0], key)).toBe('')
+  })
+
   it('useYjsRoom cannot answer room B sync with room A state and destroys A resources', async () => {
     await render(<RoomProbe docId="room-a" />)
     const resultA = roomResult!
@@ -328,6 +387,7 @@ describe('Yjs document identity ownership', () => {
     await act(async () => recordHarness.joinHandlers.get(docKeyA)?.(true))
     await act(async () => textResult!.setText('record A text'))
     expect(textResult!.text).toBe('record A text')
+    const staleEdit = textResult!.setText
 
     await render(<TextProbe recordId="record-b" />)
     expect(textResult!.text).toBe('')
@@ -341,11 +401,27 @@ describe('Yjs document identity ownership', () => {
     })
 
     expect(textResult!.synced).toBe(true)
+    await act(async () => staleEdit('late draft'))
     expect(textResult!.text).toBe('record B text')
   })
 })
 
 describe('useYjsRoom transport behavior', () => {
+  it('backs off and retries a rejected token read without opening an anonymous socket', async () => {
+    vi.useFakeTimers()
+    try {
+      const token = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue('jwt')
+      mockReader(token)
+      await render(<RoomProbe docId="room-retry" />)
+      expect(FakeWebSocket.instances).toHaveLength(0)
+      await act(async () => vi.advanceTimersByTimeAsync(1250))
+      expect(FakeWebSocket.instances).toHaveLength(1)
+      expect(new URL(FakeWebSocket.instances[0].url).searchParams.get('token')).toBe('jwt')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('reports transport connectivity and reconnects when the browser returns online', async () => {
     await render(<RoomProbe docId="room-online-state" />)
     const firstSocket = FakeWebSocket.instances.at(-1)!
@@ -490,6 +566,18 @@ describe('useYjsRoom transport behavior', () => {
     }
   })
 
+  it('switches text to the selected field before the new socket handshake', async () => {
+    await render(<RoomProbe docId="room-fields" />)
+    const socket = FakeWebSocket.instances.at(-1)!
+    await act(async () => socket.receive(JSON.stringify({ type: 'auth', canWrite: true })))
+    await act(async () => roomResult!.setText('original'))
+    roomResult!.doc.getText('alternate').insert(0, 'other')
+    await render(<RoomProbe docId="room-fields" fieldName="alternate" />)
+    expect(roomResult!.text).toBe('other')
+    expect(roomResult!.canWrite).toBe(false)
+    expect(roomResult!.synced).toBe(false)
+  })
+
   it('fails write permission closed when a same-room field replaces the socket', async () => {
     await render(<RoomProbe docId="room-field-change" />)
     const oldSocket = FakeWebSocket.instances.at(-1)!
@@ -584,6 +672,19 @@ describe('useYjsRoom transport behavior', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('ignores new sync steps on the socket while the public decoder stays strict', async () => {
+    await render(<RoomProbe docId="room-future" />)
+    const socket = FakeWebSocket.instances.at(-1)!
+    const future = Uint8Array.of(MSG_SYNC, 99)
+    expect(() => handleSyncMessage(roomResult!.doc, future)).toThrow('Unknown sync type: 99')
+    await act(async () => socket.receive(future.buffer))
+    expect(roomResult!.synced).toBe(false)
+    expect(socket.sent).toHaveLength(0)
+    await act(async () => socket.receive(encodeRoomStep1()))
+    expect(roomResult!.synced).toBe(true)
+    expect(socket.sent).toHaveLength(1)
   })
 
   it('ignores a malformed awareness frame and continues processing sync', async () => {

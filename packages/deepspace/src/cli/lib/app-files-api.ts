@@ -23,9 +23,9 @@ import {
   encodeKeyPath,
   formatBytes,
   oversizeMessage,
-  planUploadParts,
   type AppFileScope,
 } from '../../shared/app-files'
+import { uploadMultipart } from '../../shared/multipart-upload'
 
 export { MAX_APP_FILE_BYTES, UPLOAD_PART_BYTES, appFilePath, encodeKeyPath, formatBytes }
 export type { AppFileScope }
@@ -119,7 +119,8 @@ async function request(
     )
   }
   if (res.ok) return res
-  const text = await res.text()
+  // Preserve HTTP status for retry decisions even when the error body is lost.
+  const text = await res.text().catch(() => '')
   let code: string | undefined
   let details: Record<string, unknown> | undefined
   try {
@@ -231,7 +232,18 @@ export async function uploadAppFile(
   }
   const declaredType = contentTypeFor(localPath)
   if (size > UPLOAD_PART_BYTES) {
-    return uploadInParts(baseUrl, token, appId, localPath, key, size, onProgress, scope)
+    const initQuery = `key=${encodeKeyPath(key)}`
+    const { result, parts } = await uploadMultipart({
+      file: await openAsBlob(localPath, { type: declaredType }),
+      name: basename(localPath),
+      requestId: randomUUID(),
+      initQuery,
+      onProgress,
+      invalidResponse: (message, rest) =>
+        new ApiError(message, 0, 'invalid_response', filesPath(appId, rest, scope)),
+      request: (rest, init) => request(baseUrl, token, filesPath(appId, rest, scope), init),
+    })
+    return { key: result.key, name: result.name, size, parts }
   }
   const { blob, contentType } = await multipartBody(localPath, basename(localPath), declaredType)
   const res = await request(baseUrl, token, path, {
@@ -242,129 +254,6 @@ export async function uploadAppFile(
   const body = await readJson<{ key: string; name: string }>(res, path)
   onProgress?.(size, size, 1, 1)
   return { key: body.key, name: body.name, size, parts: 1 }
-}
-
-interface MultipartSession {
-  uploadId: string
-  uploadKey: string
-  reservationId: string
-  partSize: number
-}
-
-/**
- * Worth one more attempt: the platform's own transient answers and a dropped
- * connection. A 4xx is the client's mistake and repeating it wastes a part
- * upload to reach the same refusal.
- */
-function isRetryable(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false
-  return err.status === 0 || err.status === 429 || err.status >= 500
-}
-
-/**
- * The chunked path: init, parts, complete — and abort if anything fails.
- *
- * The server reply must agree with the SDK's fixed part layout. Refusing a
- * mismatch prevents a mixed-version client from uploading bytes the server
- * will reject at completion.
- */
-async function uploadInParts(
-  baseUrl: string,
-  token: string,
-  appId: string,
-  localPath: string,
-  key: string,
-  size: number,
-  onProgress?: UploadProgress,
-  scope: AppFileScope = 'app',
-): Promise<UploadResult> {
-  const contentType = contentTypeFor(localPath)
-  const initPath = filesPath(appId, `/multipart?key=${encodeKeyPath(key)}`, scope)
-  const requestId = randomUUID()
-  const initBody = JSON.stringify({
-    requestId,
-    name: basename(localPath),
-    mimeType: contentType,
-    size,
-  })
-  const sendInit = (): Promise<MultipartSession> =>
-    request(baseUrl, token, initPath, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: initBody,
-    }).then((response) => readJson<MultipartSession>(response, initPath))
-  let session: MultipartSession
-  try {
-    session = await sendInit()
-  } catch (error) {
-    if (!isRetryable(error)) throw error
-    session = await sendInit()
-  }
-
-  const query =
-    `uploadKey=${encodeKeyPath(session.uploadKey)}` +
-    `&uploadId=${encodeURIComponent(session.uploadId)}` +
-    `&reservationId=${encodeURIComponent(session.reservationId)}`
-  if (
-    !session.uploadId ||
-    !session.uploadKey ||
-    !session.reservationId ||
-    session.partSize !== UPLOAD_PART_BYTES
-  ) {
-    throw new ApiError(
-      `The platform returned an unusable part size or multipart session (${session.partSize}).`,
-      0,
-      'invalid_response',
-      initPath,
-    )
-  }
-  const plan = planUploadParts(size)
-  const file = await openAsBlob(localPath, { type: contentType })
-  const uploaded: Array<{ partNumber: number; etag: string }> = []
-  try {
-    for (const part of plan) {
-      const partPath = filesPath(
-        appId,
-        `/multipart/part?${query}&partNumber=${part.partNumber}`,
-        scope,
-      )
-      // The slice is a file-backed range whose exact size becomes the
-      // Content-Length the server requires. It is rebuilt per attempt: a body
-      // is consumed once, so a retry needs its own.
-      const send = (): Promise<Response> =>
-        request(baseUrl, token, partPath, {
-          method: 'PUT',
-          body: file.slice(part.start, part.end, contentType),
-        })
-      const res = await send().catch(async (err: unknown) => {
-        // ONE retry, only for the failures the platform marks retryable —
-        // without it a transient on part 40 of 52 throws away a gibibyte of
-        // completed work. Not a loop: a second failure is the answer.
-        if (!isRetryable(err)) throw err
-        return send()
-      })
-      uploaded.push(await readJson<{ partNumber: number; etag: string }>(res, partPath))
-      onProgress?.(part.end, size, part.partNumber, plan.length)
-    }
-
-    const completePath = filesPath(appId, `/multipart/complete?${query}`, scope)
-    const body = await readJson<{ key: string; name: string }>(
-      await request(baseUrl, token, completePath, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ parts: uploaded }),
-      }),
-      completePath,
-    )
-    return { key: body.key, name: body.name, size, parts: plan.length }
-  } catch (err) {
-    // Release whatever landed. A failed abort must not replace the real
-    // failure — the upload is what the caller asked about.
-    await request(baseUrl, token, filesPath(appId, `/multipart?${query}`, scope), {
-      method: 'DELETE',
-    }).catch(() => undefined)
-    throw err
-  }
 }
 
 export interface ListResult {

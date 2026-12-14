@@ -24,7 +24,7 @@ vi.mock('../session', () => ({
 }))
 vi.mock('../lib/api', () => ({ registerAuthRefresh: vi.fn() }))
 
-import { ensureToken, loginAction, mintAgentToken, SESSION_PATH, TOKEN_PATH } from '../auth'
+import { ensureToken, loginAction, mintAgentToken, sessionClaims, SESSION_PATH, TOKEN_PATH } from '../auth'
 
 beforeEach(() => {
   mocks.exists.mockReset()
@@ -72,6 +72,15 @@ const loginRefusal = {
   code: 'not_authenticated',
   action: undefined,
 }
+
+describe('sessionClaims', () => {
+  it.each([undefined, '', '   ', 42])('refuses unusable subject %j before local setup', (sub) => {
+    const payload = Buffer.from(JSON.stringify({ sub })).toString('base64url')
+    expect(() => sessionClaims('header.' + payload + '.signature')).toThrow(
+      expect.objectContaining(loginRefusal),
+    )
+  })
+})
 
 function jwtExpiringIn(milliseconds: number): string {
   const payload = Buffer.from(

@@ -1126,3 +1126,37 @@ describe('JobRoom — progress', () => {
     expect(final.progress_message).toBeNull()
   })
 })
+
+describe('JobRoom alarm boundaries', () => {
+  it('yields to the next alarm even within the same millisecond', async () => {
+    vi.useFakeTimers()
+    const db = new Database(':memory:')
+    try {
+      const calls: string[] = []
+      const room = makeRoom(db, (job, ctx) => {
+        calls.push(job.type)
+        if (job.type === 'pages' && !job.resumeFrom) {
+          ctx.continue({ page: 2 })
+          room.enqueue('follow-up')
+        }
+        if (job.type === 'retry' && job.attempts === 1) throw new Error('retry')
+      })
+      room.enqueue('pages')
+      room.enqueue('retry', {}, { maxAttempts: 2 })
+      room.enqueue('another')
+      await room.runAlarm()
+      expect(calls).toEqual(['pages', 'retry', 'another'])
+      expect(
+        db.prepare("SELECT attempts, checkpoint FROM jobs WHERE type = 'pages'").get(),
+      ).toEqual({
+        attempts: 1,
+        checkpoint: JSON.stringify({ page: 2 }),
+      })
+      await room.runAlarm()
+      expect(calls.slice(3)).toEqual(['pages', 'retry', 'follow-up'])
+    } finally {
+      db.close()
+      vi.useRealTimers()
+    }
+  })
+})

@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { MAX_UNANSWERED_SENDS, RecordSocket, type RecordStoreLike } from '../record-socket'
+import { MAX_UNANSWERED_SENDS, RecordSocket } from '../record-socket'
 import { WriteUnconfirmedError } from '../errors'
 import { CONFIRMED_WRITE_RETRY_MS, MSG } from '../../../shared/protocol/constants'
 import { RecordStore } from '../store'
@@ -28,70 +28,16 @@ import {
   markAppAvailable,
   resetAppAvailabilityForTests,
 } from '../../platform/app-availability'
-
-// ── fakes ────────────────────────────────────────────────────────────────────
-
-class FakeWebSocket {
-  static instances: FakeWebSocket[] = []
-  readyState = 0 // CONNECTING
-  binaryType = ''
-  sent: string[] = []
-  sentBinary: Uint8Array[] = []
-  onopen: (() => void) | null = null
-  onmessage: ((event: { data: unknown }) => void) | null = null
-  onclose: ((event?: { code?: number; reason?: string }) => void) | null = null
-  onerror: (() => void) | null = null
-
-  constructor(readonly url: string) {
-    FakeWebSocket.instances.push(this)
-  }
-
-  send(data: string | Uint8Array): void {
-    if (typeof data === 'string') this.sent.push(data)
-    else this.sentBinary.push(data)
-  }
-
-  close(): void {
-    this.readyState = 3 // CLOSED
-    this.onclose?.()
-  }
-
-  // test drivers
-  serverOpen(): void {
-    this.readyState = 1 // OPEN
-    this.onopen?.()
-  }
-
-  serverMessage(type: string, payload: unknown): void {
-    this.onmessage?.({ data: JSON.stringify({ type, payload }) })
-  }
-
-  /** Simulate a server-initiated close with a specific code (e.g. 1012). */
-  serverClose(code: number, reason = ''): void {
-    this.readyState = 3
-    this.onclose?.({ code, reason })
-  }
-
-  serverDrop(): void {
-    this.readyState = 3
-    this.onclose?.()
-  }
-
-  sentOfType(type: string): Array<{ type: string; payload: Record<string, unknown> }> {
-    return this.sent
-      .map((s) => JSON.parse(s) as { type: string; payload: Record<string, unknown> })
-      .filter((m) => m.type === type)
-  }
-}
+import { FakeWebSocket } from './fake-record-socket'
 
 function fakeStore() {
-  return {
+  return Object.assign(new RecordStore(), {
     setQueryResult: vi.fn(),
     applyChange: vi.fn(),
     hasRecord: vi.fn(() => false),
     setError: vi.fn(),
     resetToLoading: vi.fn(),
-  } satisfies RecordStoreLike & Record<string, ReturnType<typeof vi.fn>>
+  })
 }
 
 function fakeListeners() {
@@ -156,7 +102,6 @@ describe('access removal with an ID-only delete', () => {
       wsUrl: 'https://example.test',
       WebSocketImpl: FakeWebSocket as unknown as typeof WebSocket,
     })
-    socket.registerSubscription('sub-1', queryKey)
     await socket.connect()
     const ws = FakeWebSocket.instances[0]
     ws.serverOpen()
@@ -269,18 +214,16 @@ describe('registry persistence across socket swaps', () => {
   it('a replacement socket sharing the registries resubscribes the old subscriptions', async () => {
     const store = fakeStore()
     const listeners = fakeListeners()
-    const subscriptions = new Map<string, string>()
     const config = {
       roomId: 'app:test',
       store,
       getToken: async () => 'jwt',
       listeners,
       wsUrl: 'https://example.test',
-      subscriptions,
       WebSocketImpl: FakeWebSocket as unknown as typeof WebSocket,
     }
     const first = new RecordSocket(config)
-    first.registerSubscription('sub-1', QUERY_KEY)
+    store.registerSubscription('sub-1', QUERY_KEY)
     await first.connect('')
     first.destroy()
 
@@ -298,7 +241,7 @@ describe('registry persistence across socket swaps', () => {
 describe('open', () => {
   it('reports connected and re-subscribes every registered query', async () => {
     const h = makeSocket()
-    h.socket.registerSubscription('sub-1', QUERY_KEY)
+    h.store.registerSubscription('sub-1', QUERY_KEY)
     await h.socket.connect()
     h.ws().serverOpen()
 
@@ -330,7 +273,7 @@ describe('close', () => {
     // stayed open indefinitely — so every mechanism below (stale queries,
     // 'disconnected', backoff reconnect) simply never ran.
     const h = makeSocket()
-    h.socket.registerSubscription('sub-1', QUERY_KEY)
+    h.store.registerSubscription('sub-1', QUERY_KEY)
     await h.socket.connect()
     h.ws().serverOpen()
 
@@ -431,7 +374,7 @@ describe('close', () => {
 
   it('resets queries to loading and schedules backoff', async () => {
     const h = makeSocket()
-    h.socket.registerSubscription('sub-1', QUERY_KEY)
+    h.store.registerSubscription('sub-1', QUERY_KEY)
     await h.socket.connect()
     h.ws().serverOpen()
 
@@ -495,7 +438,7 @@ describe('close', () => {
     // client reconnects and re-subscribes so fresh QUERY_RESULTs replace the
     // stale store contents.
     const h = makeSocket()
-    h.socket.registerSubscription('sub-1', QUERY_KEY)
+    h.store.registerSubscription('sub-1', QUERY_KEY)
     await h.socket.connect()
     h.ws().serverOpen()
     // Complete the handshake so the backoff counter is at 0 (next delay = 1s).
@@ -741,11 +684,20 @@ describe('sendConfirmed', () => {
 describe('dispatch', () => {
   async function openSocket() {
     const h = makeSocket()
-    h.socket.registerSubscription('sub-1', QUERY_KEY)
+    h.store.registerSubscription('sub-1', QUERY_KEY)
     await h.socket.connect()
     h.ws().serverOpen()
     return h
   }
+
+  it('ignores malformed envelopes and inherited keys before accepting a valid frame', async () => {
+    const h = await openSocket()
+    for (const data of ['null', '{', '{}', '{"type":"__proto__"}', '{"type":"hasOwnProperty"}']) {
+      h.ws().onmessage?.({ data })
+    }
+    h.ws().serverMessage(MSG.USER_INFO, { role: 'member' })
+    expect(h.listeners.onRole).toHaveBeenCalledExactlyOnceWith('member')
+  })
 
   it('QUERY_RESULT lands in the store under the subscription queryKey', async () => {
     const h = await openSocket()
@@ -779,9 +731,10 @@ describe('dispatch', () => {
     async (_name, query) => {
       const h = makeSocket()
       const queryKey = JSON.stringify(query)
-      h.socket.registerSubscription('windowed-sub', queryKey)
+      h.store.registerSubscription('windowed-sub', queryKey)
       await h.socket.connect()
       h.ws().serverOpen()
+      h.ws().serverMessage(MSG.QUERY_RESULT, { subscriptionId: 'windowed-sub', records: [] })
       const before = h.ws().sentOfType(MSG.SUBSCRIBE).length
 
       h.ws().serverMessage(MSG.RECORD_CHANGE, {
@@ -846,7 +799,7 @@ describe('dispatch', () => {
 
   it('unregistered subscriptions receive nothing', async () => {
     const h = await openSocket()
-    h.socket.unregisterSubscription('sub-1')
+    h.store.unregisterSubscription('sub-1')
     h.ws().serverMessage(MSG.QUERY_RESULT, { subscriptionId: 'sub-1', records: [] })
     expect(h.store.setQueryResult).not.toHaveBeenCalled()
   })
@@ -1092,5 +1045,76 @@ describe('an app that cannot run', () => {
 
     await vi.advanceTimersByTimeAsync(RECHECK_FIRST_DELAYS_MS[0] * 1.1)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('live query refreshes', () => {
+  it('tracks a query added after open, including an error and a late response after release', async () => {
+    const h = makeSocket()
+    await h.socket.connect()
+    h.ws().serverOpen()
+    const key = JSON.stringify({ collection: 'todos', limit: 5 })
+    const release = h.store.subscribe(key, () => {}, h.socket.sendMessage)
+    const subscriptionId = h.store.getSubscriptionId(key)
+    h.ws().serverMessage(MSG.RESUBSCRIBE, {})
+    h.ws().serverMessage(MSG.RESUBSCRIBE, {})
+    expect(h.ws().sentOfType(MSG.SUBSCRIBE)).toHaveLength(1)
+    h.ws().serverMessage(MSG.ERROR, { subscriptionId, error: 'retry' })
+    expect(h.store.setError).toHaveBeenCalledWith(key, 'retry')
+    expect(h.ws().sentOfType(MSG.SUBSCRIBE)).toHaveLength(2)
+    h.ws().serverMessage(MSG.RESUBSCRIBE, {})
+    release()
+    expect(h.ws().sentOfType(MSG.UNSUBSCRIBE)).toHaveLength(1)
+    h.ws().serverMessage(MSG.QUERY_RESULT, { subscriptionId, records: [] })
+    expect(h.store.setQueryResult).not.toHaveBeenCalled()
+    expect(h.ws().sentOfType(MSG.SUBSCRIBE)).toHaveLength(2)
+    h.socket.destroy()
+  })
+
+  it('uses the discovered schema for changes to an existing subscription', async () => {
+    const h = makeSocket()
+    const key = JSON.stringify({ collection: 'todos', where: { done: '1' } })
+    h.store.initQuery(key)
+    await h.socket.connect()
+    h.ws().serverOpen()
+    h.ws().serverMessage(MSG.LIST_SCHEMAS, {
+      schemas: [
+        {
+          name: 'todos',
+          columns: [{ name: 'done', storage: 'number', interpretation: 'boolean' }],
+        },
+      ],
+    })
+    const record = { recordId: 'one', data: { done: true } }
+    h.ws().serverMessage(MSG.RECORD_CHANGE, { collection: 'todos', record, changeType: 'create' })
+    expect(h.store.applyChange).toHaveBeenCalledWith(key, record, 'create')
+    h.socket.destroy()
+  })
+
+  it('coalesces 100 updates while three initial queries are outstanding', async () => {
+    const h = makeSocket()
+    for (let i = 1; i <= 3; i++)
+      h.store.registerSubscription('s' + i, JSON.stringify({ collection: 'todos', limit: i * 10 }))
+    await h.socket.connect()
+    h.ws().serverOpen()
+    const before = h.ws().sentOfType(MSG.SUBSCRIBE).length
+    for (let i = 0; i < 100; i++)
+      h.ws().serverMessage(MSG.RECORD_CHANGE, {
+        collection: 'todos',
+        record: { recordId: 'r' + i, data: {} },
+        changeType: 'create',
+      })
+    const delta = h.ws().sentOfType(MSG.SUBSCRIBE).length - before
+    expect(delta).toBe(0)
+    for (const subscriptionId of ['s1', 's2', 's3']) {
+      h.ws().serverMessage(MSG.QUERY_RESULT, { subscriptionId, records: [] })
+      h.ws().serverMessage(MSG.QUERY_RESULT, { subscriptionId, records: [{ recordId: 'latest' }] })
+    }
+    expect(h.ws().sentOfType(MSG.SUBSCRIBE)).toHaveLength(before + 3)
+    expect(h.store.setQueryResult).toHaveBeenLastCalledWith(
+      JSON.stringify({ collection: 'todos', limit: 30 }),
+      [{ recordId: 'latest' }],
+    )
+    h.socket.destroy()
   })
 })

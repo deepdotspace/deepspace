@@ -26,7 +26,8 @@ import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { apiFetch, apiFetchReadWithRetry, ApiError } from '../lib/api'
 import { InputError } from '../lib/cli-errors'
-import { resolveAppTarget, assertAppTargetResolvable, listApps } from '../lib/app-target'
+import { listApps } from '../lib/app-target'
+import { commandTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import { Refusal } from '../lib/command'
 import { findAppDir } from '../lib/app-context'
 // Whitelisted wire DTO + level set — shared with the platform reader and the
@@ -231,18 +232,8 @@ export default defineCommand({
     description: 'Show production logs for a deployed app (add --follow to tail)',
   },
   args: {
-    app: {
-      type: 'string',
-      alias: 'a',
-      description: 'App id or name (default: DEEPSPACE_APP_ID from the nearest wrangler.toml)',
-      required: false,
-    },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description: 'wrangler.toml [env.<name>] slot — reads that env’s own app id',
-      required: false,
-    },
+    app: APP_ARG,
+    env: ENV_ARG,
     follow: {
       type: 'boolean',
       alias: 'f',
@@ -276,11 +267,6 @@ export default defineCommand({
     },
   },
   async run({ args }) {
-    const envArg = args.env as string | undefined
-    assertAppTargetResolvable(args.app, { wranglerEnv: envArg })
-    const token = await ensureToken()
-    const appId = await resolveAppTarget(DEPLOY_URL, token, args.app, { wranglerEnv: envArg })
-
     if (args.level && !(LOG_LEVELS as readonly string[]).includes(args.level)) {
       throw new InputError(
         `Invalid --level "${args.level}". Use: ${LOG_LEVELS.join(', ')}`,
@@ -301,6 +287,7 @@ export default defineCommand({
     const initialSince = args.since ? parseSince(args.since) : Date.now() - DEFAULT_WINDOW_MS
     const windowLabel = args.since?.trim() || '15m'
 
+    const { token, appId, wranglerEnv } = await commandTarget(args.app, { wranglerEnv: args.env })
     // An app that has never been deployed has no logs and never will until it
     // is: "no logs in the last 15m" would be true and useless. The registry
     // row (`deployedAt`) is the same fact `status` reports; an app the listing
@@ -318,7 +305,7 @@ export default defineCommand({
           ? {
               action: {
                 cwd: appDir,
-                argv: ['deepspace', 'deploy', ...(envArg ? ['--env', envArg] : [])],
+                argv: ['deepspace', 'deploy', ...(wranglerEnv ? ['--env', wranglerEnv] : [])],
               },
             }
           : {},

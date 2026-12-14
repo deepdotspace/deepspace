@@ -17,6 +17,7 @@ describe('ordinary raw project publishing', () => {
       'worker.js': 'export default {}',
       'lib.js': 'export const ok=true',
       'public/index.html': '<h1>Hello</h1>',
+      'public/.assetsignore': 'drafts/**',
       'public/_headers': '/*\n  X-Test: yes',
     })
     expect(artifact.doManifest).toEqual([{ binding: 'BOARD', className: 'Board', sqlite: true }])

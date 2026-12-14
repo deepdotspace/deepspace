@@ -27,6 +27,7 @@
  * `ensureCollectionTable`, and hand-inserted fixtures.
  */
 
+import { columnId } from '../../../shared/record-columns'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import type { ConnectionAttachment } from '../../../shared/protocol/types'
@@ -51,7 +52,6 @@ import {
   BASE_USERS_SCHEMA,
   SchemaRegistry,
   noopPermissionContext,
-  columnId,
   type CollectionSchema,
 } from '../../schemas/registry'
 import { registerUser } from '../users'

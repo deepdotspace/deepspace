@@ -7,15 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const APP = 'app_01HZXYABCDEFGHJKMNPQRSTVWX'
 
-const mocks = vi.hoisted(() => ({
-  ensureToken: vi.fn(async () => 'token'),
-  resolveAppTarget: vi.fn(async () => 'app_01HZXYABCDEFGHJKMNPQRSTVWX'),
-}))
-vi.mock('../../auth', () => ({ ensureToken: mocks.ensureToken }))
-vi.mock('../../lib/app-target', () => ({
-  resolveAppTarget: mocks.resolveAppTarget,
-  assertAppTargetResolvable: () => {},
-}))
+vi.mock('../../auth', () => ({ ensureToken: vi.fn(async () => 'token') }))
 
 import resume from '../resume'
 import { ApiError } from '../../lib/api'
@@ -27,11 +19,13 @@ const command = resume as unknown as {
 }
 
 async function runResume(response: Response, args: Record<string, unknown> = {}) {
-  const fetchSpy = vi.fn(async () => response)
+  const fetchSpy = vi.fn(async (url: string) =>
+    url.endsWith('/api/apps') ? Response.json({ apps: [{ appId: APP, name: 'pulseboard' }] }) : response,
+  )
   vi.stubGlobal('fetch', fetchSpy)
   const lines: string[] = []
   vi.spyOn(console, 'log').mockImplementation((line?: unknown) => lines.push(String(line)))
-  await command.run({ args: { json: true, ...args } })
+  await command.run({ args: { app: APP, json: true, ...args } })
   return { fetchSpy, out: JSON.parse(lines[0]!) as Record<string, unknown> }
 }
 
@@ -53,10 +47,8 @@ describe('app resume', () => {
       { app: 'pulseboard' },
     )
 
-    expect(mocks.resolveAppTarget).toHaveBeenCalledWith(expect.any(String), 'token', 'pulseboard', {
-      wranglerEnv: undefined,
-    })
-    const [url, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit]
+    expect(fetchSpy.mock.calls[0][0]).toMatch(/\/api\/apps$/)
+    const [url, init] = fetchSpy.mock.calls[1] as unknown as [string, RequestInit]
     expect(url).toMatch(new RegExp(`/api/deploy/${APP}/resume$`))
     expect(init.method).toBe('POST')
     expect(init.body ?? null).toBeNull()

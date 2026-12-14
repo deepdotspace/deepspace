@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import activity, { formatEvent, landIndex } from '../activity'
 import type { RemoteActivityEvent } from '../../lib/repo-api'
 import * as authModule from '../../auth'
-import * as appTargetModule from '../../lib/app-target'
 import * as actorLabelsModule from '../../lib/actor-labels'
 import * as repoApiModule from '../../lib/repo-api'
 
@@ -149,9 +148,6 @@ describe('one-shot activity pagination', () => {
       .mockResolvedValueOnce({ events: [ev({})], cursor: 1, hasMore: true })
       .mockResolvedValueOnce({ events: [ev({ seq: 2 })], cursor: 2, hasMore: false })
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-    vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(
-      'app_01ABCDEFGHJKMNPQRSTVWXYZ00',
-    )
     vi.spyOn(actorLabelsModule, 'actorLabels').mockResolvedValue(new Map())
     vi.spyOn(repoApiModule, 'repoApi').mockReturnValue({ listActivity } as never)
     vi.spyOn(console, 'log').mockImplementation(() => {})

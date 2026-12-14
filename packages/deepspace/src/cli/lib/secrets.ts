@@ -67,8 +67,8 @@ export type SecretsDownloadFormat = 'dotenv' | 'json' | 'shell'
 // Every refusal on this surface carries a stable `code` (the contract in
 // docs/platform/cli-contract.md): `InputError`, not a bare Error, is what
 // reaches `--json` as `{ ok:false, code, error }`.
-export function validateConfigName(configName: string): string {
-  if (!CONFIG_NAME_RE.test(configName)) {
+export function validateConfigName(configName: unknown): string {
+  if (typeof configName !== 'string' || !CONFIG_NAME_RE.test(configName)) {
     throw new InputError(
       `Invalid config "${configName}". Use letters, numbers, underscores, or hyphens; start with a letter or number.`,
       'invalid_config_name',
@@ -122,8 +122,8 @@ export function defaultConfigNameForEnv(wranglerEnv?: string): string {
  * from Wrangler's app-slot selection: a staging service run may intentionally
  * use the top-level app id while selecting a named secrets config. */
 export function resolveSecretsConfigName(raw: unknown, wranglerEnv?: string): string {
-  const value = typeof raw === 'string' ? raw.trim() : undefined
-  return validateConfigName(value ?? defaultConfigNameForEnv(wranglerEnv))
+  if (raw === undefined) return validateConfigName(defaultConfigNameForEnv(wranglerEnv))
+  return validateConfigName(typeof raw === 'string' ? raw.trim() : raw)
 }
 
 // ── HTTP plumbing ────────────────────────────────────────────────────────────

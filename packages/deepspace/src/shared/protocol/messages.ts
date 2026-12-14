@@ -67,6 +67,7 @@
  */
 
 import { MSG } from './constants'
+import type { CanvasEdit } from '../canvas'
 
 // =============================================================================
 // Envelope + helpers
@@ -135,13 +136,8 @@ export type ClientMessage =
   // `unknown` here (rather than `Record<string, unknown>`) so closed
   // concrete shape types pass assignability without index signatures.
   | BaseMessage<typeof MSG.CANVAS_ADD, unknown>
-  | BaseMessage<typeof MSG.CANVAS_MOVE, { shapeId: string; x: number; y: number }>
-  | BaseMessage<
-      typeof MSG.CANVAS_RESIZE,
-      { shapeId: string; width: number; height: number; x?: number; y?: number }
-    >
+  | CanvasEdit
   | BaseMessage<typeof MSG.CANVAS_DELETE, { shapeId: string }>
-  | BaseMessage<typeof MSG.CANVAS_UPDATE, { shapeId: string; props: Record<string, unknown> }>
   // Flat payload in the client→server direction, matching `CANVAS_ADD`.
   | BaseMessage<typeof MSG.CANVAS_VIEWPORT, unknown>
   | BaseMessage<typeof MSG.CANVAS_UNDO, EmptyPayload>
@@ -231,13 +227,8 @@ export type ServerMessage =
   // server/rooms/canvas-room.ts:onConnect.
   | BaseMessage<typeof MSG.CANVAS_SHAPES, { shapes: unknown[]; viewports: unknown[] }>
   | BaseMessage<typeof MSG.CANVAS_ADD, { shape: unknown }>
-  | BaseMessage<typeof MSG.CANVAS_MOVE, { shapeId: string; x: number; y: number }>
-  | BaseMessage<
-      typeof MSG.CANVAS_RESIZE,
-      { shapeId: string; width: number; height: number; x?: number; y?: number }
-    >
+  | CanvasEdit
   | BaseMessage<typeof MSG.CANVAS_DELETE, { shapeId: string }>
-  | BaseMessage<typeof MSG.CANVAS_UPDATE, { shapeId: string; props: Record<string, unknown> }>
   | BaseMessage<
       typeof MSG.CANVAS_VIEWPORT,
       { viewport: unknown } | { userId: string; removed: true }
@@ -405,13 +396,10 @@ export const serverBuild = {
   canvasShapes: (shapes: unknown[], viewports: unknown[]) =>
     ({ type: MSG.CANVAS_SHAPES, payload: { shapes, viewports } }) as const,
   canvasAdd: (shape: unknown) => ({ type: MSG.CANVAS_ADD, payload: { shape } }) as const,
-  canvasMove: (shapeId: string, x: number, y: number) =>
-    ({ type: MSG.CANVAS_MOVE, payload: { shapeId, x, y } }) as const,
-  canvasResize: (shapeId: string, width: number, height: number, x?: number, y?: number) =>
-    ({ type: MSG.CANVAS_RESIZE, payload: { shapeId, width, height, x, y } }) as const,
-  canvasDelete: (shapeId: string) => ({ type: MSG.CANVAS_DELETE, payload: { shapeId } }) as const,
-  canvasUpdate: (shapeId: string, props: Record<string, unknown>) =>
-    ({ type: MSG.CANVAS_UPDATE, payload: { shapeId, props } }) as const,
+  canvasMove: clientBuild.canvasMove,
+  canvasResize: clientBuild.canvasResize,
+  canvasDelete: clientBuild.canvasDelete,
+  canvasUpdate: clientBuild.canvasUpdate,
   canvasViewport: (viewport: unknown) =>
     ({ type: MSG.CANVAS_VIEWPORT, payload: { viewport } }) as const,
   canvasViewportRemoved: (userId: string) =>
@@ -522,21 +510,18 @@ export function dispatch<M extends BaseMessage<string, unknown> = ProtocolMessag
   raw: unknown,
   handlers: MessageHandlers<M>,
 ): boolean {
-  let msg: { type?: unknown; payload?: unknown }
   if (typeof raw === 'string') {
     try {
-      msg = JSON.parse(raw) as { type?: unknown; payload?: unknown }
+      raw = JSON.parse(raw)
     } catch {
       return false
     }
-  } else if (raw && typeof raw === 'object') {
-    msg = raw as { type?: unknown; payload?: unknown }
-  } else {
-    return false
   }
-  if (typeof msg.type !== 'string') return false
+  if (!raw || typeof raw !== 'object') return false
+  const msg = raw as { type?: unknown; payload?: unknown }
+  if (typeof msg.type !== 'string' || !Object.hasOwn(handlers, msg.type)) return false
   const handler = (handlers as Record<string, ((payload: unknown) => void) | undefined>)[msg.type]
-  if (!handler) return false
+  if (typeof handler !== 'function') return false
   handler(msg.payload)
   return true
 }

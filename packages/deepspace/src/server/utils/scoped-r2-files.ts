@@ -56,16 +56,17 @@ import {
   oversizeRequestMessage,
   storageLimitForTier,
   storageQuotaMessage,
+  uploadPartCount,
+  uploadPartRange,
   type AppFileScope,
 } from '../../shared/app-files'
 import {
-  activateMultipartReservation,
+  admitMultipartStorage,
   admitStorage,
   markQuotaDirty,
-  multipartMarkerKey,
   quotaUnavailable,
   readMultipartReservation,
-  refreshMultipartReservation,
+  updateMultipartReservation,
   releaseQuotaMarker,
   storageUsage,
 } from './r2-storage-quota'
@@ -310,6 +311,17 @@ function anchorKey(
     : fail(403, 'Access denied: key belongs to a private scope', 'forbidden')
 }
 
+interface FilesContext {
+  request: Request
+  url: URL
+  bucket: R2Bucket
+  auth: ScopedR2Auth
+  prefix: string
+  excludedPrefixes: readonly string[]
+  scope: AppFileScope
+  basePath: string
+}
+
 /**
  * The handler's own verbs: subpaths that name an operation rather than a key.
  *
@@ -317,12 +329,12 @@ function anchorKey(
  * caller's key under the app's prefix before dispatching here, and a verb must
  * arrive un-prefixed — so both sides read this one table and cannot drift.
  */
-const VERB_ROUTES = new Set([
-  'POST upload',
-  'POST multipart',
-  'DELETE multipart',
-  'PUT multipart/part',
-  'POST multipart/complete',
+const VERB_ROUTES = new Map<string, (ctx: FilesContext) => Promise<Response>>([
+  ['POST upload', handleUpload],
+  ['POST multipart', multipartInit],
+  ['DELETE multipart', multipartAbort],
+  ['PUT multipart/part', multipartPart],
+  ['POST multipart/complete', multipartComplete],
 ])
 
 export function isFilesVerbPath(method: string, subpath: string): boolean {
@@ -476,47 +488,35 @@ export function createScopedR2Handler(config: ScopedR2Config): ScopedR2Handler {
     const excludedPrefixes = result.excludedPrefixes ?? []
 
     // ── Upload: one request, or a chunked session ───────────────────────
-    if (isFilesVerbPath(request.method, subpath)) {
+    const ctx = {
+      request,
+      url,
+      bucket,
+      auth,
+      prefix,
+      excludedPrefixes,
+      scope,
+      basePath,
+    } satisfies FilesContext
+    const upload = VERB_ROUTES.get(`${request.method} ${subpath}`)
+    if (upload) {
       if (requireAuthForMutations && !auth.userId) {
         // Nothing past this point reads the body, so tell the client rather
         // than leaving the runtime to tear the connection down mid-upload.
         await request.body?.cancel().catch(() => undefined)
         return fail(401, 'Authentication required', 'unauthorized')
       }
-      return subpath === 'upload'
-        ? handleUpload(request, url, bucket, prefix, excludedPrefixes, auth, scope, basePath)
-        : handleMultipart(
-            request,
-            url,
-            bucket,
-            prefix,
-            excludedPrefixes,
-            auth,
-            scope,
-            subpath,
-            basePath,
-          )
+      return upload(ctx)
     }
 
     // ── List ────────────────────────────────────────────────────────────
     if (!subpath && request.method === 'GET') {
-      return handleList(bucket, prefix, excludedPrefixes, url, scope, auth, basePath)
+      return handleList(ctx)
     }
 
-    // ── Download (HEAD answers with the GET's headers and no body) ──────
-    if (subpath && (request.method === 'GET' || request.method === 'HEAD')) {
-      if (!isKeyWithinScope(subpath, prefix, excludedPrefixes)) {
-        return Response.json(
-          { error: 'Access denied: key outside scope' },
-          { status: 403, headers: CORS_HEADERS },
-        )
-      }
-      return handleDownload(request, bucket, subpath, scope)
-    }
-
-    // ── Delete ──────────────────────────────────────────────────────────
-    if (subpath && request.method === 'DELETE') {
-      if (requireAuthForMutations && !auth.userId) {
+    const read = request.method === 'GET' || request.method === 'HEAD'
+    if (subpath && (read || request.method === 'DELETE')) {
+      if (!read && requireAuthForMutations && !auth.userId) {
         return Response.json(
           { error: 'Authentication required' },
           { status: 401, headers: CORS_HEADERS },
@@ -528,6 +528,8 @@ export function createScopedR2Handler(config: ScopedR2Config): ScopedR2Handler {
           { status: 403, headers: CORS_HEADERS },
         )
       }
+      if (read) return handleDownload(request, bucket, subpath, scope)
+
       // R2 deletes are idempotent, so a typo'd key used to report exactly what
       // a real one did. Report which happened — but keep the 200: this is a
       // shipped API and deployed apps branch on `res.ok`, so turning an
@@ -554,16 +556,8 @@ export function createScopedR2Handler(config: ScopedR2Config): ScopedR2Handler {
 // Operation Handlers
 // ============================================================================
 
-async function handleUpload(
-  request: Request,
-  url: URL,
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  auth: ScopedR2Auth,
-  scope: string,
-  basePath: string,
-): Promise<Response> {
+async function handleUpload(ctx: FilesContext): Promise<Response> {
+  const { request, url, bucket, auth } = ctx
   try {
     // Before anything reads the body.
     const declaredBytes = declaredLength(request, 'File uploads')
@@ -601,7 +595,7 @@ async function handleUpload(
 
     const mimeType = resolveMimeType(rawMimeType)
 
-    const located = locateUpload(url, prefix, excludedPrefixes, fileName)
+    const located = locateUpload(ctx, fileName)
     if (located instanceof Response) return located
 
     // Only an explicit `?key=` can replace something; generated keys are fresh.
@@ -621,7 +615,7 @@ async function handleUpload(
         customMetadata: fileMetadata(fileName, auth.userId),
       })
       if (!written) {
-        await releaseQuotaMarker(bucket, auth.storage, admission.markerKey, true)
+        await releaseQuotaMarker(bucket, auth.storage, admission.marker, true)
         return fail(
           409,
           'The file changed while this upload was being admitted. Retry the upload.',
@@ -629,16 +623,16 @@ async function handleUpload(
         )
       }
     } catch (error) {
-      await releaseQuotaMarker(bucket, auth.storage, admission.markerKey, true)
+      await releaseQuotaMarker(bucket, auth.storage, admission.marker, true)
       throw error
     }
     await releaseQuotaMarker(
       bucket,
       auth.storage,
-      admission.markerKey,
-      admission.markerKey !== null || fileData.byteLength < replacedBytes,
+      admission.marker,
+      admission.marker !== null || fileData.byteLength < replacedBytes,
     )
-    return storedFileJson(located.key, prefix, fileName, url, scope, basePath)
+    return storedFileJson(ctx, located.key, fileName)
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Upload failed'
     console.error('[handleUpload] Error:', msg, err instanceof Error ? err.stack : '')
@@ -655,9 +649,7 @@ async function handleUpload(
  * other. Both paths use it, so "which key" is decided once.
  */
 function locateUpload(
-  url: URL,
-  prefix: string,
-  excludedPrefixes: readonly string[],
+  { url, prefix, excludedPrefixes }: FilesContext,
   fileName: string,
   generatedId?: string,
 ): { key: string; subkey: string } | Response {
@@ -687,24 +679,15 @@ function fileMetadata(
 }
 
 /** The one success shape for a stored file, whichever path stored it. */
-function storedFileJson(
-  key: string,
-  prefix: string,
-  name: string,
-  url: URL,
-  scope: string,
-  basePath: string,
-): Response {
+function fileLocation({ basePath, url, scope, prefix }: FilesContext, key: string) {
   const fileUrl = new URL(`${basePath}/${encodeKeyPath(key)}`, url.origin)
   fileUrl.searchParams.set('scope', scope)
+  return { key, relativeKey: scopeRelativeKey(key, prefix), url: fileUrl.toString() }
+}
+
+function storedFileJson(ctx: FilesContext, key: string, name: string): Response {
   return Response.json(
-    {
-      success: true,
-      key,
-      relativeKey: scopeRelativeKey(key, prefix),
-      url: fileUrl.toString(),
-      name,
-    },
+    { success: true, ...fileLocation(ctx, key), name },
     { headers: CORS_HEADERS },
   )
 }
@@ -749,11 +732,11 @@ interface MultipartSessionRef {
 }
 
 /** Resolve the session a part/complete/abort call names. */
-function resolveSession(
-  url: URL,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-): MultipartSessionRef | Response {
+function resolveSession({
+  url,
+  prefix,
+  excludedPrefixes,
+}: FilesContext): MultipartSessionRef | Response {
   const uploadKey = url.searchParams.get('uploadKey')
   const uploadId = url.searchParams.get('uploadId')
   const reservationId = url.searchParams.get('reservationId')
@@ -769,16 +752,32 @@ function resolveSession(
     : { key: anchored.key, uploadKey, uploadId, reservationId }
 }
 
-function reservationMatches(
-  reservation: MultipartQuotaReservation,
-  session: MultipartSessionRef,
-): boolean {
-  return (
-    reservation.admitted &&
-    reservation.uploadId === session.uploadId &&
-    reservation.objectKey === session.key &&
-    reservation.uploadKey === session.uploadKey
+function unknownUpload(): Response {
+  return fail(
+    404,
+    'That upload does not exist — it was completed, abandoned, or expired. Start a new one.',
+    'unknown_upload',
   )
+}
+
+/** A missing marker may mean completed, expired or unmanaged. Each verb handles that separately. */
+async function sessionReservation(
+  { bucket, auth }: FilesContext,
+  session: MultipartSessionRef,
+): Promise<MultipartQuotaReservation | Response | null> {
+  const reservation = await readMultipartReservation(bucket, auth.storage, session.reservationId)
+  if (reservation === 'invalid') {
+    return quotaUnavailable('This upload reservation could not be read. Retry shortly.')
+  }
+  if (
+    reservation &&
+    (!reservation.admitted ||
+      reservation.uploadId !== session.uploadId ||
+      reservation.objectKey !== session.key ||
+      reservation.uploadKey !== session.uploadKey)
+  )
+    return unknownUpload()
+  return reservation
 }
 
 function multipartSessionJson(
@@ -799,24 +798,12 @@ function multipartSessionJson(
   )
 }
 
-function multipartPartCount(declaredBytes: number): number {
-  return Math.ceil(declaredBytes / UPLOAD_PART_BYTES)
-}
-
-function expectedMultipartPartBytes(declaredBytes: number, partNumber: number): number | null {
-  const partCount = multipartPartCount(declaredBytes)
-  if (partNumber < 1 || partNumber > partCount) return null
-  return partNumber === partCount
-    ? declaredBytes - (partCount - 1) * UPLOAD_PART_BYTES
-    : UPLOAD_PART_BYTES
-}
-
 function multipartLayoutError(declaredBytes: number): Response {
   return fail(
     400,
-    `This upload must use ${multipartPartCount(declaredBytes)} sequential part(s) at the advertised ${formatBytes(UPLOAD_PART_BYTES)} size, except for the final remainder.`,
+    `This upload must use ${uploadPartCount(declaredBytes)} sequential part(s) at the advertised ${formatBytes(UPLOAD_PART_BYTES)} size, except for the final remainder.`,
     'bad_part_layout',
-    { partSize: UPLOAD_PART_BYTES, partCount: multipartPartCount(declaredBytes) },
+    { partSize: UPLOAD_PART_BYTES, partCount: uploadPartCount(declaredBytes) },
   )
 }
 
@@ -859,29 +846,6 @@ async function streamPart(
   return { ok: true, part: uploaded.value }
 }
 
-async function handleMultipart(
-  request: Request,
-  url: URL,
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  auth: ScopedR2Auth,
-  scope: string,
-  subpath: string,
-  basePath: string,
-): Promise<Response> {
-  if (subpath === 'multipart' && request.method === 'POST') {
-    return multipartInit(request, url, bucket, prefix, excludedPrefixes, auth)
-  }
-  if (subpath === 'multipart/part') {
-    return multipartPart(request, url, bucket, prefix, excludedPrefixes, auth)
-  }
-  if (subpath === 'multipart/complete') {
-    return multipartComplete(request, url, bucket, prefix, excludedPrefixes, auth, scope, basePath)
-  }
-  return multipartAbort(url, bucket, prefix, excludedPrefixes, auth)
-}
-
 /**
  * Begin a chunked upload.
  *
@@ -891,22 +855,16 @@ async function handleMultipart(
  * part to be exactly the same size, so the server owning that number is what
  * keeps a client from assembling an upload R2 will refuse.
  */
-async function multipartInit(
-  request: Request,
-  url: URL,
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  auth: ScopedR2Auth,
-): Promise<Response> {
+async function multipartInit(ctx: FilesContext): Promise<Response> {
+  const { request, bucket, auth } = ctx
   const body = await readControlJson(request)
   if (body instanceof Response) return body
 
   const size = body.size
-  if (!Number.isSafeInteger(size) || (size as number) <= 0) {
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) {
     return fail(400, 'size must be a positive integer number of bytes', 'bad_request')
   }
-  const tooBig = overCeiling(size as number)
+  const tooBig = overCeiling(size)
   if (tooBig) return tooBig
 
   const name = typeof body.name === 'string' ? body.name.trim() : ''
@@ -924,7 +882,7 @@ async function multipartInit(
 
   // A caller-generated request id makes the server-generated key stable across
   // an init retry whose first response was lost.
-  const located = locateUpload(url, prefix, excludedPrefixes, name, requestId)
+  const located = locateUpload(ctx, name, requestId)
   if (located instanceof Response) return located
 
   // A completed request id is terminal. Reusing it could make a failed
@@ -939,80 +897,63 @@ async function multipartInit(
     )
   }
 
+  const sameRequest = (reservation: MultipartQuotaReservation) =>
+    reservation.objectKey === located.key &&
+    reservation.uploadKey === located.subkey &&
+    reservation.declaredBytes === size
+
   const existing = await readMultipartReservation(bucket, auth.storage, requestId)
   if (existing === 'invalid') {
     return quotaUnavailable('This upload reservation could not be read. Retry shortly.')
   }
   if (existing) {
-    const sameRequest =
-      existing.objectKey === located.key &&
-      existing.uploadKey === located.subkey &&
-      existing.declaredBytes === size
-    return sameRequest && existing.admitted
+    if (!sameRequest(existing)) {
+      return fail(
+        409,
+        'requestId already belongs to a different multipart upload.',
+        'request_id_conflict',
+      )
+    }
+    if (existing.reservedBytes === 0) return unknownUpload()
+    return existing.admitted
       ? multipartSessionJson(existing.uploadId, existing.uploadKey, requestId)
-      : sameRequest
-        ? quotaUnavailable('This upload is still being initialized. Retry shortly.')
-        : fail(
-            409,
-            'requestId already belongs to a different multipart upload.',
-            'request_id_conflict',
-          )
+      : quotaUnavailable('This upload is still being initialized. Retry shortly.')
   }
 
   let upload: R2MultipartUpload
   try {
     upload = await bucket.createMultipartUpload(located.key, {
       httpMetadata: { contentType: mimeType },
-      customMetadata: fileMetadata(name, auth.userId, requestId, size as number),
+      customMetadata: fileMetadata(name, auth.userId, requestId, size),
     })
   } catch (error) {
     return multipartFailure(error)
   }
 
-  const marker = auth.storage
-    ? {
-        key: multipartMarkerKey(auth.storage, requestId),
-        body: JSON.stringify({
-          version: 1,
-          reservationId: requestId,
-          uploadId: upload.uploadId,
-          objectKey: located.key,
-          uploadKey: located.subkey,
-          admitted: false,
-          declaredBytes: size,
-        }),
-        metadata: {
-          quotaKind: 'multipart',
-          active: 'false',
-        },
+  if (auth.storage) {
+    const refusal = await admitMultipartStorage(bucket, auth.storage, {
+      reservationId: requestId,
+      uploadId: upload.uploadId,
+      objectKey: located.key,
+      uploadKey: located.subkey,
+      declaredBytes: size,
+    })
+    if (refusal) {
+      await upload.abort().catch(() => undefined)
+      if (refusal.status === 409) {
+        const winner = await readMultipartReservation(bucket, auth.storage, requestId)
+        if (
+          winner &&
+          winner !== 'invalid' &&
+          winner.admitted &&
+          winner.reservedBytes > 0 &&
+          sameRequest(winner)
+        ) {
+          return multipartSessionJson(winner.uploadId, winner.uploadKey, requestId)
+        }
       }
-    : undefined
-  // Small multipart calls remain part of the plain HTTP contract. Charge at
-  // least one R2 minimum part so one-byte sessions cannot create an unbounded
-  // number of week-long uploads inside a byte quota.
-  const reservedBytes = Math.max(size as number, 5 * 1024 * 1024)
-  const admission = await admitStorage(bucket, auth.storage, reservedBytes, 0, marker)
-  if (admission instanceof Response) {
-    await upload.abort().catch(() => undefined)
-    if (admission.status === 409 && auth.storage) {
-      const winner = await readMultipartReservation(bucket, auth.storage, requestId)
-      if (
-        winner &&
-        winner !== 'invalid' &&
-        winner.objectKey === located.key &&
-        winner.uploadKey === located.subkey &&
-        winner.declaredBytes === size &&
-        winner.admitted
-      ) {
-        return multipartSessionJson(winner.uploadId, winner.uploadKey, requestId)
-      }
+      return refusal
     }
-    return admission
-  }
-  if (auth.storage && !(await activateMultipartReservation(bucket, auth.storage, requestId))) {
-    await upload.abort().catch(() => undefined)
-    await releaseQuotaMarker(bucket, auth.storage, admission.markerKey, true)
-    return quotaUnavailable('This upload reservation could not be finalized. Retry shortly.')
   }
   return multipartSessionJson(upload.uploadId, located.subkey, requestId)
 }
@@ -1034,20 +975,14 @@ async function abandonMultipart(
     result = 'absent'
   }
   if (reservation) {
-    if (!(await releaseQuotaMarker(bucket, auth.storage, reservation.key, true))) return 'failed'
+    if (!(await releaseQuotaMarker(bucket, auth.storage, reservation, true))) return 'failed'
   }
   return result
 }
 
 /** Send one part. The body is streamed; it is never held whole. */
-async function multipartPart(
-  request: Request,
-  url: URL,
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  auth: ScopedR2Auth,
-): Promise<Response> {
+async function multipartPart(ctx: FilesContext): Promise<Response> {
+  const { request, url, bucket, auth } = ctx
   const refuse = async (response: Response): Promise<Response> => {
     await request.body?.cancel().catch(() => undefined)
     return response
@@ -1065,62 +1000,31 @@ async function multipartPart(
     )
   }
 
-  const session = resolveSession(url, prefix, excludedPrefixes)
+  const session = resolveSession(ctx)
   if (session instanceof Response) return refuse(session)
   if (!request.body) return fail(400, 'A part body is required', 'bad_request')
 
-  const reservation = await readMultipartReservation(bucket, auth.storage, session.reservationId)
-  if (reservation === 'invalid') {
-    return refuse(quotaUnavailable('This upload reservation could not be read. Retry shortly.'))
-  }
-  if (auth.storage && reservation && !reservationMatches(reservation, session)) {
-    return refuse(
-      fail(
-        404,
-        'That upload does not exist — it was completed, abandoned, or expired. Start a new one.',
-        'unknown_upload',
-      ),
-    )
-  }
-  if (auth.storage && !reservation) {
-    return refuse(
-      fail(
-        404,
-        'That upload does not exist — it was completed, abandoned, or expired. Start a new one.',
-        'unknown_upload',
-      ),
-    )
-  }
-
-  if (reservation) {
-    const expectedBytes = expectedMultipartPartBytes(reservation.declaredBytes, partNumber)
-    if (expectedBytes === null || declaredBytes !== expectedBytes) {
+  const reservation = await sessionReservation(ctx, session)
+  if (reservation instanceof Response) return refuse(reservation)
+  if (auth.storage) {
+    if (!reservation) return refuse(unknownUpload())
+    const { start, end } = uploadPartRange(reservation.declaredBytes, partNumber)
+    if (end <= start || declaredBytes !== end - start) {
       return refuse(multipartLayoutError(reservation.declaredBytes))
     }
-  }
-
-  // Refresh the session lease before R2 accepts the stream. The declared total
-  // determines every valid part number and length, so no per-part ledger is
-  // needed: retries are identical by construction.
-  const refreshed = await refreshMultipartReservation(
-    bucket,
-    auth.storage,
-    session.reservationId,
-    session.uploadId,
-    session.key,
-  )
-  if (auth.storage && (refreshed === null || refreshed === 'invalid')) {
-    return refuse(quotaUnavailable('This upload reservation is missing or invalid.'))
-  }
-  if (refreshed === 'busy') {
-    return refuse(quotaUnavailable('This upload reservation is busy. Retry the part shortly.'))
+    // Renew the lease before R2 accepts the stream. No per-part ledger is needed.
+    const result = await updateMultipartReservation(bucket, auth.storage, { refresh: reservation })
+    if (result === 'invalid')
+      return refuse(quotaUnavailable('This upload reservation is missing or invalid.'))
+    if (result === 'busy')
+      return refuse(quotaUnavailable('This upload reservation is busy. Retry the part shortly.'))
   }
 
   const upload = bucket.resumeMultipartUpload(session.key, session.uploadId)
   const stored = await streamPart(upload, partNumber, request.body, declaredBytes)
   if (!stored.ok) {
     if (r2ErrorCode(stored.error) === 10024 && reservation) {
-      await releaseQuotaMarker(bucket, auth.storage, reservation.key, true)
+      await releaseQuotaMarker(bucket, auth.storage, reservation, true)
     }
     return stored.lengthMismatch
       ? fail(
@@ -1145,16 +1049,12 @@ async function completedReservationObject(
 }
 
 async function finishCompletedMultipart(
-  bucket: R2Bucket,
+  ctx: FilesContext,
   session: MultipartSessionRef,
   reservation: MultipartQuotaReservation | null,
   object: R2Object,
-  auth: ScopedR2Auth,
-  url: URL,
-  scope: string,
-  prefix: string,
-  basePath: string,
 ): Promise<Response> {
+  const { bucket, auth } = ctx
   const declaredMetadata = Number(object.customMetadata?.declaredBytes)
   const declaredBytes =
     reservation?.declaredBytes ??
@@ -1184,79 +1084,32 @@ async function finishCompletedMultipart(
       return quotaUnavailable('The invalid assembled file could not be removed. Retry completion.')
     }
     if (reservation) {
-      const cleaned = await releaseQuotaMarker(bucket, auth.storage, reservation.key, true)
+      const cleaned = await releaseQuotaMarker(bucket, auth.storage, reservation, true)
       if (!cleaned) return quotaUnavailable('The upload was removed, but cleanup must be retried.')
     }
     return refusal
   }
   if (reservation) {
-    const cleaned = await releaseQuotaMarker(bucket, auth.storage, reservation.key, true)
+    const cleaned = await releaseQuotaMarker(bucket, auth.storage, reservation, true)
     if (!cleaned) {
       return quotaUnavailable('The file was stored, but its reservation cleanup must be retried.')
     }
   }
   const name = object.customMetadata?.originalName ?? session.uploadKey.split('/').pop() ?? 'file'
-  return storedFileJson(session.key, prefix, name, url, scope, basePath)
+  return storedFileJson(ctx, session.key, name)
 }
 
-/**
- * Assemble the parts. Completion is idempotent: if R2 committed the object but
- * the response or marker cleanup was interrupted, a retry recognizes the
- * reservation id stored on the object and finishes cleanup.
- */
-async function multipartComplete(
-  request: Request,
-  url: URL,
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  auth: ScopedR2Auth,
-  scope: string,
-  basePath: string,
-): Promise<Response> {
-  const body = await readControlJson(request)
-  if (body instanceof Response) return body
-  const session = resolveSession(url, prefix, excludedPrefixes)
-  if (session instanceof Response) return session
-
-  const reservation = await readMultipartReservation(bucket, auth.storage, session.reservationId)
-  if (reservation === 'invalid') {
-    return quotaUnavailable('This upload reservation could not be read. Retry shortly.')
-  }
-  if (auth.storage && reservation && !reservationMatches(reservation, session)) {
-    return fail(
-      404,
-      'That upload does not exist — it was completed, abandoned, or expired. Start a new one.',
-      'unknown_upload',
-    )
-  }
-  if (auth.storage && !reservation) {
-    const completed = await completedReservationObject(bucket, session)
-    if (completed) {
-      return finishCompletedMultipart(
-        bucket,
-        session,
-        null,
-        completed,
-        auth,
-        url,
-        scope,
-        prefix,
-        basePath,
-      )
-    }
-    await abandonMultipart(bucket, session, auth, null)
-    return quotaUnavailable('This upload reservation is missing or does not match.')
-  }
-
-  const raw = body.parts
+function completionParts(
+  raw: unknown,
+  reservation: MultipartQuotaReservation | null,
+): R2UploadedPart[] | Response {
   if (!Array.isArray(raw) || raw.length === 0) {
     return fail(400, 'parts must be a non-empty array', 'bad_request')
   }
   if (raw.length > MAX_UPLOAD_PARTS) {
     return fail(400, `An upload may have at most ${MAX_UPLOAD_PARTS} parts`, 'bad_request')
   }
-  if (reservation && raw.length !== multipartPartCount(reservation.declaredBytes)) {
+  if (reservation && raw.length !== uploadPartCount(reservation.declaredBytes)) {
     return multipartLayoutError(reservation.declaredBytes)
   }
   const parts: R2UploadedPart[] = []
@@ -1282,41 +1135,46 @@ async function multipartComplete(
     parts.push({ partNumber: partNumber as number, etag })
   }
 
-  let object: R2Object
-  try {
-    object = await bucket.resumeMultipartUpload(session.key, session.uploadId).complete(parts)
-  } catch (error) {
-    const completed = await completedReservationObject(bucket, session)
-    if (completed) {
-      return finishCompletedMultipart(
-        bucket,
-        session,
-        reservation,
-        completed,
-        auth,
-        url,
-        scope,
-        prefix,
-        basePath,
-      )
-    }
-    if (r2ErrorCode(error) === 10024 && reservation) {
-      await releaseQuotaMarker(bucket, auth.storage, reservation.key, true)
-    }
-    return multipartFailure(error)
-  }
+  return parts
+}
 
-  return finishCompletedMultipart(
-    bucket,
-    session,
-    reservation,
-    object,
-    auth,
-    url,
-    scope,
-    prefix,
-    basePath,
-  )
+/**
+ * Assemble the parts. Completion is idempotent: if R2 committed the object but
+ * the response or marker cleanup was interrupted, a retry recognizes the
+ * reservation id stored on the object and finishes cleanup.
+ */
+async function multipartComplete(ctx: FilesContext): Promise<Response> {
+  const { request, bucket, auth } = ctx
+  const body = await readControlJson(request)
+  if (body instanceof Response) return body
+  const session = resolveSession(ctx)
+  if (session instanceof Response) return session
+  const reservation = await sessionReservation(ctx, session)
+  if (reservation instanceof Response) return reservation
+
+  let object: R2Object | null
+  if (auth.storage && !reservation) {
+    object = await completedReservationObject(bucket, session)
+    if (!object) {
+      await abandonMultipart(bucket, session, auth, null)
+      return quotaUnavailable('This upload reservation is missing or does not match.')
+    }
+  } else {
+    const parts = completionParts(body.parts, reservation)
+    if (parts instanceof Response) return parts
+    try {
+      object = await bucket.resumeMultipartUpload(session.key, session.uploadId).complete(parts)
+    } catch (error) {
+      object = await completedReservationObject(bucket, session)
+      if (!object) {
+        if (r2ErrorCode(error) === 10024 && reservation) {
+          await releaseQuotaMarker(bucket, auth.storage, reservation, true)
+        }
+        return multipartFailure(error)
+      }
+    }
+  }
+  return finishCompletedMultipart(ctx, session, reservation, object)
 }
 
 /**
@@ -1331,35 +1189,18 @@ async function multipartComplete(
  * `NoSuchUpload` is already the desired postcondition and still releases the
  * quota marker.
  */
-async function multipartAbort(
-  url: URL,
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  auth: ScopedR2Auth,
-): Promise<Response> {
-  const session = resolveSession(url, prefix, excludedPrefixes)
+async function multipartAbort(ctx: FilesContext): Promise<Response> {
+  const session = resolveSession(ctx)
   if (session instanceof Response) return session
-  const reservation = await readMultipartReservation(bucket, auth.storage, session.reservationId)
-  if (reservation === 'invalid') {
-    return Response.json({ success: true, aborted: false }, { headers: CORS_HEADERS })
-  }
-  if (auth.storage && reservation && !reservationMatches(reservation, session)) {
-    return Response.json({ success: true, aborted: false }, { headers: CORS_HEADERS })
-  }
-  const result = await abandonMultipart(bucket, session, auth, reservation || null)
-  return Response.json({ success: true, aborted: result === 'aborted' }, { headers: CORS_HEADERS })
+  const reservation = await sessionReservation(ctx, session)
+  const aborted =
+    !(reservation instanceof Response) &&
+    (await abandonMultipart(ctx.bucket, session, ctx.auth, reservation)) === 'aborted'
+  return Response.json({ success: true, aborted }, { headers: CORS_HEADERS })
 }
 
-async function handleList(
-  bucket: R2Bucket,
-  prefix: string,
-  excludedPrefixes: readonly string[],
-  url: URL,
-  scope: string,
-  auth: ScopedR2Auth,
-  basePath: string,
-): Promise<Response> {
+async function handleList(ctx: FilesContext): Promise<Response> {
+  const { bucket, prefix, excludedPrefixes, url, auth } = ctx
   const userPrefix = url.searchParams.get('prefix') || ''
   const listPrefix = `${prefix}${userPrefix}`
   const requestedLimit = Number(url.searchParams.get('limit') ?? 100)
@@ -1423,18 +1264,12 @@ async function handleList(
     frontierKey = after.objects.at(-1)?.key ?? frontierKey
     frontier = after
   }
-  const files = visible.slice(0, limit).map((obj) => {
-    const fileUrl = new URL(`${basePath}/${encodeKeyPath(obj.key)}`, url.origin)
-    fileUrl.searchParams.set('scope', scope)
-    return {
-      key: obj.key,
-      relativeKey: scopeRelativeKey(obj.key, prefix),
-      size: obj.size,
-      uploaded: obj.uploaded.toISOString(),
-      url: fileUrl.toString(),
-      ...obj.customMetadata,
-    }
-  })
+  const files = visible.slice(0, limit).map((obj) => ({
+    ...fileLocation(ctx, obj.key),
+    size: obj.size,
+    uploaded: obj.uploaded.toISOString(),
+    ...obj.customMetadata,
+  }))
   // Account totals belong only on the explicitly authorized owner surface.
   // Public app listings do no registry, billing, or quota-repair work.
   let storage: { usedBytes: number; limitBytes?: number } | undefined

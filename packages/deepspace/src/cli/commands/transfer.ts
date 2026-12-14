@@ -20,7 +20,8 @@ import { defineCommand } from 'citty'
 import * as p from '@clack/prompts'
 import { ensureToken } from '../auth'
 import { API_URL, DEPLOY_URL } from '../env'
-import { requireAppIdArg, resolveAppTarget } from '../lib/app-target'
+import { requireAppIdArg } from '../lib/app-target'
+import { commandTarget, APP_ARG } from '../lib/command-target'
 import { apiFetch as api } from '../lib/api'
 import { InputError } from '../lib/cli-errors'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
@@ -29,7 +30,7 @@ const offer = defineDeepspaceCommand({
   meta: { name: 'offer', description: 'Offer this app to another DeepSpace user' },
   args: {
     email: { type: 'positional', description: 'Recipient email', required: true },
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
     replace: {
       type: 'boolean',
       description: 'Replace a pending offer to someone else without asking',
@@ -37,8 +38,7 @@ const offer = defineDeepspaceCommand({
   },
   async run({ args }) {
     const email = String(args.email)
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
 
     // The server replaces a pending offer wholesale — a stray second `offer`
     // used to silently revoke the first with no signal to anyone, and the
@@ -105,11 +105,10 @@ const offer = defineDeepspaceCommand({
 const status = defineDeepspaceCommand({
   meta: { name: 'status', description: 'Show the pending transfer offer, if any' },
   args: {
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
   },
   async run({ args }) {
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
     const { transfer } = await api<{
       transfer: { fromEmailDisplay: string; toEmailDisplay: string; expiresAt: string } | null
     }>(API_URL, token, `/api/app-transfers/${encodeURIComponent(app)}`)
@@ -199,11 +198,10 @@ const accept = defineDeepspaceCommand({
 const cancel = defineDeepspaceCommand({
   meta: { name: 'cancel', description: 'Cancel/decline the pending offer (either party)' },
   args: {
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
   },
   async run({ args }) {
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
     await api(API_URL, token, `/api/app-transfers/${encodeURIComponent(app)}`, { method: 'DELETE' })
     if (!args.json) console.log(`✓ Transfer offer for ${app} cancelled.`)
     // Terminal: nothing follows a cancellation.

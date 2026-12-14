@@ -17,8 +17,8 @@
 import * as p from '@clack/prompts'
 import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { resolve, basename, join } from 'node:path'
-import { ensureToken } from '../auth'
-import { resolveAppSelector, assertAppTargetResolvable } from '../lib/app-target'
+import { prepareAppTarget } from '../lib/app-target'
+import { authenticateTarget } from '../lib/command-target'
 import { currentBranch, resolveCommit } from '../lib/git/repository'
 import {
   deployBaseUrl,
@@ -98,7 +98,7 @@ export default defineDeepspaceCommand({
   async run({ args }) {
     // A blank app selector is a client-side error — reject it BEFORE the token
     // read so it never surfaces as not_authenticated.
-    assertAppTargetResolvable(String(args.app))
+    const target = prepareAppTarget(String(args.app))
     const selector = String(args.app).trim()
     const dir = resolve(String(args.dir ?? selector))
     // Whether the target existed before the clone: git only removes a
@@ -108,9 +108,8 @@ export default defineDeepspaceCommand({
 
     const spinner = createSpinner({ quiet: Boolean(args.json) })
     spinner.start(`Resolving ${selector}…`)
-    const token = await ensureToken()
     const deployUrl = deployBaseUrl()
-    const appId = await resolveAppSelector(deployUrl, token, selector)
+    const { token, appId } = await authenticateTarget(target, deployUrl)
 
     // Probe the JSON refs first: cloning an unregistered/empty repo would
     // "succeed" as an empty checkout — an actionable message beats that.

@@ -31,25 +31,33 @@ export interface StorageAdmission {
   siblingPrefixes?: () => Promise<string[] | null>
 }
 
-interface StorageReservation {
-  markerKey: string | null
+interface QuotaMarkerRef {
+  key: string
+  /** Multipart request ids can be reused after an abort. Only release our own upload. */
+  uploadId?: string
 }
 
-interface QuotaMarkerSpec {
-  key: string
+interface StorageReservation {
+  marker: QuotaMarkerRef | null
+}
+
+interface QuotaMarkerSpec extends QuotaMarkerRef {
   body?: string
   metadata: Record<string, string>
 }
 
-export interface MultipartQuotaReservation {
-  key: string
-  etag: string
+interface MultipartUpload {
   reservationId: string
   uploadId: string
   objectKey: string
   uploadKey: string
-  admitted: boolean
   declaredBytes: number
+}
+
+export interface MultipartQuotaReservation extends MultipartUpload {
+  key: string
+  etag: string
+  admitted: boolean
   reservedBytes: number
 }
 
@@ -72,14 +80,9 @@ interface QuotaScanBudget {
   staleKeys: string[]
 }
 
-interface MultipartMarkerState {
+interface MultipartMarkerState extends MultipartUpload {
   version: 1
-  reservationId: string
-  uploadId: string
-  objectKey: string
-  uploadKey: string
   admitted: boolean
-  declaredBytes: number
 }
 
 function fail(
@@ -114,7 +117,7 @@ function multipartMarkerPrefix(storage: StorageAdmission): string {
   return markerPrefix(storage, 'multipart')
 }
 
-export function multipartMarkerKey(storage: StorageAdmission, reservationId: string): string {
+function multipartMarkerKey(storage: StorageAdmission, reservationId: string): string {
   return `${multipartMarkerPrefix(storage)}${quotaKeySegment(reservationId)}`
 }
 
@@ -340,59 +343,59 @@ export async function markQuotaDirty(
   }
 }
 
-async function neutralizeMarker(bucket: R2Bucket, markerKey: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const marker = await bucket.get(markerKey)
-    if (!marker) return true
-    if (markerBytes(marker) === 0) return true
-    // Preserve multipart recovery state if the following delete keeps failing;
-    // a completion retry can then neutralize/delete the same marker again.
-    const body = await marker.arrayBuffer()
-    const object = await bucket.put(markerKey, body, {
-      onlyIf: { etagMatches: marker.etag },
-      customMetadata: {
-        ...marker.customMetadata,
-        reservedBytes: '0',
-        releasedAt: String(Date.now()),
-      },
-    })
-    if (object) return true
-  }
-  return false
-}
-
 /**
- * Make a reservation stop counting before attempting its best-effort delete.
- * A failed delete therefore leaves a zero-byte cleanup record, not days of
- * phantom quota. `summaryMayBeStale` is false only when admission refused
- * before its counter reservation landed.
+ * Stop counting a reservation before attempting its best-effort delete. A
+ * failed delete leaves a zero-byte record with the multipart recovery state.
+ * Recheck ownership on every retry, including after an ambiguous delete.
  */
 export async function releaseQuotaMarker(
   bucket: R2Bucket,
   storage: StorageAdmission | undefined,
-  markerKey: string | null,
+  marker: QuotaMarkerRef | null,
   summaryMayBeStale: boolean,
 ): Promise<boolean> {
   try {
-    if (markerKey && !(await neutralizeMarker(bucket, markerKey))) {
-      console.error('[files:quota] could not neutralize reservation marker')
-      return false
-    }
-    if (summaryMayBeStale) await markQuotaDirty(bucket, storage)
-    if (markerKey) {
-      for (let attempt = 0; attempt < 4; attempt++) {
-        try {
-          await bucket.delete(markerKey)
-          break
-        } catch (error) {
-          if (attempt === 3) throw error
-        }
+    if (!marker) return true
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const current = await bucket.get(marker.key)
+      if (!current) return true
+      const releasedAt = String(Date.now())
+      let body: string | ArrayBuffer
+      if (marker.uploadId) {
+        const upload = parseMultipartMarker(await current.json<unknown>())
+        if (!upload) throw new Error('invalid multipart quota marker')
+        if (upload.uploadId !== marker.uploadId) return true
+        // R2 ETags cover the body. A metadata-only release would let an
+        // in-flight part renew its old reservation while deletion is pending.
+        body = JSON.stringify({ ...upload, releasedAt })
+      } else {
+        body = await current.arrayBuffer()
+      }
+      if (markerBytes(current) > 0) {
+        const released = await bucket.put(marker.key, body, {
+          onlyIf: { etagMatches: current.etag },
+          customMetadata: {
+            ...current.customMetadata,
+            reservedBytes: '0',
+            releasedAt,
+          },
+        })
+        if (!released) continue
+      }
+      try {
+        await bucket.delete(marker.key)
+        return true
+      } catch (error) {
+        if (attempt === 3) throw error
       }
     }
-    return true
+    console.error('[files:quota] could not neutralize reservation marker')
+    return false
   } catch (error) {
     console.error(`[files:quota] reservation cleanup: ${loggableError(error)}`)
     return false
+  } finally {
+    if (summaryMayBeStale) await markQuotaDirty(bucket, storage)
   }
 }
 
@@ -418,15 +421,17 @@ function parseMultipartMarker(value: unknown): MultipartMarkerState | null {
   return marker as MultipartMarkerState
 }
 
-function multipartMarkerBody(reservation: MultipartQuotaReservation): string {
+/** Persist only the wire fields, never the R2 key, ETag or accounting metadata. */
+function multipartMarkerBody(upload: MultipartUpload, admitted: boolean): string {
+  const { reservationId, uploadId, objectKey, uploadKey, declaredBytes } = upload
   return JSON.stringify({
     version: 1,
-    reservationId: reservation.reservationId,
-    uploadId: reservation.uploadId,
-    objectKey: reservation.objectKey,
-    uploadKey: reservation.uploadKey,
-    admitted: reservation.admitted,
-    declaredBytes: reservation.declaredBytes,
+    reservationId,
+    uploadId,
+    objectKey,
+    uploadKey,
+    admitted,
+    declaredBytes,
   } satisfies MultipartMarkerState)
 }
 
@@ -471,62 +476,71 @@ export async function readMultipartReservation(
   }
 }
 
-/** Refresh an active multipart marker without carrying a per-part ledger. */
-export async function refreshMultipartReservation(
+/**
+ * Admission makes the marker usable. Streaming the first part extends its short
+ * empty-session lease. Both transitions must still own the same R2 upload.
+ * A part already read its marker for layout validation, so try that ETag first.
+ */
+export async function updateMultipartReservation(
   bucket: R2Bucket,
-  storage: StorageAdmission | undefined,
-  reservationId: string,
-  uploadId: string,
-  objectKey: string,
-): Promise<MultipartQuotaReservation | null | 'invalid' | 'busy'> {
-  if (!storage) return null
+  storage: StorageAdmission,
+  change: { activate: MultipartUpload } | { refresh: MultipartQuotaReservation },
+): Promise<'ok' | 'invalid' | 'busy'> {
+  const refresh = 'refresh' in change
+  const upload = refresh ? change.refresh : change.activate
   for (let attempt = 0; attempt < 4; attempt++) {
-    const reservation = await readMultipartReservation(bucket, storage, reservationId)
-    if (reservation === null || reservation === 'invalid') return reservation ?? 'invalid'
+    const current =
+      refresh && attempt === 0
+        ? change.refresh
+        : await readMultipartReservation(bucket, storage, upload.reservationId)
     if (
-      !reservation.admitted ||
-      reservation.uploadId !== uploadId ||
-      reservation.objectKey !== objectKey
-    ) {
+      !current ||
+      current === 'invalid' ||
+      current.reservedBytes === 0 ||
+      current.uploadId !== upload.uploadId ||
+      current.objectKey !== upload.objectKey ||
+      current.uploadKey !== upload.uploadKey ||
+      current.declaredBytes !== upload.declaredBytes ||
+      (refresh && !current.admitted)
+    )
       return 'invalid'
+    if (!refresh && current.admitted) return 'ok'
+    try {
+      const object = await bucket.put(current.key, multipartMarkerBody(current, true), {
+        onlyIf: { etagMatches: current.etag },
+        customMetadata: {
+          quotaKind: 'multipart',
+          reservedBytes: String(current.reservedBytes),
+          active: String(refresh),
+        },
+      })
+      if (object) return 'ok'
+    } catch (error) {
+      console.error(`[files:quota] reservation update: ${loggableError(error)}`)
+      return 'busy'
     }
-    const object = await bucket.put(reservation.key, multipartMarkerBody(reservation), {
-      onlyIf: { etagMatches: reservation.etag },
-      customMetadata: {
-        quotaKind: 'multipart',
-        reservedBytes: String(reservation.reservedBytes),
-        active: 'true',
-      },
-    })
-    if (object) return { ...reservation, etag: object.etag }
   }
   return 'busy'
 }
 
-export async function activateMultipartReservation(
+export async function admitMultipartStorage(
   bucket: R2Bucket,
-  storage: StorageAdmission | undefined,
-  reservationId: string,
-): Promise<MultipartQuotaReservation | null> {
-  if (!storage) return null
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const reservation = await readMultipartReservation(bucket, storage, reservationId)
-    if (!reservation || reservation === 'invalid') return null
-    if (reservation.admitted) return reservation
-    const next = { ...reservation, admitted: true }
-    const object = await bucket.put(reservation.key, multipartMarkerBody(next), {
-      onlyIf: { etagMatches: reservation.etag },
-      customMetadata: {
-        quotaKind: 'multipart',
-        reservedBytes: String(reservation.reservedBytes),
-        active: 'false',
-      },
-    })
-    if (object) {
-      return { ...next, etag: object.etag }
-    }
-  }
-  return null
+  storage: StorageAdmission,
+  upload: MultipartUpload,
+): Promise<Response | null> {
+  // Even tiny HTTP uploads reserve one minimum R2 part while the session is open.
+  const reservedBytes = Math.max(upload.declaredBytes, 5 * 1024 * 1024)
+  const admission = await admitStorage(bucket, storage, reservedBytes, 0, {
+    key: multipartMarkerKey(storage, upload.reservationId),
+    uploadId: upload.uploadId,
+    body: multipartMarkerBody(upload, false),
+    metadata: { quotaKind: 'multipart', active: 'false' },
+  })
+  if (admission instanceof Response) return admission
+  const result = await updateMultipartReservation(bucket, storage, { activate: upload })
+  if (result === 'ok') return null
+  await releaseQuotaMarker(bucket, storage, admission.marker, true)
+  return quotaUnavailable('This upload reservation could not be finalized. Retry shortly.')
 }
 
 function quotaExceeded(
@@ -618,8 +632,8 @@ export async function admitStorage(
   replacedBytes: number,
   marker?: QuotaMarkerSpec,
 ): Promise<StorageReservation | Response> {
-  if (!storage) return { markerKey: null }
-  let markerKey: string | null = null
+  if (!storage) return { marker: null }
+  let created: QuotaMarkerRef | null = null
   try {
     const limit = await storage.limitBytes()
     if (limit === null) {
@@ -664,7 +678,7 @@ export async function admitStorage(
           'reservation_conflict',
         )
       }
-      markerKey = effectiveMarker.key
+      created = effectiveMarker
     }
 
     const refusal = await reserveQuotaSummary(
@@ -679,13 +693,13 @@ export async function admitStorage(
       effectiveMarker?.key ?? null,
     )
     if (refusal) {
-      await releaseQuotaMarker(bucket, storage, effectiveMarker?.key ?? null, false)
+      await releaseQuotaMarker(bucket, storage, created, false)
       return refusal
     }
-    return { markerKey: effectiveMarker?.key ?? null }
+    return { marker: created }
   } catch (error) {
     console.error(`[files:quota] admission: ${loggableError(error)}`)
-    await releaseQuotaMarker(bucket, storage, markerKey, true)
+    await releaseQuotaMarker(bucket, storage, created, true)
     return quotaUnavailable(
       'The storage used by this account could not be verified. Retry shortly.',
     )

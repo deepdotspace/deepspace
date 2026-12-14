@@ -40,14 +40,17 @@ import {
   extractRunWorkerFirst,
   clientAppIdRefusal,
   publicAssetsForReadiness,
-  isDeployAssetControlFile,
   oversizedAssetRefusal,
   readDeployAssetConfig,
   resolveDeployRunWorkerFirst,
   type DeployAsset,
-  type DeployWorkerBundle,
 } from '../deploy/build'
-import { rawProjectConfig } from '../../../shared/project-build'
+import {
+  type DeployWorkerBundle,
+  isDeployAssetControlFile,
+  prepareRawProject,
+  rawProjectConfig,
+} from '../../../shared/project-build'
 import {
   ASSET_UPLOAD_ATTEMPTS,
   ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS,
@@ -250,6 +253,8 @@ describe('blankSelectorRefusal (pre-auth blank deploy selector)', () => {
   // A present-but-blank target selector is refused pre-auth with a true code so an
   // unset `--env "$VAR"` can't silently deploy prod, nor `deploy "$DIR"` the cwd.
   it('refuses an explicitly-blank/whitespace --env as invalid_env', () => {
+    expect(blankSelectorRefusal({ env: true })?.code).toBe('invalid_env')
+    expect(blankSelectorRefusal({ env: false })?.code).toBe('invalid_env')
     expect(blankSelectorRefusal({ env: '' })?.code).toBe('invalid_env')
     expect(blankSelectorRefusal({ env: '   ' })?.code).toBe('invalid_env')
   })
@@ -2766,5 +2771,49 @@ describe('shippedSourceEvidence — the deploy envelope names what authority shi
       inferred: true,
     })
     expect(shippedSourceEvidence({ source: null, observedRepository: null })).toBeNull()
+  })
+})
+
+describe('raw deploy bundles', () => {
+  const wrangler = rawProjectConfig('sample', 'app_test')
+  it('collects raw CLI assets without producing discarded base64 data', async () => {
+    const dir = mkdtempSync(tmpdir() + '/raw-')
+    try {
+      mkdirSync(dir + '/public')
+      writeFileSync(dir + '/wrangler.toml', wrangler)
+      writeFileSync(dir + '/worker.js', 'export default {}')
+      for (let n = 1; n <= 4; n++)
+        writeFileSync(dir + '/public/' + n + '.bin', Buffer.alloc(8 * 1024 * 1024, n))
+      const options = {
+        appDir: dir,
+        appName: 'sample',
+        appId: 'app_test',
+        envName: undefined,
+        output: createDeployOutput(false),
+        spinner: { start() {}, message() {}, stop() {} },
+      }
+      const btoa = vi.spyOn(globalThis, 'btoa')
+
+      const ordinary = collectAssets(dir + '/public')
+
+      writeFileSync(join(dir, 'public', '_headers'), '/*\n  X-Test: yes')
+      writeFileSync(join(dir, 'public', '.dev.vars'), 'SECRET=abc')
+      writeFileSync(join(dir, 'public', '.env.local'), 'SECRET=abc')
+      const raw = await buildDeployBundle(options)
+      expect(raw.assets).toEqual(ordinary)
+      expect(raw.assetConfig._headers).toBe('/*\n  X-Test: yes')
+      expect(btoa).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  it('refuses an invalid named rate limit before handing off the raw bundle', async () => {
+    const text =
+      wrangler +
+      '\n[[ratelimits]]\nname="LIMIT"\nnamespace_id="123"\nsimple={ limit=10, period=30 }\n'
+    await expect(
+      prepareRawProject({ 'wrangler.toml': text, 'worker.js': 'export default {}' }),
+    ).rejects.toThrow(/period|rate.?limit/i)
   })
 })

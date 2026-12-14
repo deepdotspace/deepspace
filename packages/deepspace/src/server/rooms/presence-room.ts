@@ -16,6 +16,7 @@
 
 /// <reference types="@cloudflare/workers-types" />
 
+import type { PresencePeer } from '../../shared/types/rooms'
 import { BaseRoom, type UserAttachment } from './base-room'
 import { MSG } from '../../shared/protocol/constants'
 
@@ -23,13 +24,7 @@ import { MSG } from '../../shared/protocol/constants'
 // Types
 // ============================================================================
 
-export interface PresencePeer {
-  userId: string
-  userName: string
-  joinedAt: string
-  /** Small per-user state (cursor, typing, viewport, etc.) */
-  state: Record<string, unknown>
-}
+export type { PresencePeer } from '../../shared/types/rooms'
 
 interface PresenceAttachment extends UserAttachment {
   joinedAt: string

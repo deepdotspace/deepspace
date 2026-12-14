@@ -18,6 +18,8 @@ import * as appContext from '../../lib/app-context'
 import { Refusal } from '../../lib/command'
 import * as authModule from '../../auth'
 import * as devVarsModule from '../../lib/dev-vars'
+import { prepareLocalRun } from '../../lib/local-run'
+import * as secrets from '../../lib/secrets'
 import * as installStatusModule from '../../lib/install-status'
 import * as playwrightModule from '../../lib/playwright'
 import { childStdio } from '../../lib/playwright'
@@ -321,6 +323,13 @@ describe('Playwright artifact routing', () => {
  * staging's.
  */
 describe('suite runners resolve --env', () => {
+  it('rejects a blank environment before authentication or writing local secrets', async () => {
+    const { envelope } = await runDefaultSuite(makeApp(), true, { env: '   ' })
+    expect(envelope).toMatchObject({ ok: false, code: 'invalid_env' })
+    expect(authModule.ensureToken).not.toHaveBeenCalled()
+    expect(devVarsModule.writeDevVars).not.toHaveBeenCalled()
+  })
+
   function makeApp(): string {
     const dir = mkdtempSync(join(tmpdir(), 'ds-test-runner-'))
     writeFileSync(
@@ -339,6 +348,26 @@ describe('suite runners resolve --env', () => {
     appDir = dir
     return dir
   }
+
+  it('allows only dev to consider cached secrets during an outage', async () => {
+    const dir = makeApp()
+    const cache = join(dir, '.dev.vars')
+    writeFileSync(cache, 'OWNER_USER_ID=user_1\n')
+    const outage = new TypeError('fetch failed')
+    const refresh = vi.spyOn(secrets, 'refreshSecretsCache').mockRejectedValue(outage)
+    const { envelope } = await runDefaultSuite(dir, true, { env: 'staging' })
+    expect(envelope).toMatchObject({ ok: false, code: 'secrets_refresh_failed' })
+    expect(playwrightModule.ensurePlaywright).not.toHaveBeenCalled()
+    expect(suiteSpawnStdio()).toBeUndefined()
+    const selection = { appDir: dir, wranglerEnv: 'staging', secretsConfig: 'staging' }
+    await expect(prepareLocalRun(selection, 'token', 'user_1', 'dev', vi.fn())).rejects.toBe(outage)
+    expect(refresh.mock.calls.map((args) => args.slice(2))).toEqual([
+      [STAGING_ID, 'staging', 'staging'],
+      [STAGING_ID, 'staging', 'staging'],
+    ])
+    expect(devVarsModule.writeDevVars).not.toHaveBeenCalled()
+    expect(readFileSync(cache, 'utf8')).toBe('OWNER_USER_ID=user_1\n')
+  })
 
   /**
    * The generated config is deleted as the run unwinds, so the child's view of

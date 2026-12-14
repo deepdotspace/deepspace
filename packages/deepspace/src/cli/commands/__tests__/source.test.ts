@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import source from '../source'
 import * as authModule from '../../auth'
-import * as appTarget from '../../lib/app-target'
 import * as sourceApi from '../../lib/source-api'
 
 const APP_ID = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
@@ -20,7 +19,7 @@ async function runSourceJson(args: Record<string, unknown> = {}) {
     run: (ctx: { args: Record<string, unknown> }) => Promise<unknown>
   }
   process.exitCode = undefined
-  await command.run({ args: { json: true, ...args } })
+  await command.run({ args: { app: APP_ID, json: true, ...args } })
   return {
     output: JSON.parse(logs[0]) as Record<string, unknown>,
     exit: process.exitCode,
@@ -29,7 +28,6 @@ async function runSourceJson(args: Record<string, unknown> = {}) {
 
 function arrange(current: sourceApi.AppSource | null, revision = 3) {
   vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
-  vi.spyOn(appTarget, 'resolveAppTarget').mockResolvedValue(APP_ID)
   vi.spyOn(sourceApi, 'getAppSource').mockResolvedValue({
     appId: APP_ID,
     source: current,

@@ -10,9 +10,9 @@
  */
 
 import * as p from '@clack/prompts'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
-import { resolveAppTarget, assertAppTargetResolvable, parseWranglerEnvArg } from '../lib/app-target'
+import { prepareAppTarget } from '../lib/app-target'
+import { authenticateTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import { isResumedRelease, releaseSourceLabel, repoApi } from '../lib/repo-api'
 import { displayText } from '../lib/cli-format'
 import { actorLabels } from '../lib/actor-labels'
@@ -26,18 +26,8 @@ export default defineDeepspaceCommand({
     description: "List the app's deploy history (immutable releases)",
   },
   args: {
-    app: {
-      type: 'string',
-      alias: 'a',
-      description: 'App id or subdomain name (default: the surrounding app directory)',
-      required: false,
-    },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description: "wrangler.toml [env.<name>] slot — selects that environment's app id",
-      required: false,
-    },
+    app: APP_ARG,
+    env: ENV_ARG,
     limit: {
       type: 'string',
       description: 'Max entries (default 20)',
@@ -45,18 +35,12 @@ export default defineDeepspaceCommand({
     },
   },
   async run({ args }) {
-    const appArg = args.app as string | undefined
-    const envArg = args.env as string | undefined
     const { limit, error: limitError } = parseLimitArg(args.limit)
     if (limitError) throw new Refusal(limitError, 'invalid_limit')
-    // Blank --app / missing app context is a client-side error — reject it
-    // BEFORE the token read so it never surfaces as not_authenticated.
-    assertAppTargetResolvable(appArg, { wranglerEnv: envArg })
-    const { wranglerEnv } = parseWranglerEnvArg(envArg)
+    const target = prepareAppTarget(args.app, { wranglerEnv: args.env })
     const spinner = createSpinner({ quiet: Boolean(args.json) })
     spinner.start('Loading release history…')
-    const token = await ensureToken()
-    const appId = await resolveAppTarget(DEPLOY_URL, token, appArg, { wranglerEnv: envArg })
+    const { token, appId, wranglerEnv } = await authenticateTarget(target)
     const { releases } = await repoApi(DEPLOY_URL, token, appId).listReleases(limit)
     spinner.stop(`Loaded ${releases.length} ${releases.length === 1 ? 'release' : 'releases'}.`)
 

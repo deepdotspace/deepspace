@@ -11,10 +11,9 @@
  */
 
 import * as p from '@clack/prompts'
-import { ensureToken } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { apiFetch, ApiError } from '../lib/api'
-import { assertAppTargetResolvable, resolveAppTarget } from '../lib/app-target'
+import { commandTarget, ENV_ARG } from '../lib/command-target'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { createSpinner } from '../lib/spinner'
 
@@ -36,20 +35,10 @@ export default defineDeepspaceCommand({
       description: 'App id or subdomain name (default: the surrounding app directory)',
       required: false,
     },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description: "wrangler.toml [env.<name>] slot — selects that environment's app id",
-      required: false,
-    },
+    env: ENV_ARG,
   },
   async run({ args }) {
-    const appArg = args.app as string | undefined
-    const envArg = args.env as string | undefined
-    // A missing or blank target is a client-side error: refuse before the token read.
-    assertAppTargetResolvable(appArg, { wranglerEnv: envArg })
-    const token = await ensureToken()
-    const appId = await resolveAppTarget(DEPLOY_URL, token, appArg, { wranglerEnv: envArg })
+    const { token, appId } = await commandTarget(args.app, { wranglerEnv: args.env })
 
     const spinner = args.json ? null : createSpinner()
     spinner?.start(`Resuming ${appId}…`)

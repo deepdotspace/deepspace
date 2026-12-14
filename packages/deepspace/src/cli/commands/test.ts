@@ -34,21 +34,16 @@
  * it keeps both). The suite's own exit code collapses to the contract's 0/1.
  */
 
-import { registerForLocalRun } from '../lib/app-registration'
+import { LOCAL_RUN_ARGS, localRunTarget, prepareLocalRun } from '../lib/local-run'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, type Dirent } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { sync as spawnSync } from 'cross-spawn'
-import { ensureToken, loginAction } from '../auth'
-import { findAppDir } from '../lib/app-context'
+import { ensureToken, sessionClaims } from '../auth'
 import { appStateDir } from '../lib/app-state'
 import { resolveWorktreePort } from '../lib/launch-config'
-import { DEPLOY_URL } from '../env'
-import { writeDevVars } from '../lib/dev-vars'
-import { decodeJwtPayload } from '../../shared/jwt'
 import { ensureInstallReady } from '../lib/install-status'
 import { childStdio, ensurePlaywright, routeChildStdoutToStderr } from '../lib/playwright'
 import { preflightNodeVersion, preflightWindowsWorkerd } from '../lib/preflight'
-import { refreshSecretsCache, resolveSecretsConfigName } from '../lib/secrets'
 import { ensurePortFree, DEFAULT_PORT, resolveDevServerPort } from '../lib/port'
 import {
   prepareWranglerEnvConfig,
@@ -58,8 +53,6 @@ import {
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { syncTestAccountStore } from '../lib/test-account-service'
 import { nodeOptionsWithOutboundHook, writeNodeOutboundHook } from '../lib/node-outbound-hook'
-// Same refusal text `dev` uses — one source so the two can't drift.
-import { noAppDirRefusal } from './dev'
 
 export const PLAYWRIGHT_OUTPUT_DIR = '.deepspace/test-results'
 
@@ -213,20 +206,7 @@ export default defineDeepspaceCommand({
       description: 'Run Playwright browsers headed (forwarded to --headed)',
       default: false,
     },
-    env: {
-      type: 'string',
-      alias: 'e',
-      description:
-        'wrangler.toml [env.<name>] block to test (uses secrets config <name> by default).',
-      required: false,
-    },
-    'secrets-config': {
-      type: 'string',
-      description:
-        'App secrets config to materialize (default: the --env name, or "prd"). ' +
-        'Use this when the service plane and Wrangler app slot are intentionally different.',
-      required: false,
-    },
+    ...LOCAL_RUN_ARGS,
   },
   async run({ args }) {
     // One switch for every child this run spawns — the dependency preflight
@@ -242,20 +222,12 @@ export default defineDeepspaceCommand({
     }
     preflightNodeVersion('test run')
     const suite = (args.suite as string | undefined) ?? 'default'
-    const wranglerEnv =
-      typeof args.env === 'string' && args.env.trim() ? args.env.trim() : undefined
-    const secretsConfig = resolveSecretsConfigName(args['secrets-config'], wranglerEnv)
+    const selection = localRunTarget(args)
+    const { appDir, wranglerEnv, secretsConfig } = selection
     const forwarded: PlaywrightForwardedFlags = {
       grep: typeof args.grep === 'string' && args.grep ? args.grep : undefined,
       project: typeof args.project === 'string' && args.project ? args.project : undefined,
       headed: Boolean(args.headed),
-    }
-
-    // Resolve the app root by walking up from cwd, matching `deepspace dev start`.
-    const start = resolve('.')
-    const appDir = findAppDir(start)
-    if (!appDir) {
-      throw noAppDirRefusal(start)
     }
 
     // Inside any linked Git worktree use that checkout's stable port by
@@ -280,61 +252,8 @@ export default defineDeepspaceCommand({
     // run's server still shutting down gets a bounded grace first.
     if (suite !== 'unit') await ensurePortFree(port, '0.0.0.0')
 
-    // Always write .dev.vars pointing to dev workers. A logged-in user is
-    // required so writeDevVars can mint APP_OWNER_JWT via the auth-worker.
-    // ensureToken itself is uncaught on purpose (ONB-5): its refusal already
-    // carries the canonical message, code, and login action — re-tagging here
-    // would mislabel a coded `network_error` transport failure as a logout.
-    // Only the DECODE keeps a guard (same as dev/whoami): a malformed minted
-    // token must still refuse coded, not escape as a bare Error.
     const token = await ensureToken()
-    let ownerId: string
-    try {
-      ownerId = decodeJwtPayload<{ sub: string }>(token).sub
-    } catch {
-      throw new Refusal(
-        'Malformed session token. Run `deepspace auth login` again.',
-        'not_authenticated',
-        { action: loginAction() },
-      )
-    }
-
-    // Refresh the app-store secrets cache (config = wrangler env, or 'prd').
-    // An id-less checkout heals here: apps register on first use, so a fresh
-    // scaffold's `test run` needs no `app init` step first.
-    let generatedSecretsCache: string | undefined
-    // Local-first for an EXISTING id; an id-less checkout whose mint failed
-    // refuses with the mint's own cause (see registerForLocalRun).
-    const appIdForSecrets = await registerForLocalRun(appDir, token, wranglerEnv)
-    if (appIdForSecrets) {
-      try {
-        const refreshed = await refreshSecretsCache(
-          DEPLOY_URL,
-          token,
-          appIdForSecrets,
-          wranglerEnv,
-          secretsConfig,
-        )
-        generatedSecretsCache = refreshed.rendered
-        if (refreshed.summary) say(refreshed.summary)
-      } catch (err: unknown) {
-        throw new Refusal(
-          `Failed to refresh app secrets: ${err instanceof Error ? err.message : String(err)}`,
-          'secrets_refresh_failed',
-        )
-      }
-    }
-
-    // CLI-001: an unresolvable id surfaces as writeDevVars' own Refusal,
-    // already carrying the env-aware `app init` action.
-    // Workerd does not inherit the host proxy/DNS setup in some agent
-    // containers, while the parent Node process can reach the selected
-    // staging plane. The Playwright child preloads Wrangler's Node outbound
-    // bridge below, so the app keeps its real
-    // staging URLs and no deploy-time variable or hosted service is added.
-    await writeDevVars(appDir, ownerId, token, wranglerEnv, {
-      generatedSecretsCache,
-    })
+    await prepareLocalRun(selection, token, sessionClaims(token).sub, 'test', say)
 
     if (suite !== 'unit') {
       try {
@@ -345,9 +264,6 @@ export default defineDeepspaceCommand({
           `Warning: could not reconcile test accounts: ${error instanceof Error ? error.message : String(error)}`,
         )
       }
-    }
-
-    if (suite !== 'unit') {
       preflightWindowsWorkerd(appDir)
       ensurePlaywright(appDir, { allowExecutableOverride: true })
     }

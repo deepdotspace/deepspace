@@ -7,7 +7,6 @@ export {
   handleSubscribe,
   handleUnsubscribe,
   executeQuery,
-  recordMatchesSubscription,
   broadcastChange,
   type SubscriptionContext,
 } from './subscriptions'

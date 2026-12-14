@@ -3,7 +3,7 @@
  *
  * React context that maps collection names to scope entries.
  * RecordScope registers its collections on mount, and hooks
- * (useQuery, useMutations) resolve the correct scope by collection name.
+ * for queries, writes and Yjs fields resolve the same room by collection name.
  *
  * Each registration is tagged with a scopeId so that unregister only
  * removes entries owned by the calling scope — preventing one scope
@@ -40,11 +40,13 @@ export interface ScopeEntry {
 
 interface Registration {
   scopeId: string
-  entry: ScopeEntry
+  entry: { current: ScopeEntry }
 }
 
 interface ScopeRegistryValue {
-  register: (scopeId: string, collections: string[], entry: ScopeEntry) => void
+  register: (scopeId: string, collections: string[], entry: Registration['entry']) => void
+  subscribe: (listener: () => void) => () => void
+  notify: () => void
   unregister: (scopeId: string, collections: string[]) => void
   resolve: (collection: string) => ScopeEntry | null
 }
@@ -66,11 +68,25 @@ export function useScopeRegistry(): ScopeRegistryValue | null {
 export function ScopeRegistryProvider({ children }: { children: ReactNode }) {
   const mapRef = useRef(new Map<string, Registration>())
 
-  const register = useCallback((scopeId: string, collections: string[], entry: ScopeEntry) => {
-    for (const name of collections) {
-      mapRef.current.set(name, { scopeId, entry })
+  const listeners = useRef(new Set<() => void>())
+  const subscribe = useCallback((listener: () => void) => {
+    listeners.current.add(listener)
+    return () => {
+      listeners.current.delete(listener)
     }
   }, [])
+  const notify = useCallback(() => {
+    for (const listener of listeners.current) listener()
+  }, [])
+
+  const register = useCallback(
+    (scopeId: string, collections: string[], entry: Registration['entry']) => {
+      for (const name of collections) {
+        mapRef.current.set(name, { scopeId, entry })
+      }
+    },
+    [],
+  )
 
   const unregister = useCallback((scopeId: string, collections: string[]) => {
     for (const name of collections) {
@@ -83,10 +99,13 @@ export function ScopeRegistryProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const resolve = useCallback((collection: string): ScopeEntry | null => {
-    return mapRef.current.get(collection)?.entry ?? null
+    return mapRef.current.get(collection)?.entry.current ?? null
   }, [])
 
-  const value = useMemo(() => ({ register, unregister, resolve }), [register, unregister, resolve])
+  const value = useMemo(
+    () => ({ register, unregister, resolve, subscribe, notify }),
+    [register, unregister, resolve, subscribe, notify],
+  )
 
   return (
     <ScopeRegistryContext.Provider value={value}>

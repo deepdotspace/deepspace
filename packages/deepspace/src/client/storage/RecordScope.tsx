@@ -21,7 +21,16 @@
  * ```
  */
 
-import { useEffect, useState, useCallback, useRef, useMemo, useId, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useState,
+  useCallback,
+  useRef,
+  useMemo,
+  useId,
+  type ReactNode,
+} from 'react'
 import type { CollectionSchema } from '../../shared/types'
 import { RecordContext, type RecordContextValue } from './context'
 import { useRecordAuth } from './context'
@@ -58,29 +67,29 @@ interface RecordScopeProps {
   isolated?: boolean
 }
 
-// ============================================================================
-// Headless scope — opens a WS connection and registers collections only
-// ============================================================================
-
-function HeadlessScope({
-  roomId,
-  schemas,
-  wsUrl,
-  wsPathPrefix,
-}: {
-  roomId: string
-  schemas: CollectionSchema[]
-  wsUrl?: string
-  wsPathPrefix?: string
-}) {
-  return (
-    <ScopeConnection roomId={roomId} schemas={schemas} wsUrl={wsUrl} wsPathPrefix={wsPathPrefix} />
-  )
+interface RoomState {
+  identity: string
+  store: RecordStore
+  roomRole: string | null
+  allUsers: RoomUser[]
+  usersLoaded: boolean
+  status: RoomConnectionState
+  ready: boolean
+  discoveredSchemas: CollectionSchema[]
 }
 
-// ============================================================================
-// Core WebSocket connection logic (shared by primary + headless scopes)
-// ============================================================================
+function initialRoom(identity: string): RoomState {
+  return {
+    identity,
+    store: new RecordStore(),
+    roomRole: null,
+    allUsers: [],
+    usersLoaded: false,
+    status: 'connecting',
+    ready: false,
+    discoveredSchemas: [],
+  }
+}
 
 function ScopeConnection({
   roomId,
@@ -89,40 +98,33 @@ function ScopeConnection({
   wsUrl,
   wsPathPrefix = '/ws',
   isolated = false,
-}: {
-  roomId: string
-  schemas: CollectionSchema[]
-  children?: ReactNode
-  wsUrl?: string
-  wsPathPrefix?: string
-  isolated?: boolean
-}) {
+}: Omit<RecordScopeProps, 'sharedScopes'>) {
   const session = sessionOf(useRecordAuth())
   const registry = useScopeRegistry()
 
   const scopeId = useId()
 
-  // Room state
-  const [roomRole, setRoomRole] = useState<string | null>(null)
-  const [allUsers, setAllUsers] = useState<RoomUser[]>([])
-  const [usersLoaded, setUsersLoaded] = useState(false)
-  const [status, setStatus] = useState<RoomConnectionState>('connecting')
-  const [ready, setReady] = useState(false)
-  const [discoveredSchemas, setDiscoveredSchemas] = useState<CollectionSchema[]>([])
+  // Reset records and the handshake together before rendering children under
+  // another identity. A reconnect to the same room keeps the existing store.
+  const { allowAnonymous, userProfileId, userProfileLoading } = session
+  const identity = JSON.stringify([roomId, userProfileId, wsUrl, wsPathPrefix])
+  const [current, setRoom] = useState(() => initialRoom(identity))
+  const room = current.identity === identity ? current : initialRoom(identity)
+  if (current !== room) setRoom(room)
+  const { store, roomRole, allUsers, usersLoaded, status, ready, discoveredSchemas } = room
 
-  // Refs
-  const storeRef = useRef<RecordStore>(new RecordStore())
+  const { registerSubscription, unregisterSubscription } = store
+  const schemasRef = useLatest(schemas)
+  const activeStore = useLatest(store)
   const socketRef = useRef<RecordSocket | null>(null)
   // Persist across socket recreation (auth change) — hooks register these
   // on mount and never re-register for a socket swap.
-  const subscriptionsRef = useRef<Map<string, string>>(new Map())
   const binaryHandlersRef = useRef<Set<(data: ArrayBuffer) => void>>(new Set())
   const yjsJoinHandlersRef = useRef<Map<string, Set<(canWrite: boolean) => void>>>(new Map())
 
   // Auth refs (stable across renders)
   const getAuthTokenRef = useLatest(session.getAuthToken)
   const onWriteErrorRef = useLatest(session.onWriteError)
-  const { allowAnonymous, userProfileId, userProfileLoading } = session
 
   // ── Socket lifecycle ─────────────────────────────────────────────────
   // The engine (RecordSocket) owns everything race-sensitive: connect-token
@@ -136,15 +138,20 @@ function ScopeConnection({
   /** Wakes writes waiting for a socket (none exists while the profile loads). */
   const socketWaitersRef = useRef(new Set<() => void>())
 
-  useEffect(() => {
+  // Detach the previous socket before a child's layout effect can write
+  // through the new room's callbacks.
+  useLayoutEffect(() => {
     // Still loading auth — wait (avoids an anonymous connect that is
     // immediately torn down when the profile lands).
     if (userProfileLoading) return
 
+    const update = (patch: Partial<RoomState>) =>
+      setRoom((prev) => (prev.store === store ? { ...prev, ...patch } : prev))
+
     const socket = new RecordSocket({
       roomId,
-      store: storeRef.current,
-      subscriptions: subscriptionsRef.current,
+      store,
+      schemas: schemasRef.current,
       binaryHandlers: binaryHandlersRef.current,
       yjsJoinHandlers: yjsJoinHandlersRef.current,
       getToken: () => (getAuthTokenRef.current ?? getAuthToken)(),
@@ -152,14 +159,11 @@ function ScopeConnection({
       wsPathPrefix,
       log: (event) => wsLog(event as Parameters<typeof wsLog>[0], roomId),
       listeners: {
-        onStatus: setStatus,
-        onReady: setReady,
-        onRole: setRoomRole,
-        onUsers: (users) => {
-          setAllUsers(users)
-          setUsersLoaded(true)
-        },
-        onSchemas: setDiscoveredSchemas,
+        onStatus: (status) => update({ status }),
+        onReady: (ready) => update({ ready }),
+        onRole: (roomRole) => update({ roomRole }),
+        onUsers: (allUsers) => update({ allUsers, usersLoaded: true }),
+        onSchemas: (discoveredSchemas) => update({ discoveredSchemas }),
         onPermissionError: (title, detail) =>
           onWriteErrorRef.current?.({ kind: 'permission', title, detail }),
         onValidationError: (title, detail) =>
@@ -177,11 +181,12 @@ function ScopeConnection({
     return () => {
       socketRef.current = null
       socket.destroy()
-      setStatus('connecting')
-      setReady(false)
+      update({ status: 'connecting', ready: false })
     }
   }, [
     roomId,
+    store,
+    schemasRef,
     wsUrl,
     wsPathPrefix,
     userProfileId,
@@ -218,13 +223,23 @@ function ScopeConnection({
 
   // ── Send helpers (stable delegates to the engine) ────────────────────
 
-  const sendMessage = useCallback((message: { type: string; payload: unknown }) => {
-    socketRef.current?.sendMessage(message)
-  }, [])
+  const sendMessage = useCallback(
+    (message: { type: string; payload: unknown }) => {
+      if (activeStore.current !== store || unmountedRef.current) {
+        if (message.type === MSG.PUT || message.type === MSG.DELETE) throw new WriteCancelledError()
+        return
+      }
+      socketRef.current?.sendMessage(message)
+    },
+    [activeStore, store],
+  )
 
-  const sendBinary = useCallback((data: Uint8Array) => {
-    socketRef.current?.sendBinary(data)
-  }, [])
+  const sendBinary = useCallback(
+    (data: Uint8Array) => {
+      if (activeStore.current === store) socketRef.current?.sendBinary(data)
+    },
+    [activeStore, store],
+  )
 
   const onBinaryMessage = useCallback((handler: (data: ArrayBuffer) => void) => {
     binaryHandlersRef.current.add(handler)
@@ -255,14 +270,16 @@ function ScopeConnection({
       message: { type: string; payload: Record<string, unknown> },
       timeoutMs = 10000,
       waitForReadyMs = 0,
-    ) =>
-      sendWhenReady(
+    ) => {
+      if (activeStore.current !== store) return Promise.reject(new WriteCancelledError())
+      return sendWhenReady(
         { socketRef, socketWaitersRef, unmountedRef, userProfileIdRef, userProfileLoadingRef, roomIdRef },
         message,
         timeoutMs,
         waitForReadyMs,
-      ),
-    [userProfileIdRef, userProfileLoadingRef, roomIdRef],
+      )
+    },
+    [activeStore, store, userProfileIdRef, userProfileLoadingRef, roomIdRef],
   )
 
   const setUserRole = useCallback(
@@ -276,40 +293,10 @@ function ScopeConnection({
     sendMessage({ type: MSG.USER_LIST, payload: {} })
   }, [sendMessage])
 
-  const registerSubscription = useCallback((subscriptionId: string, queryKey: string) => {
-    subscriptionsRef.current.set(subscriptionId, queryKey)
-  }, [])
-
-  const unregisterSubscription = useCallback((subscriptionId: string) => {
-    subscriptionsRef.current.delete(subscriptionId)
-  }, [])
-
   // Auto-discover schemas
   useEffect(() => {
     if (ready) sendMessage({ type: MSG.LIST_SCHEMAS, payload: {} })
   }, [ready, sendMessage])
-
-  // ── ScopeRegistry ────────────────────────────────────────────────────
-
-  const scopeEntryRef = useRef<ScopeEntry | null>(null)
-  if (!scopeEntryRef.current) {
-    scopeEntryRef.current = {
-      store: storeRef.current,
-      sendMessage,
-      sendConfirmed,
-      registerSubscription,
-      unregisterSubscription,
-      sendBinary,
-      onBinaryMessage,
-      registerYjsJoinHandler,
-      ready,
-      status,
-    }
-  }
-  scopeEntryRef.current.ready = ready
-  scopeEntryRef.current.status = status
-
-  useScopeRegistration(isolated ? null : registry, scopeId, schemas, scopeEntryRef.current, roomId)
 
   // ── Context ──────────────────────────────────────────────────────────
 
@@ -317,7 +304,7 @@ function ScopeConnection({
 
   const value: RecordContextValue = useMemo(
     () => ({
-      store: storeRef.current,
+      store,
       roomId,
       registeredCollections,
       userProfile: session.userProfile,
@@ -340,6 +327,7 @@ function ScopeConnection({
       sendConfirmed,
     }),
     [
+      store,
       roomId,
       registeredCollections,
       session.userProfile,
@@ -362,6 +350,8 @@ function ScopeConnection({
       sendConfirmed,
     ],
   )
+
+  useScopeRegistration(isolated ? null : registry, scopeId, schemas, value)
 
   if (!children) return null
   return <RecordContext.Provider value={value}>{children}</RecordContext.Provider>
@@ -461,26 +451,28 @@ function useScopeRegistration(
   scopeId: string,
   schemas: CollectionSchema[],
   entry: ScopeEntry,
-  roomId: string,
 ): void {
-  const registeredRef = useRef<CollectionSchema[] | null>(null)
-  if (registry && schemas !== registeredRef.current) {
-    if (registeredRef.current)
-      registry.unregister(
-        scopeId,
-        registeredRef.current.map((s) => s.name),
-      )
-    const names = schemas.map((s) => s.name)
-    if (names.length > 0) registry.register(scopeId, names, entry)
-    registeredRef.current = schemas
+  const current = useLatest(entry)
+  const names = useMemo(() => schemas.map((s) => s.name), [schemas])
+  // Publish the initial route before rendering siblings. Keep the same slot
+  // through socket updates, so a background room cannot take another's name.
+  const registration = useRef<typeof names | null>(null)
+  if (registry && registration.current !== names) {
+    registry.register(scopeId, names, current)
+    registration.current = names
   }
-  useEffect(() => {
-    if (!registry) return
+  useLayoutEffect(() => {
+    if (!registry || !names.length) return
+    // React Strict Mode can replay cleanup and setup without a render.
+    registry.register(scopeId, names, current)
     return () => {
-      const names = (registeredRef.current ?? []).map((s) => s.name)
-      if (names.length > 0) registry.unregister(scopeId, names)
+      registry.unregister(scopeId, names)
+      registry.notify()
     }
-  }, [registry, scopeId, roomId])
+  }, [registry, scopeId, names, current])
+  useLayoutEffect(() => {
+    if (names.length) registry?.notify()
+  }, [registry, entry, names])
 }
 
 // ============================================================================
@@ -499,7 +491,7 @@ export function RecordScope({
   return (
     <>
       {sharedScopes?.map((shared) => (
-        <HeadlessScope
+        <ScopeConnection
           key={shared.roomId}
           roomId={shared.roomId}
           schemas={shared.schemas}

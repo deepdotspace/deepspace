@@ -112,8 +112,10 @@ export async function listApps(deployUrl: string, token: string): Promise<AppLis
 }
 
 export interface AppTargetOptions {
+  /** Reuse an app directory already selected by a checkout-bound command. */
+  appDir?: string
   /** Raw `--env` value. Preserve blank-vs-absent so blank never falls back to production. */
-  wranglerEnv?: string
+  wranglerEnv?: unknown
   /**
    * Whether an id-less (but healable) checkout may REGISTER on this resolve.
    * Only the verbs whose purpose is building/using the app opt in — deploy,
@@ -159,36 +161,10 @@ export async function resolveAppSelector(
   )
 }
 
-/** Resolve an explicit selector, or read the surrounding app id. */
-export async function resolveAppTarget(
-  deployUrl: string,
-  token: string,
-  explicit: string | undefined,
-  options: AppTargetOptions = {},
-): Promise<string> {
-  assertAppTargetResolvable(explicit, options)
-  const { app, error } = parseAppArg(explicit)
-  if (error) throw new InputError(error, 'invalid_app')
-  if (app !== undefined) return resolveAppSelector(deployUrl, token, app)
-  const { wranglerEnv } = parseWranglerEnvArg(options.wranglerEnv)
-  const appDir = findAppDir()
-  if (options.register === true) {
-    // THE first-use registration chokepoint: an id-less checkout is healed by
-    // minting here, so `secrets set`, `push` — whatever a fresh scaffold's
-    // first build-or-use command is — just works with no `app init` step.
-    // (deploy/dev/test call ensureAppRegistered themselves.)
-    const ensured = appDir ? await ensureAppRegistered(appDir, token, wranglerEnv) : null
-    if (!ensured) throw appTargetMissingError(appDir, wranglerEnv)
-    return ensured.appId
-  }
-  const id = appDir ? readAppId(appDir, wranglerEnv) : null
-  if (!id) throw appTargetMissingError(appDir, wranglerEnv)
-  return id
-}
-
 /** Preserve absent-vs-blank so a blank selector cannot target the local app. */
-export function parseAppArg(raw: string | undefined): { app?: string; error?: string } {
+export function parseAppArg(raw: unknown): { app?: string; error?: string } {
   if (raw === undefined) return {}
+  if (typeof raw !== 'string') return { error: '--app requires an app id or name.' }
   const selector = raw.trim()
   if (selector === '') {
     return {
@@ -213,11 +189,12 @@ export function parseAppArg(raw: string | undefined): { app?: string; error?: st
 }
 
 /** Preserve absent-vs-blank for a named Wrangler environment. */
-export function parseWranglerEnvArg(raw: string | undefined): {
+export function parseWranglerEnvArg(raw: unknown): {
   wranglerEnv?: string
   error?: string
 } {
   if (raw === undefined) return {}
+  if (typeof raw !== 'string') return { error: '--env requires an environment name.' }
   const wranglerEnv = raw.trim()
   if (!wranglerEnv) {
     return {
@@ -272,11 +249,18 @@ export function appTargetMissingError(
   )
 }
 
-/** Validate that a target is locally determinable before reading credentials. */
-export function assertAppTargetResolvable(
-  appArg: string | undefined,
+/** Only a healable first-use checkout needs to read the config again under the mint lock. */
+export type AppTarget = { wranglerEnv?: string } & (
+  | { selector: string }
+  | { appId: string }
+  | { registerIn: string }
+)
+
+/** Finish all local validation before asking for credentials. */
+export function prepareAppTarget(
+  appArg: unknown,
   options: AppTargetOptions = {},
-): void {
+): AppTarget {
   const { app, error } = parseAppArg(appArg)
   if (error) throw new InputError(error, 'invalid_app')
   const { wranglerEnv, error: envError } = parseWranglerEnvArg(options.wranglerEnv)
@@ -287,17 +271,30 @@ export function assertAppTargetResolvable(
       'ambiguous_target',
     )
   }
-  if (app !== undefined) return
+  if (app !== undefined) return { selector: app }
 
-  const appDir = findAppDir()
-  if (appDir && readAppId(appDir, wranglerEnv)) return
-  // An id-less checkout that CAN heal is resolvable for a registering verb:
-  // `resolveAppTarget` mints on first use (apps register when first used, not
-  // "at the beginning"). Non-registering verbs, and the states minting must
-  // not touch (no wrangler.toml; an `--env` name the config never declares),
-  // refuse here exactly as before.
-  if (options.register === true && appDir && canHealAppRegistration(appDir, wranglerEnv)) return
+  const appDir = options.appDir ?? findAppDir()
+  if (appDir) {
+    const appId = readAppId(appDir, wranglerEnv)
+    if (appId) return { appId, wranglerEnv }
+    if (options.register && canHealAppRegistration(appDir, wranglerEnv)) {
+      return { registerIn: appDir, wranglerEnv }
+    }
+  }
   throw appTargetMissingError(appDir, wranglerEnv)
+}
+
+export async function resolveAppTarget(
+  deployUrl: string,
+  token: string,
+  target: AppTarget,
+): Promise<string> {
+  if ('appId' in target) return target.appId
+  if ('selector' in target) return resolveAppSelector(deployUrl, token, target.selector)
+  const { registerIn, wranglerEnv } = target
+  const ensured = await ensureAppRegistered(registerIn, token, wranglerEnv)
+  if (!ensured) throw appTargetMissingError(registerIn, wranglerEnv)
+  return ensured.appId
 }
 
 /** Warn before an explicit unknown id can be registered by push or deploy. */

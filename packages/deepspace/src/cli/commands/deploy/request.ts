@@ -211,9 +211,6 @@ export async function deployBuiltBundle(options: DeployCommitOptions): Promise<D
   if (bundle.extraRoutes === true) p.log.info('Worker-first routing: all requests')
   else if (bundle.extraRoutes.length) p.log.info(`Custom worker-first routes: ${bundle.extraRoutes.join(', ')}`)
 
-  // The unconditional capability gate runs in deploy.ts before the build;
-  // only the workerModules arm waits for the built bundle.
-  await requireWorkerModulesCapability(deployUrl, bundle.worker.modules.length > 1, spinner, output)
   await uploadDeployAssetsWithAuth({ deployUrl, appId, assets: bundle.assets, output, spinner }, auth)
   spinner.message(`Deploying ${appName}...`)
 
@@ -463,9 +460,6 @@ const PRE_BUILD_REQUIREMENTS: CapabilityRequirement[] = [
   },
 ]
 
-/** Stateless by design: the post-build workerModules arm re-probes rather
- *  than sharing module state with the pre-build gate — one extra bounded GET,
- *  only on multi-module builds, and nothing to reset between tests. */
 async function probeDeployCapabilities(
   deployUrl: string,
   spinner: Spinner | null,
@@ -525,33 +519,27 @@ export async function requireDeployCapabilities(
   deployUrl: string,
   spinner: Spinner | null,
   output: DeployOutput,
-): Promise<void> {
+): Promise<DeployCapabilities> {
   const capabilities = await probeDeployCapabilities(deployUrl, spinner, output)
   for (const need of PRE_BUILD_REQUIREMENTS) {
     requireCapability({ deployUrl, spinner, output }, capabilities, need)
   }
+  return capabilities
 }
 
-/** The one arm that needs the BUILT bundle: whether the Vite graph emitted
- *  imported Worker chunks cannot be known pre-build, so it gates here. */
-export async function requireWorkerModulesCapability(
-  deployUrl: string,
-  needsWorkerModules: boolean,
-  spinner: Spinner | null,
-  output: DeployOutput,
-): Promise<void> {
-  if (!needsWorkerModules) return
-  const capabilities = await probeDeployCapabilities(deployUrl, spinner, output)
-  if (capabilities.workerModules !== REQUIRED_WORKER_MODULE_TRANSPORT) {
-    spinner?.stop('Deploy failed')
-    output.die(
-      `This build contains multiple Worker modules, but the DeepSpace deploy service at ` +
-        `${deployUrl} does not support their transport (needs ` +
-        `"${REQUIRED_WORKER_MODULE_TRANSPORT}", found ${foundCapability(capabilities.workerModules)}). ` +
-        'Wait for the platform to finish updating before retrying this deploy.',
-      'worker_module_transport_unsupported',
-    )
-  }
+/** Only the built graph tells us whether this deploy needs multiple Worker modules. */
+export function requireWorkerModulesCapability(
+  gate: CapabilityGate,
+  capabilities: DeployCapabilities,
+  bundle: DeployBundle,
+): void {
+  if (bundle.worker.modules.length <= 1) return
+  requireCapability(gate, capabilities, {
+    field: 'workerModules',
+    name: 'multiple Worker module transport',
+    required: REQUIRED_WORKER_MODULE_TRANSPORT,
+    code: 'worker_module_transport_unsupported',
+  })
 }
 
 /** Ask which content the platform is missing, then upload only that. */

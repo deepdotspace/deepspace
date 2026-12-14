@@ -13,8 +13,8 @@
 
 import { defineCommand } from 'citty'
 import { ensureToken } from '../auth'
-import { API_URL, DEPLOY_URL } from '../env'
-import { resolveAppTarget } from '../lib/app-target'
+import { API_URL } from '../env'
+import { commandTarget, APP_ARG } from '../lib/command-target'
 import { apiFetch } from '../lib/api'
 import { isTestAccountEmail } from '../../server/auth/testAccounts'
 import { cliAction, defineDeepspaceCommand, Refusal } from '../lib/command'
@@ -65,11 +65,10 @@ function api<T>(token: string, path: string, init?: RequestInit): Promise<T> {
 const list = defineDeepspaceCommand({
   meta: { name: 'list', description: 'List collaborators on your app' },
   args: {
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
   },
   async run({ args }) {
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
     const { owner, collaborators, pending = [] } = await api<{
       owner?: { userId: string; emailDisplay: string }
       collaborators: Collaborator[]
@@ -124,12 +123,11 @@ const add = defineDeepspaceCommand({
       description: 'Collaborator email',
       required: true,
     },
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
   },
   async run({ args }) {
     const email = String(args.email)
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
     if (isTestAccountEmail(email)) {
       throw new Refusal(
         'Test accounts (@deepspace.test) cannot be added as collaborators. Use a real DeepSpace account.',
@@ -182,12 +180,11 @@ const remove = defineDeepspaceCommand({
   meta: { name: 'remove', description: 'Remove a collaborator from your app' },
   args: {
     email: { type: 'positional', description: 'Collaborator email', required: true },
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
   },
   async run({ args }) {
     const email = String(args.email)
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
     const { collaborators } = await api<{ collaborators: Collaborator[] }>(
       token,
       `/api/app-collaborators/${encodeURIComponent(app)}`,
@@ -214,12 +211,11 @@ const cancel = defineDeepspaceCommand({
   meta: { name: 'cancel', description: 'Cancel a pending (un-accepted) email invite' },
   args: {
     email: { type: 'positional', description: 'Invited email', required: true },
-    app: { type: 'string', alias: 'a', description: 'App id or name (defaults to ./wrangler.toml)' },
+    app: APP_ARG,
   },
   async run({ args }) {
     const email = String(args.email)
-    const token = await ensureToken()
-    const app = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: app } = await commandTarget(args.app)
     // Match against the pending list (mirrors `remove`) so we can tell the user
     // when there's nothing to cancel rather than silently no-op'ing the DELETE.
     const { pending = [] } = await api<{ pending?: PendingInvite[] }>(

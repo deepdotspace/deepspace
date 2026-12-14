@@ -5,6 +5,7 @@
  * System-managed fields (email, name, role, etc.) can only be set by registerUser().
  */
 
+import { type ResolvedColumn, resolveColumn } from '../../shared/record-columns'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
 import type { CollectionSchema, SetRolePayload } from '../../shared/types'
 import { MSG, isAnonymousUserId } from '../../shared/protocol/constants'
@@ -13,9 +14,7 @@ import {
   getRolePermissions,
   type PermissionContext,
   type User,
-  type ResolvedColumn,
   SchemaRegistry,
-  resolveColumn,
   buildTableSelect,
   rowToData,
 } from '../schemas/registry'

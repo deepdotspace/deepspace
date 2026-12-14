@@ -27,10 +27,10 @@
 
 import { defineCommand } from 'citty'
 import { ensureToken } from '../auth'
-import { API_URL, DEPLOY_URL } from '../env'
+import { API_URL } from '../env'
 import { apiFetch } from '../lib/api'
 import { openBrowser } from '../lib/open-browser'
-import { resolveAppTarget } from '../lib/app-target'
+import { commandTarget, APP_OPTION } from '../lib/command-target'
 import { cliAction, defineDeepspaceCommand, Refusal } from '../lib/command'
 import { requireConsent } from '../lib/consent'
 
@@ -137,7 +137,7 @@ const buy = defineDeepspaceCommand({
   meta: { name: 'buy', description: 'Buy a domain and attach it to an app' },
   args: {
     domain: { type: 'positional', description: 'Domain to buy', required: true },
-    app: { type: 'string', description: 'App id or live name (defaults to ./wrangler.toml)' },
+    app: APP_OPTION,
     yes: { type: 'boolean', description: 'Skip the confirmation prompt', default: false },
     open: {
       type: 'boolean',
@@ -154,8 +154,7 @@ const buy = defineDeepspaceCommand({
   },
   async run({ args }) {
     const domain = String(args.domain)
-    const token = await ensureToken()
-    const appId = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId } = await commandTarget(args.app)
 
     // Re-check pricing
     const priceCheck = await api<{ domains: SearchResult[] }>(token, '/api/domains/check', {
@@ -368,14 +367,10 @@ const verify = defineDeepspaceCommand({
   },
   args: {
     domain: { type: 'positional', description: 'External domain', required: true },
-    app: {
-      type: 'string',
-      description: 'Target app id or live name (defaults to ./wrangler.toml)',
-    },
+    app: APP_OPTION,
   },
   async run({ args }) {
-    const token = await ensureToken()
-    const appId = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId } = await commandTarget(args.app)
     const { domain } = await api<{ domain: DomainPurchase }>(
       token,
       '/api/domains/external/verify',
@@ -406,15 +401,11 @@ const attach = defineDeepspaceCommand({
       type: 'boolean',
       description: 'Connect a domain registered elsewhere without buying or transferring it',
     },
-    app: {
-      type: 'string',
-      description: 'Target app id or live name (defaults to ./wrangler.toml)',
-    },
+    app: APP_OPTION,
   },
   async run({ args }) {
     const domain = String(args.domain)
-    const token = await ensureToken()
-    const targetAppId = await resolveAppTarget(DEPLOY_URL, token, args.app as string | undefined)
+    const { token, appId: targetAppId } = await commandTarget(args.app)
     if (args.external) {
       const result = await api<{ domain: DomainPurchase }>(token, '/api/domains/external', {
         method: 'POST',

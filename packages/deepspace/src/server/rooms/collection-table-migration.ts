@@ -21,12 +21,8 @@
  * automatically as DOs cycle.
  */
 
-import {
-  collectionTableName,
-  resolveColumn,
-  columnId,
-  type CollectionSchema,
-} from '../schemas/registry'
+import { columnId, resolveColumn } from '../../shared/record-columns'
+import { collectionTableName, type CollectionSchema } from '../schemas/registry'
 
 export interface MigrationLogger {
   warn(msg: string): void

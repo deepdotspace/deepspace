@@ -35,9 +35,8 @@
 import { defineCommand } from 'citty'
 import { basename, resolve } from 'node:path'
 import { existsSync, statSync } from 'node:fs'
-import { ensureToken } from '../auth'
-import { DEPLOY_URL, PLATFORM_URL } from '../env'
-import { resolveAppTarget } from '../lib/app-target'
+import { PLATFORM_URL } from '../env'
+import { commandTarget, APP_OPTION } from '../lib/command-target'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
 import { createSpinner } from '../lib/spinner'
 import {
@@ -50,18 +49,6 @@ import {
   MAX_APP_FILE_BYTES,
   uploadAppFile,
 } from '../lib/app-files-api'
-
-/**
- * Two services, deliberately. The app registry that turns a name into an id
- * lives on the deploy worker; the files themselves live on the platform
- * worker. So resolution reads DEPLOY_URL and every file call uses
- * PLATFORM_URL, and each reports its own URL when unreachable.
- */
-async function target(app: unknown): Promise<{ token: string; appId: string }> {
-  const token = await ensureToken()
-  const appId = await resolveAppTarget(DEPLOY_URL, token, app as string | undefined)
-  return { token, appId }
-}
 
 /** R2 serves at most 1000 keys per list and there is no cursor here yet. */
 const MAX_LIST_LIMIT = 1000
@@ -130,7 +117,7 @@ const put = defineDeepspaceCommand({
     file: { type: 'positional', description: 'Local file to upload', required: true },
     key: { type: 'string', description: 'Key to store it under (default: the file name)' },
     private: privateArg,
-    app: { type: 'string', description: 'App id or live name (defaults to ./wrangler.toml)' },
+    app: APP_OPTION,
   },
   async run({ args }) {
     const localPath = resolve(String(args.file))
@@ -139,7 +126,7 @@ const put = defineDeepspaceCommand({
     }
     const key = requireKey((args.key as string | undefined) ?? basename(localPath))
     const scope = scopeOf(args)
-    const { token, appId } = await target(args.app)
+    const { token, appId } = await commandTarget(args.app)
 
     // A chunked upload can run for minutes. Report each part as it lands —
     // the spinner already knows to print one static line per phase when
@@ -207,12 +194,12 @@ const list = defineDeepspaceCommand({
       default: '100',
     },
     private: privateArg,
-    app: { type: 'string', description: 'App id or live name (defaults to ./wrangler.toml)' },
+    app: APP_OPTION,
   },
   async run({ args }) {
     const limit = parseLimit(args.limit)
     const scope = scopeOf(args)
-    const { token, appId } = await target(args.app)
+    const { token, appId } = await commandTarget(args.app)
     const query = new URLSearchParams({ limit: String(limit) })
     if (args.prefix) query.set('prefix', String(args.prefix))
     const result = await listAppFiles(PLATFORM_URL, token, appId, query, scope)
@@ -264,12 +251,12 @@ const get = defineDeepspaceCommand({
     key: { type: 'positional', description: 'Key to download', required: true },
     out: { type: 'string', description: 'Write here (default: the key’s file name)' },
     private: privateArg,
-    app: { type: 'string', description: 'App id or live name (defaults to ./wrangler.toml)' },
+    app: APP_OPTION,
   },
   async run({ args }) {
     const key = requireKey(String(args.key))
     const destination = resolve(String(args.out ?? basename(key)))
-    const { token, appId } = await target(args.app)
+    const { token, appId } = await commandTarget(args.app)
     const result = await downloadAppFile(
       PLATFORM_URL,
       token,
@@ -295,12 +282,12 @@ const rm = defineDeepspaceCommand({
   args: {
     key: { type: 'positional', description: 'Key to delete', required: true },
     private: privateArg,
-    app: { type: 'string', description: 'App id or live name (defaults to ./wrangler.toml)' },
+    app: APP_OPTION,
   },
   async run({ args }) {
     const key = requireKey(String(args.key))
     const scope = scopeOf(args)
-    const { token, appId } = await target(args.app)
+    const { token, appId } = await commandTarget(args.app)
     const { existed } = await deleteAppFile(PLATFORM_URL, token, appId, key, scope)
     // The API is idempotent on purpose (deployed apps depend on that), but a
     // person typing a key wants to know they hit nothing — a `✓ deleted` for a

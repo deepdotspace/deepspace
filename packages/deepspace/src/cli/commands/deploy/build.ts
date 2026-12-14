@@ -1,6 +1,16 @@
 import * as p from '@clack/prompts'
 import { parse as parseToml } from 'smol-toml'
-import { projectConfig, projectPath, prepareRawProject } from '../../../shared/project-build'
+import {
+  type AssetDescriptor,
+  type DeployManifest,
+  type DeployWorkerBundle,
+  type WorkerModule,
+  isDeployAssetControlFile,
+  projectBindings,
+  projectPath,
+  rawProjectMetadata,
+  validateProjectConfig,
+} from '../../../shared/project-build'
 import { execSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
@@ -14,11 +24,6 @@ import { APP_ID_ADOPTION_STEPS } from '../../../build/app-id'
 import { removeBuildDevVars } from '../../../build/plugin'
 import { readDocumentationDeployManifest } from '../../../documentation/deploy'
 import { DEEPSPACE_ENV } from '../../env'
-import {
-  bindingManifestFromOutputConfig,
-  validateBindingManifest,
-  type CustomBindingManifest,
-} from '../../../server/rooms/binding-manifest'
 import { readAppliedAppMigrations } from '../update/app-migrations'
 import { removeMacosJunk } from '../../lib/macos-junk'
 import { ensureInstallReady } from '../../lib/install-status'
@@ -37,53 +42,14 @@ import type { DeployOutput } from './output'
  *  two packages is how a deny-list silently stops denying. */
 const RESERVED_RUN_WORKER_FIRST = new Set<string>(PLATFORM_RESERVED_ROUTES)
 
-export interface DeployAsset {
-  /** Public path the asset serves at, e.g. `/index.html`. */
-  path: string
-  /** Full lowercase SHA-256 hex of the file's bytes — its store address. */
-  hash: string
-  size: number
-  /** Absolute path on disk; the upload streams from here, never from memory. */
+export interface DeployAsset extends AssetDescriptor {
+  /** Absolute path on disk. Uploads stream from here. */
   sourcePath: string
 }
 
-export interface DurableObjectManifestEntry {
-  binding: string
-  className: string
-  sqlite: boolean
-}
-
-export interface DeployBundle {
+export interface DeployBundle extends DeployManifest {
   assets: DeployAsset[]
-  assetConfig: DeployAssetConfig
   worker: DeployWorkerBundle
-  appMigrations: string[]
-  doManifest: DurableObjectManifestEntry[] | undefined
-  customBindings: CustomBindingManifest
-  extraRoutes: true | string[]
-  /** What the app's wrangler config asked for; null when it declares none. */
-  compatibilityDate: string | null
-  /** Flags the app declared; the platform merges its required set on top. */
-  compatibilityFlags: string[]
-  /** The app's declared `[assets] not_found_handling`; null when it declares
-   *  none, and the platform applies Cloudflare's default. */
-  notFoundHandling: string | null
-}
-
-export interface DeployWorkerModule {
-  /** POSIX path relative to the generated Worker output configuration. */
-  name: string
-  content: string
-}
-
-export interface DeployWorkerBundle {
-  main: string
-  modules: [DeployWorkerModule, ...DeployWorkerModule[]]
-}
-
-export interface DeployAssetConfig {
-  _headers?: string
-  _redirects?: string
 }
 
 interface OutputWranglerConfig extends Record<string, unknown> {
@@ -114,9 +80,8 @@ function declaredCompatibilityDate(config: OutputWranglerConfig): string | null 
 function readRawDeployConfig(appDir: string, envName: string | undefined) {
   const path = join(appDir, 'wrangler.toml')
   if (envName || !existsSync(path)) return null
-  const text = readFileSync(path, 'utf8')
-  if (parseToml(text).no_bundle !== true) return null
-  return { text, config: projectConfig(text) }
+  const parsed = parseToml(readFileSync(path, 'utf8'))
+  return parsed.no_bundle === true ? validateProjectConfig(parsed) : null
 }
 
 /** Raw Workers already contain their deployable modules and need no local SDK.
@@ -138,9 +103,10 @@ export async function buildDeployBundle(options: {
   const { appDir, appName, appId, envName, output, spinner } = options
   const raw = readRawDeployConfig(appDir, envName)
   if (raw) {
-    const directory = projectPath(raw.config.assets.directory)
+    const directory = projectPath(raw.assets.directory)
     const assetPrefix = `${directory}/`
-    const files: Record<string, string | Uint8Array> = { 'wrangler.toml': raw.text }
+    const files: Record<string, string> = {}
+    const assets: DeployAsset[] = []
     const walk = (dir: string) => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (
@@ -156,9 +122,9 @@ export async function buildDeployBundle(options: {
         else if (entry.isFile()) {
           const name = relative(appDir, path).split(sep).join('/')
           if (name.startsWith(assetPrefix)) {
-            files[name] = isDeployAssetControlFile(name.slice(assetPrefix.length))
-              ? readFileSync(path, 'utf8')
-              : readFileSync(path)
+            const relativePath = name.slice(assetPrefix.length)
+            if (isDeployAssetControlFile(relativePath)) files[name] = readFileSync(path, 'utf8')
+            else assets.push(deployAsset(path, relativePath))
           } else if (WORKER_ES_MODULE.test(name)) {
             files[name] = readFileSync(path, 'utf8')
           }
@@ -166,17 +132,7 @@ export async function buildDeployBundle(options: {
       }
     }
     walk(appDir)
-    const artifact = await prepareRawProject(files)
-    return {
-      ...artifact,
-      worker: artifact.worker as DeployWorkerBundle,
-      assets: artifact.assets.map(({ path, hash, size }) => ({
-        path,
-        hash,
-        size,
-        sourcePath: join(appDir, directory, path.slice(1)),
-      })),
-    }
+    return { ...rawProjectMetadata(raw, files), assets }
   }
   const junk = removeMacosJunk(appDir)
   if (junk > 0) p.log.info(`Removed ${junk} macOS metadata file(s) (._*, .DS_Store)`)
@@ -289,26 +245,14 @@ export async function buildDeployBundle(options: {
     }
   })()
 
-  const doBindings = outputConfig.durable_objects?.bindings
-  const sqliteClasses = new Set(
-    outputConfig.migrations?.flatMap((migration) => migration.new_sqlite_classes ?? []) ?? [],
-  )
-  const doManifest = doBindings?.map((binding) => ({
-    binding: binding.name,
-    className: binding.class_name,
-    sqlite: sqliteClasses.has(binding.class_name),
-  }))
+  const { doManifest, customBindings } = (() => {
+    try {
+      return projectBindings(outputConfig)
+    } catch (error) {
+      return output.die(`Invalid binding(s) in wrangler.toml: ${errorMessage(error)}`, 'invalid_bindings')
+    }
+  })()
   if (doManifest?.length) p.log.info(`DO manifest: ${doManifest.length} binding(s)`)
-
-  const customBindings = bindingManifestFromOutputConfig(outputConfig)
-  const validation = validateBindingManifest(customBindings)
-  if (!validation.valid) {
-    output.die(
-      `Invalid binding(s) in wrangler.toml:\n` +
-        validation.errors.map((error) => `  • ${error.reason}`).join('\n'),
-      'invalid_bindings',
-    )
-  }
   if (customBindings.length) {
     p.log.info(
       `Custom bindings: ${customBindings.map((binding) => `${binding.name} (${binding.type})`).join(', ')}`,
@@ -362,7 +306,7 @@ export function collectWorkerBundle(
   const mainAbsolute = resolve(mainPath)
   const excludedClient = clientDir ? resolve(clientDir) : null
   const main = moduleName(root, mainAbsolute)
-  const modules: DeployWorkerModule[] = []
+  const modules: WorkerModule[] = []
 
   const walk = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
@@ -567,11 +511,17 @@ const LARGE_MEDIA_HOME =
   'Large media belongs in your app files (`deepspace app files put`), not in the deploy bundle — ' +
   'move it out of `public/` and reference it at runtime.'
 
-/**
- * Walk the built client directory and address every file by content. Hashing
- * happens here so the deploy can ask the platform which bytes it already has
- * before moving any of them.
- */
+/** Hash one file at a time. Only its descriptor survives until the upload. */
+function deployAsset(sourcePath: string, relativePath: string): DeployAsset {
+  const bytes = readFileSync(sourcePath)
+  return {
+    path: `/${relativePath}`,
+    hash: createHash('sha256').update(bytes).digest('hex'),
+    size: bytes.byteLength,
+    sourcePath,
+  }
+}
+
 export function collectAssets(dir: string): DeployAsset[] {
   const assets: DeployAsset[] = []
   const walk = (currentDir: string, prefix: string): void => {
@@ -582,13 +532,7 @@ export function collectAssets(dir: string): DeployAsset[] {
       if (entry.isDirectory()) {
         walk(fullPath, relativePath)
       } else {
-        const bytes = readFileSync(fullPath)
-        assets.push({
-          path: `/${relativePath}`,
-          hash: createHash('sha256').update(bytes).digest('hex'),
-          size: bytes.byteLength,
-          sourcePath: fullPath,
-        })
+        assets.push(deployAsset(fullPath, relativePath))
       }
     }
   }
@@ -596,8 +540,8 @@ export function collectAssets(dir: string): DeployAsset[] {
   return assets
 }
 
-export function readDeployAssetConfig(clientDir: string): DeployAssetConfig {
-  const config: DeployAssetConfig = {}
+export function readDeployAssetConfig(clientDir: string): DeployManifest['assetConfig'] {
+  const config: DeployManifest['assetConfig'] = {}
   for (const [file, key] of [
     ['_headers', '_headers'],
     ['_redirects', '_redirects'],
@@ -608,10 +552,6 @@ export function readDeployAssetConfig(clientDir: string): DeployAssetConfig {
     if (content.trim()) config[key] = content
   }
   return config
-}
-
-export function isDeployAssetControlFile(name: string): boolean {
-  return name === '.assetsignore' || name === '_headers' || name === '_redirects'
 }
 
 function errorMessage(error: unknown): string {

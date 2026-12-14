@@ -3,10 +3,11 @@
 import * as p from '@clack/prompts'
 import { defineCommand } from 'citty'
 import { join, resolve } from 'node:path'
-import { ensureToken, refreshTokenFromSession } from '../auth'
+import { ensureToken, refreshTokenFromSession, sessionClaims } from '../auth'
 import { DEPLOY_URL } from '../env'
 import { commitScaffoldIfUnborn, ensureAppRegistered, healRefusal } from '../lib/app-registration'
 import { decodeJwtPayload } from '../../shared/jwt'
+import { parseWranglerEnvArg } from '../lib/app-target'
 import { readAppId } from '../lib/app-identity'
 import type { CliAction } from '../lib/output'
 import { preflightNodeVersion } from '../lib/preflight'
@@ -47,6 +48,7 @@ import {
   renamePromptMessage,
   renameRefusalMessage,
   requireDeployCapabilities,
+  requireWorkerModulesCapability,
   STALE_DISPLAY_NAME_LOCATIONS,
 } from './deploy/request'
 // Re-exported so the rename wording keeps one import site for tests and callers.
@@ -158,11 +160,10 @@ interface DeployArgs {
 
 async function runDeploy(args: DeployArgs, output: DeployOutput): Promise<void> {
   preflightNodeVersion('deploy')
-  const appDir = resolve(args.dir ?? '.')
-
   const selectorRefusal = blankSelectorRefusal(args)
   if (selectorRefusal) output.die(selectorRefusal.error, selectorRefusal.code)
-  const envName = typeof args.env === 'string' && args.env.trim() ? args.env.trim() : undefined
+  const appDir = resolve(args.dir ?? '.')
+  const envName = typeof args.env === 'string' ? args.env.trim() : undefined
 
   if (!hasWranglerConfig(appDir)) {
     output.die(noWranglerConfigMessage(join(appDir, 'wrangler.toml')), 'not_in_app_repo')
@@ -196,6 +197,7 @@ async function runLockedDeploy(
   const appId = await deployableAppId(output, appDir, envName, token, declaredAppId)
   p.log.info(`Id: ${appId}`)
   const sourceState = await registeredSourceState(output, appId, envName, token)
+  const capabilities = await requireDeployCapabilities(DEPLOY_URL, null, output)
   const { configName: secretsConfig } = await loadDeploySecrets({ deployUrl: DEPLOY_URL, appDir, appId, envName, ownerId, token, output })
   announceOwnership(output, sourceState)
   const rename = await settleRename(args, output, sourceState, appName)
@@ -209,6 +211,7 @@ async function runLockedDeploy(
   // the caller left it instead of one commit ahead of a failed release.
   const spinner = createSpinner()
   const bundle = await buildDeployBundle({ appDir, appName, appId, envName, output, spinner })
+  requireWorkerModulesCapability({ deployUrl: DEPLOY_URL, spinner, output }, capabilities, bundle)
   const oversized = oversizedAssetRefusal(bundle.assets)
   if (oversized) {
     spinner.stop('Deploy failed')
@@ -325,7 +328,6 @@ async function registeredSourceState(output: DeployOutput, appId: string, envNam
       'app_not_registered',
     )
   }
-  await requireDeployCapabilities(DEPLOY_URL, null, output)
   return sourceState
 }
 
@@ -565,14 +567,9 @@ export function blankSelectorRefusal(args: {
   dir?: unknown
   env?: unknown
 }): { code: string; error: string } | null {
-  if (args.env !== undefined && !String(args.env).trim()) {
-    return {
-      code: 'invalid_env',
-      error:
-        '--env was given an empty environment name — pass an env (e.g. --env staging), or omit --env to deploy the top-level config.',
-    }
-  }
-  if (args.dir !== undefined && !String(args.dir).trim()) {
+  const { error } = parseWranglerEnvArg(args.env)
+  if (error) return { code: 'invalid_env', error }
+  if (args.dir !== undefined && (typeof args.dir !== 'string' || !args.dir.trim())) {
     return {
       code: 'invalid_dir',
       error:
@@ -623,7 +620,7 @@ async function authenticate(
 ): Promise<{ token: string; ownerId: string }> {
   try {
     const token = await ensureToken({ minimumValidityMs })
-    return { token, ownerId: decodeJwtPayload<{ sub: string }>(token).sub }
+    return { token, ownerId: sessionClaims(token).sub }
   } catch (error: unknown) {
     if (errorCode(error) !== 'not_authenticated') throw error
     output.die(errorMessage(error), 'not_authenticated', {

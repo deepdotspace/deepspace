@@ -18,12 +18,13 @@
 
 /// <reference types="@cloudflare/workers-types" />
 
+import type { CronExecution, CronTaskState } from '../../shared/types/rooms'
 import { BaseRoom, type UserAttachment } from './base-room'
 import { nextCronFire, validateTasks, type CronTask, type RefusedCronTask } from './cron-schedule'
 import { loggableError } from '../../shared/log-events'
 import { MSG } from '../../shared/protocol/constants'
 import { serverBuild } from '../../shared/protocol/messages'
-import { ROLES } from '../../shared/roles'
+import { isWriterRole } from '../../shared/roles'
 
 // ============================================================================
 // Types
@@ -33,14 +34,7 @@ export interface CronRoomConfig {
   tasks: CronTask[]
 }
 
-export interface CronExecution {
-  taskName: string
-  startedAt: string
-  completedAt: string | null
-  success: boolean
-  durationMs: number
-  error?: string
-}
+export type { CronExecution } from '../../shared/types/rooms'
 
 /** The `cron_tasks` columns that decide when a task runs next. */
 type TaskSchedule = {
@@ -215,8 +209,7 @@ export abstract class CronRoom<E = Record<string, unknown>> extends BaseRoom<E> 
   protected onConnect(ws: WebSocket, user: UserAttachment): CronAttachment {
     this.ensureInitialized()
 
-    const role = (user.role as string | undefined) ?? ROLES.VIEWER
-    const canWrite = role === ROLES.MEMBER || role === ROLES.ADMIN
+    const canWrite = isWriterRole(user.role)
 
     // Tell the client whether trigger / pause / resume will be accepted,
     // so the monitor UI can render those controls as disabled for viewers
@@ -522,12 +515,16 @@ export abstract class CronRoom<E = Record<string, unknown>> extends BaseRoom<E> 
   // Helpers
   // ==========================================================================
 
-  private getTaskStates(): Record<string, unknown>[] {
+  private getTaskStates(): CronTaskState[] {
     const stored = this.sql
-      .exec(`SELECT * FROM cron_tasks`)
+      .exec<TaskSchedule & {
+        name: string
+        paused: number
+        last_run_at: string | null
+        next_run_at: string | null
+      }>(`SELECT * FROM cron_tasks`)
       .toArray()
-      .map((row) => {
-        const r = row as Record<string, unknown>
+      .map((r) => {
         return {
           name: r.name,
           intervalMinutes: r.interval_minutes,
