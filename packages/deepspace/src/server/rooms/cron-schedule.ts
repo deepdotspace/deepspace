@@ -181,9 +181,10 @@ const WEEKDAYS: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 
  * Find the next UTC minute whose wall-clock fields match in `timezone`, or
  * null when the schedule has no such minute in the next eight years (for
  * example `0 0 30 2 *`). Stretches that cannot match are skipped: a day that
- * does not match jumps to 22:00 local, and a non-matching hour moves a quarter
- * hour at a time. Clocks change only on quarter hours (Chatham at :45) and by
- * at most two hours (Troll), so no skip passes over a match.
+ * does not match jumps to midnight in UTC or 22:00 in other zones. A
+ * non-matching hour moves a quarter hour at a time. Clocks change only on
+ * quarter hours (Chatham at :45) and by at most two hours (Troll), so no
+ * skip passes over a match.
  */
 export function nextCronFire(expression: string, timezone: string, from: Date): Date | null {
   const parsed = parseCronExpression(expression)
@@ -201,6 +202,9 @@ export function nextCronFire(expression: string, timezone: string, from: Date): 
     weekday: 'short',
     hour12: false,
   })
+  // UTC never jumps across midnight. Skip all eight quarter-hour probes
+  // at the end of each rejected day, even for multi-year searches.
+  const skipToHour = formatter.resolvedOptions().timeZone === 'UTC' ? 24 : 22
   let timestamp = Math.floor(from.getTime() / MINUTE_MS) * MINUTE_MS + MINUTE_MS
   const limit = timestamp + SEARCH_MS
   while (timestamp < limit) {
@@ -213,8 +217,8 @@ export function nextCronFire(expression: string, timezone: string, from: Date): 
       parsed.dayOfMonth.has(Number.parseInt(parts.day, 10)) &&
       parsed.month.has(Number.parseInt(parts.month, 10)) &&
       parsed.dayOfWeek.has(WEEKDAYS[parts.weekday])
-    if (!dayMatches && hour < 22) {
-      timestamp += ((22 - hour) * 60 - minute) * MINUTE_MS
+    if (!dayMatches && hour < skipToHour) {
+      timestamp += ((skipToHour - hour) * 60 - minute) * MINUTE_MS
     } else if (!dayMatches || !parsed.hour.has(hour)) {
       timestamp += (15 - (minute % 15)) * MINUTE_MS
     } else if (parsed.minute.has(minute)) {

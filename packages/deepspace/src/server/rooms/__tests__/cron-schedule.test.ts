@@ -64,6 +64,11 @@ describe('nextCronFire for rare and impossible schedules', () => {
     expect(nextCronFire('0 0 30 2 *', 'UTC', new Date('2026-11-11T12:00:00Z'))).toBeNull()
   })
 
+  it('lands on the first eligible UTC midnight across a year boundary', () => {
+    const from = new Date('2026-12-30T23:27:35Z')
+    expect(nextCronFire('0 0 1 1 *', 'UTC', from)?.toISOString()).toBe('2027-01-01T00:00:00.000Z')
+  })
+
   it('searches eight years quickly', () => {
     const started = performance.now()
     // Feb 29 on a Monday: none until 2044, past the search window.

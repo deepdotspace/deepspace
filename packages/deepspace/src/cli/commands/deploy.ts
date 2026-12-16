@@ -18,6 +18,7 @@ import {
   wakeWorker,
   waitForDataPlane,
   waitForLiveRelease,
+  type DataPlaneWait,
   type ReleaseWait,
 } from '../lib/edge-propagation'
 import {
@@ -393,9 +394,10 @@ async function reportRelease(release: {
     )
   }
   const started = Date.now()
-  const { serving, dataPlane } = body.url
+  const readiness: { serving: ReleaseWait } & DataPlaneWait = body.url
     ? await waitForRelease(spinner, body.url, body.releaseStamp, appId, release.bundle)
-    : { serving: 'unverifiable' as ReleaseWait, dataPlane: 'unconfirmed' as ReleaseWait }
+    : { serving: 'unverifiable', dataPlane: 'unconfirmed' }
+  const { serving, dataPlane } = readiness
   if (serving === 'confirmed') {
     spinner.stop(`Deployed! (edge${dataPlane === 'confirmed' ? ' + data plane' : ''} confirmed in ${Math.round((Date.now() - started) / 1000)}s)`)
     // Verified from here; other regions may still be rolling over (lib/edge-propagation.ts).
@@ -426,8 +428,7 @@ async function reportRelease(release: {
     // Always present, so a caller branches on one field instead of inferring
     // success from an absent one. The data plane is its own field: the edge
     // can serve a release before its Durable Object bindings do.
-    serving,
-    dataPlane,
+    ...readiness,
     releaseId: body.releaseId ?? null,
     bundleRetained: body.bundleRetained ?? null,
     recoverable: repository.recoverable,
@@ -448,20 +449,25 @@ async function waitForRelease(
   releaseStamp: string | undefined,
   appId: string,
   bundle: Awaited<ReturnType<typeof buildDeployBundle>>,
-): Promise<{ serving: ReleaseWait; dataPlane: ReleaseWait }> {
+): Promise<{ serving: ReleaseWait } & DataPlaneWait> {
   spinner.message('Waiting for the edge to serve this release...')
   const serving = await waitForLiveRelease(url, releaseStamp, 90_000, publicAssetsForReadiness(bundle.assets))
   if (serving !== 'confirmed') return { serving, dataPlane: 'unconfirmed' }
-  const dataPlane = await waitForDataPlane(url, appId, 30_000)
+  const result = await waitForDataPlane(url, appId, 30_000)
   await wakeWorker(url)
-  if (dataPlane === 'unconfirmed') {
+  if (result.dataPlane === 'unverifiable' && [401, 403].includes(result.dataPlaneHttpStatus)) {
+    progress.warn(
+      `The app refused the public readiness check (HTTP ${result.dataPlaneHttpStatus}). ` +
+        'Sign in to the live app and verify its backend before reporting it ready.',
+    )
+  } else if (result.dataPlane === 'unconfirmed') {
     progress.warn(
       'The edge serves the new release, but the CLI could not confirm its data plane. ' +
         'The worker may still be rolling out, or the CLI may be unable to reach it. ' +
         'Open the live app and verify its backend before reporting it ready.',
     )
   }
-  return { serving, dataPlane }
+  return { serving, ...result }
 }
 
 async function syncCommerce(

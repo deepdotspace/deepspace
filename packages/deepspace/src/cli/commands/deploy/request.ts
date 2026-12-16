@@ -96,12 +96,13 @@ const UPLOAD_CONCURRENCY = 16
 /**
  * Asset bodies can legitimately spend minutes in flight on constrained links.
  * Keep control-plane requests on the shared one-minute bound, but give each
- * replayable content-addressed PUT a generous budget. Two 150-second attempts
- * keep the complete failure bound near five minutes instead of multiplying a
- * five-minute allowance by the shared four-attempt default.
+ * replayable content-addressed PUT a generous budget. Short 503s can use
+ * more attempts within the same five-minute window for sending bytes.
+ * The final confirmation plan has its own control-plane timeout.
  */
 export const ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS = 150_000
 export const ASSET_UPLOAD_ATTEMPTS = 2
+const UNAVAILABLE_UPLOAD_ATTEMPTS = 4
 
 /**
  * Waits before each retry of a commit whose upload may be live but whose
@@ -641,24 +642,28 @@ async function uploadAsset(
     }
   }
 
+  const deadline = Date.now() + ASSET_UPLOAD_ATTEMPTS * ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS
+  const retryDelay = (attempt: number) => 500 * 2 ** (attempt - 1)
   for (let attempt = 1; ; attempt++) {
-    if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, 500))
+    if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, retryDelay(attempt - 1)))
     // A whole buffer gives the server the Content-Length it checked in the plan.
     const body = readFileSync(asset.sourcePath)
     let response: Response
     try {
-      response = await auth.request((bearer) =>
-        fetch(url, {
+      response = await auth.request(async (bearer) => {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) throw new Error('Asset upload timed out')
+        return fetch(url, {
           method: 'PUT',
           headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/octet-stream' },
           body,
-          signal: AbortSignal.timeout(ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS),
-        }),
-      )
+          signal: AbortSignal.timeout(Math.min(ASSET_UPLOAD_ATTEMPT_TIMEOUT_MS, remaining)),
+        })
+      })
     } catch (error) {
       if (error instanceof ApiError) throw error
       if (await storedAfterInterruption(transferError(error))) return
-      if (attempt >= ASSET_UPLOAD_ATTEMPTS) {
+      if (attempt >= ASSET_UPLOAD_ATTEMPTS || Date.now() + retryDelay(attempt) >= deadline) {
         throw new Error(
           `Upload of ${asset.path} (${asset.size} bytes) failed after ${attempt} attempts: ` +
             `${transferError(error)}. Re-run the deploy to resume missing files.`,
@@ -672,10 +677,22 @@ async function uploadAsset(
       code?: string
     } | null
     if (response.ok) return
-    if (response.status === 502 || response.status === 504) {
+    if ([502, 503, 504].includes(response.status)) {
       if (await storedAfterInterruption(`HTTP ${response.status}`)) return
     }
-    if (!isTransientResponse(response) || attempt >= ASSET_UPLOAD_ATTEMPTS) {
+    const timeLeft = Date.now() + retryDelay(attempt) < deadline
+    // A 503 here can be storage rejecting a PUT. No Worker activation has
+    // been requested, so the generic Cloudflare control-plane advice misleads.
+    if (response.status === 503) {
+      if (timeLeft && attempt < UNAVAILABLE_UPLOAD_ATTEMPTS) continue
+      throw new ApiError(
+        `Upload of ${asset.path} (${asset.size} bytes) failed after ${attempt} attempt(s) ` +
+          `(HTTP 503). ${receipt?.error ?? 'Asset storage unavailable.'} Re-run the deploy to resume missing files.`,
+        response.status,
+        receipt?.code ?? 'upload_failed',
+      )
+    }
+    if (!timeLeft || !isTransientResponse(response) || attempt >= ASSET_UPLOAD_ATTEMPTS) {
       const message = receipt?.error ?? `Upload of ${asset.path} failed: HTTP ${response.status}`
       throw new ApiError(
         formatDeployWorkerError(response.status, message, receipt?.code),

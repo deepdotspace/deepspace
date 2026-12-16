@@ -298,3 +298,19 @@ export function describeFilesFailure(status: number, body: string): string {
   if (status >= 500) return `The files service failed (HTTP ${status}). Retry shortly.`
   return `Upload failed (HTTP ${status}).`
 }
+
+type ByteRange = { offset: number; length: number }
+
+/**
+ * The single-range forms of RFC 9110 (`bytes=a-b`, `bytes=a-`, `bytes=-n`),
+ * clamped to `size`. Anything else — malformed, multi-range, `a > b` — is
+ * ignored (`undefined`), which the RFC spells as a plain 200.
+ */
+export function parseByteRange(header: string, size: number): ByteRange | 'unsatisfiable' | undefined {
+  const [, first, last] = /^bytes=(\d*)-(\d*)$/i.exec(header.trim()) ?? []
+  if (first === undefined || (first === '' && last === '')) return undefined
+  const offset = first === '' ? Math.max(0, size - Number(last)) : Number(first)
+  if (offset >= size) return 'unsatisfiable'
+  const end = first === '' || last === '' ? size - 1 : Math.min(Number(last), size - 1)
+  return end < offset ? undefined : { offset, length: end - offset + 1 }
+}

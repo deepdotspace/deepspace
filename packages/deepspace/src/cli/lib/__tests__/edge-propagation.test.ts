@@ -204,12 +204,26 @@ describe('waitForHostReleased (the undeploy counterpart)', () => {
 })
 
 describe('waitForDataPlane (post-deploy DO probe)', () => {
+  it.each([401, 403])('explains a private readiness route (HTTP %s) without claiming success', async (status) => {
+    const edge = await startStatusEdge([status], 'sensitive response body')
+    const result = await waitForDataPlane(edge.url, 'app_x', 3000)
+    expect(result).toEqual({ dataPlane: 'unverifiable', dataPlaneHttpStatus: status })
+  })
+
+  it('still identifies a private route after an initial server error', async () => {
+    const edge = await startStatusEdge([503, 401])
+    await expect(waitForDataPlane(edge.url, 'app_x', 3000)).resolves.toEqual({
+      dataPlane: 'unverifiable',
+      dataPlaneHttpStatus: 401,
+    })
+  })
+
   it('confirms only an initialized acknowledgment from the intended app room', async () => {
     const edge = await startStatusEdge(
       [200],
       JSON.stringify({ ok: true, room: 'record', scopeId: 'app:app_x' }),
     )
-    await expect(waitForDataPlane(edge.url, 'app_x', 30_000)).resolves.toBe('confirmed')
+    await expect(waitForDataPlane(edge.url, 'app_x', 30_000)).resolves.toEqual({ dataPlane: 'confirmed' })
   })
 
   it('does NOT confirm while edges on the old script version answer 5xx', async () => {
@@ -219,7 +233,7 @@ describe('waitForDataPlane (post-deploy DO probe)', () => {
       [500, 200],
       JSON.stringify({ ok: true, room: 'record', scopeId: 'app:app_x' }),
     )
-    await expect(waitForDataPlane(edge.url, 'app_x', 3_000)).resolves.toBe('unconfirmed')
+    await expect(waitForDataPlane(edge.url, 'app_x', 3_000)).resolves.toEqual({ dataPlane: 'unconfirmed' })
   })
 })
 
@@ -227,20 +241,21 @@ it.each([[200, JSON.stringify({ ok: true, room: 'record', scopeId: 'app:other' }
   'does not treat status %s with an unrelated response as data-plane readiness',
   async (status, body) => {
     const edge = await startStatusEdge([status], body)
-    await expect(waitForDataPlane(edge.url, 'app_x', 100)).resolves.toBe('unconfirmed')
+    await expect(waitForDataPlane(edge.url, 'app_x', 100)).resolves.toEqual({ dataPlane: 'unconfirmed' })
   },
 )
 
 it.each([
   [404, 'Not Found'],
-  [401, 'Unauthorized'],
-  [403, 'Forbidden'],
   [200, '<html>SPA fallback</html>'],
   [200, '<html>' + 'Large raw app '.repeat(1000) + '</html>'],
   [200, JSON.stringify({ ok: true })],
 ])('reports unsupported data-plane probes immediately (HTTP %s)', async (status, body) => {
   const edge = await startStatusEdge([status], body)
   const started = Date.now()
-  expect(await waitForDataPlane(edge.url, 'app_x', 30_000)).toBe('unverifiable')
+  expect(await waitForDataPlane(edge.url, 'app_x', 30_000)).toEqual({
+    dataPlane: 'unverifiable',
+    dataPlaneHttpStatus: status,
+  })
   expect(Date.now() - started).toBeLessThan(1000)
 })

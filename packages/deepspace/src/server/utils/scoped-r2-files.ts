@@ -51,6 +51,7 @@ import {
   encodeKeyPath,
   formatBytes,
   normalizeFilesBasePath,
+  parseByteRange,
   oversizeMessage,
   oversizePartMessage,
   oversizeRequestMessage,
@@ -1290,22 +1291,6 @@ async function handleList(ctx: FilesContext): Promise<Response> {
     },
     { headers: CORS_HEADERS },
   )
-}
-
-type ByteRange = { offset: number; length: number }
-
-/**
- * The single-range forms of RFC 9110 (`bytes=a-b`, `bytes=a-`, `bytes=-n`),
- * clamped to `size`. Anything else — malformed, multi-range, `a > b` — is
- * ignored (`undefined`), which the RFC spells as a plain 200.
- */
-function parseByteRange(header: string, size: number): ByteRange | 'unsatisfiable' | undefined {
-  const [, first, last] = /^bytes=(\d*)-(\d*)$/.exec(header.trim()) ?? []
-  if (first === undefined || (first === '' && last === '')) return undefined
-  const offset = first === '' ? Math.max(0, size - Number(last)) : Number(first)
-  if (offset >= size) return 'unsatisfiable'
-  const end = first === '' || last === '' ? size - 1 : Math.min(Number(last), size - 1)
-  return end < offset ? undefined : { offset, length: end - offset + 1 }
 }
 
 async function handleDownload(

@@ -80,7 +80,7 @@ export { workerErrorHandler } from './server/worker-error'
 // Not routed through the files handler's re-export like the app-files limits:
 // this one bounds the REPO store, a different allocation with a different
 // writer (platform/deploy-worker/src/vc/storage-quota.ts).
-export { REPO_STORE_LIMIT_BYTES } from './shared/app-files'
+export { parseByteRange, REPO_STORE_LIMIT_BYTES } from './shared/app-files'
 
 // The same standard project config and raw artifact preparation serve CLI and hosted builds.
 export {

@@ -124,6 +124,9 @@ export async function waitForHostReleased(
   })
 }
 
+type UnsupportedProbe = { dataPlane: 'unverifiable'; dataPlaneHttpStatus: number }
+export type DataPlaneWait = UnsupportedProbe | { dataPlane: 'confirmed' | 'unconfirmed' }
+
 /**
  * Post-deploy data-plane probe (AX S3, docs/audits/2026-09-01). The release
  * stamp is a static asset that never enters the worker, so `serving:
@@ -140,40 +143,50 @@ export async function waitForDataPlane(
   url: string,
   appId: string,
   timeoutMs: number,
-): Promise<ReleaseWait> {
+): Promise<DataPlaneWait> {
   const deadline = Date.now() + timeoutMs
-  const probe = async (attempt: number, remaining: number): Promise<ReleaseWait> => {
+  const probe = async (attempt: number, remaining: number): Promise<boolean | UnsupportedProbe> => {
     const result = await getOnFreshConnection(
       bustedUrl(`/ws/app:${appId}`, url, attempt),
       Math.min(5_000, remaining),
     )
-    // A 4xx is the app's router or auth answering, not a stale edge.
-    if (result && result.statusCode >= 400 && result.statusCode < 500) return 'unverifiable'
-    if (!result || result.statusCode !== 200) return 'unconfirmed'
+    if (!result) return false
+    const { statusCode } = result
+    // Only carry the HTTP status back to the user. The body can be a private login page.
+    const unsupported: UnsupportedProbe = { dataPlane: 'unverifiable', dataPlaneHttpStatus: statusCode }
+    if (statusCode >= 400 && statusCode < 500) return unsupported
+    if (statusCode !== 200) return false
     try {
       const health = JSON.parse(result.body)
-      if (health?.room !== 'record') return 'unverifiable'
-      return health.ok === true && health.scopeId === `app:${appId}` ? 'confirmed' : 'unconfirmed'
+      if (health?.room !== 'record') return unsupported
+      return health.ok === true && health.scopeId === `app:${appId}`
     } catch {
-      return 'unverifiable'
+      return unsupported
     }
   }
-  // Raw Workers and older SDK apps have no RecordRoom readiness endpoint.
-  // An unsupported response proves nothing, but waiting cannot verify it.
-  if ((await probe(0, timeoutMs)) === 'unverifiable') return 'unverifiable'
-  return agreeingProbes(
-    Math.max(0, deadline - Date.now()),
-    async (attempt, remaining) => (await probe(attempt, remaining)) === 'confirmed',
-    PROBE_CONCURRENCY,
-  )
+  // Avoid a burst of requests to apps without a public readiness endpoint.
+  const first = await probe(0, timeoutMs)
+  if (typeof first !== 'boolean') return first
+  const result = await agreeingProbes(Math.max(0, deadline - Date.now()), probe, PROBE_CONCURRENCY)
+  return typeof result === 'string' ? { dataPlane: result } : result
 }
 
-/** The shared wait: several probes on independent connections must agree. */
+/** Several independent connections must agree. A terminal result stops even
+ *  a mixed batch: a private endpoint cannot be verified by repeated polling. */
+type Agreement = 'confirmed' | 'unconfirmed'
+type Probe<T> = (attempt: number, remaining: number) => Promise<T>
+
+function agreeingProbes(timeoutMs: number, probe: Probe<boolean>, concurrency?: number): Promise<Agreement>
+function agreeingProbes(
+  timeoutMs: number,
+  probe: Probe<boolean | UnsupportedProbe>,
+  concurrency: number,
+): Promise<Agreement | UnsupportedProbe>
 async function agreeingProbes(
   timeoutMs: number,
-  probe: (attempt: number, remaining: number) => Promise<boolean>,
+  probe: Probe<boolean | UnsupportedProbe>,
   concurrency = 1,
-): Promise<Exclude<ReleaseWait, 'unverifiable'>> {
+): Promise<Agreement | UnsupportedProbe> {
   const deadline = Date.now() + timeoutMs
   let attempt = 0
   let streak = 0
@@ -183,6 +196,9 @@ async function agreeingProbes(
         probe(++attempt, Math.max(1, deadline - Date.now())),
       ),
     )
+    for (const result of results) {
+      if (typeof result !== 'boolean') return result
+    }
     if (results.every(Boolean)) {
       if (Date.now() >= deadline) return 'unconfirmed'
       streak += results.length

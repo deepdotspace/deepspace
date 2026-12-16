@@ -8,6 +8,10 @@
  *  asset; the CLI polls it to learn which release an edge is serving. */
 export const RELEASE_STAMP_PATH = '/.well-known/deepspace/release.json'
 
+/** Static asset manifest key and size for the dispatcher, even on cache hits
+ *  without Content-Length. Never an authorization or identity signal. */
+export const STATIC_MEDIA_HEADER = 'X-DeepSpace-Static-Media'
+
 /**
  * What the asset layer does with a path it has no file for — Cloudflare's own
  * `not_found_handling`, restated here because both ends of a deploy have to

@@ -1,5 +1,13 @@
 # deepspace
 
+## 0.47.4
+
+### Patch Changes
+
+- From 2026-12-16, apps' Durable Objects and Workers Logs usage is charged, and when an owner's balance stays below zero for 24 hours after a warning email, their apps pause until they add credits and resume them
+- Check whether an asset was stored before retrying an HTTP 503 during deploy. Report when a private app refuses the public readiness check and include the HTTP status in JSON output.
+- Speed up searches for rare UTC cron schedules by skipping straight to midnight on days that cannot match.
+
 ## 0.47.3
 
 ### Patch Changes

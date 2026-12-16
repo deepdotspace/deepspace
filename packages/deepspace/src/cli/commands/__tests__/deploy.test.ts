@@ -1523,6 +1523,76 @@ describe('uploadDeployAssets', () => {
     },
   )
 
+  it('retries a missing object after two 503s', async () => {
+    const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
+    const missing = () => Response.json({ missing: [assets[0].hash] })
+    const unavailable = () =>
+      Response.json({ error: 'Asset upload failed: put: unavailable (10043)' }, { status: 503 })
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(unavailable())
+      .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(unavailable())
+      .mockResolvedValueOnce(missing())
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+    vi.stubGlobal('fetch', fetch)
+    vi.useFakeTimers()
+    try {
+      const uploading = run(assets)
+      await vi.runAllTimersAsync()
+      await uploading
+      expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual([
+        'POST', 'PUT', 'POST', 'PUT', 'POST', 'PUT',
+      ])
+    } finally {
+      vi.useRealTimers()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('accepts an explicit storage receipt after a 503 without replaying the PUT', async () => {
+    const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ missing: [assets[0].hash] }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ missing: [] }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      await run(assets)
+      expect(fetch.mock.calls.map(([, init]) => init.method)).toEqual(['POST', 'PUT', 'POST'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('bounds 503 retries, checks the final receipt and preserves the provider error', async () => {
+    const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
+    const puts: number[] = []
+    let plans = 0
+    vi.useFakeTimers()
+    const start = Date.now()
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/asset-plan')) {
+        plans++
+        return Response.json({ missing: [assets[0].hash] })
+      }
+      puts.push(Date.now() - start)
+      return Response.json({ error: 'put: unavailable (10043)' }, { status: 503 })
+    })
+    try {
+      const failure = expect(run(assets)).rejects.toThrow(
+        /upload_failed: Upload of .film.mp4 .*4 bytes.*503.*10043.*resume missing files/,
+      )
+      await vi.runAllTimersAsync()
+      await failure
+      expect(puts).toEqual([0, 500, 1500, 3500])
+      expect(plans).toBe(puts.length + 1)
+    } finally {
+      vi.useRealTimers()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('fails closed when an interrupted upload gets an invalid confirmation', async () => {
     const { dir, assets } = buildAssets({ 'film.mp4': 'clip' })
     vi.stubGlobal('fetch', vi.fn()
