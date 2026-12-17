@@ -1,5 +1,12 @@
 # deepspace
 
+## 0.47.5
+
+### Patch Changes
+
+- `polymarket/price-history` works again. Polymarket retired the CLOB price history it read on 2026-12-11, so every call answered HTTP 410. It now reads Polymarket's Data API, with the same inputs and the same `{ history: [{ t, p }] }` result. Requests the Data API refuses are refused before any charge: a call takes `interval` or `startTs` (not both, and `endTs` needs `startTs`); `startTs` to `endTs`, or to now, spans at most 15 days (use `interval: '1m'` or `'max'` for longer); and `fidelity` is 1 to 1440 minutes, at least 10 with `1m` or `max` and 5 with `1w`. With `max`, a `fidelity` under 180 covers only the last 30 days. The last point is the latest price in the window, so it can fall between buckets.
+- Add `verifyTimestampedWebhook` to `deepspace/worker` for verifying timestamped HMAC-SHA256 webhook deliveries against the raw request bytes. The `openai/chat-completion` integration now forwards `response_format` for JSON mode and structured outputs. Omitted and null formats keep the existing text behavior.
+
 ## 0.47.4
 
 ### Patch Changes

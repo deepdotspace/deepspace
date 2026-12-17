@@ -97,3 +97,4 @@ export { meterUsage, meterAi, meterVectorize, COST_RATES, priceBindingUsageEvent
 export * from './knowledge-base'
 export { runMigrations, type RunMigrationsResult } from './d1-migrations'
 export * from './yjs-documents'
+export { verifyTimestampedWebhook } from './timestamped-webhook'
