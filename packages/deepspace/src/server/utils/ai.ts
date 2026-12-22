@@ -35,7 +35,7 @@
 import { createAnthropic } from '@ai-sdk/anthropic'
 import { createOpenAI } from '@ai-sdk/openai'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import type { DeepSpaceAIProvider } from '../../shared/ai-models'
+import { usesOpenAIResponses, type DeepSpaceAIProvider } from '../../shared/ai-models'
 import { SANDBOX_SCOPE_HEADER, type SandboxScope } from '../../shared/sandbox'
 import { appendAppIdentity } from './app-identity'
 import { resolveApiTransport, type ApiWorkerEnv } from './proxies'
@@ -122,30 +122,6 @@ export function setProxyHeaders(
 const ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS = 64_000
 
 /**
- * OpenAI takes function tools on Chat Completions for these models only with
- * `reasoning_effort: 'none'` (GPT-6 Astra and GPT-6.1 Sol take neither; their
- * tools need the Responses API). @ai-sdk/openai 4 drops `'none'` for GPT-6, so
- * it is restored here when a request carries tools and no effort.
- */
-const OPENAI_TOOLS_NEED_NO_REASONING = /^gpt-(5\.6|6)-(sol|terra|luna)(-|$)/
-
-function withOpenAIToolReasoningEffort(body: RequestInit['body']): RequestInit['body'] {
-  if (typeof body !== 'string') return body
-  try {
-    const parsed = JSON.parse(body) as Record<string, unknown>
-    const needsEffort =
-      typeof parsed.model === 'string' &&
-      OPENAI_TOOLS_NEED_NO_REASONING.test(parsed.model) &&
-      Array.isArray(parsed.tools) &&
-      parsed.tools.length > 0 &&
-      parsed.reasoning_effort === undefined
-    return needsEffort ? JSON.stringify({ ...parsed, reasoning_effort: 'none' }) : body
-  } catch {
-    return body
-  }
-}
-
-/**
  * Build an AI SDK provider that routes through the DeepSpace API worker.
  *
  * Resolves the transport (service binding or URL) and the auth token
@@ -177,12 +153,7 @@ export function createDeepSpaceAI(
     headers.delete('x-api-key')
     setProxyHeaders(headers, env, authToken, options.sandboxScope)
 
-    const body = provider === 'openai' ? withOpenAIToolReasoningEffort(init?.body) : init?.body
-    if (body !== init?.body) {
-      // The request body length changed, so the runtime must recompute it.
-      headers.delete('content-length')
-    }
-    const nextInit = { ...init, headers, body }
+    const nextInit = { ...init, headers }
 
     if (transport.kind === 'binding') {
       return transport.fetcher.fetch(url, nextInit as RequestInit)
@@ -195,8 +166,7 @@ export function createDeepSpaceAI(
   }
 
   // Every provider's SDK expects baseURL to end in /v1 — it then appends
-  // the provider-specific suffix (/messages for Anthropic, /chat/completions
-  // for OpenAI/Groq/Cerebras).
+  // the transport suffix (/messages, /chat/completions or /responses).
   const baseURL = `https://api-worker.internal/api/proxy/${provider}/v1`
 
   switch (provider) {
@@ -211,10 +181,18 @@ export function createDeepSpaceAI(
     }
 
     case 'openai': {
-      // Pin to `.chat` — v5's default `openai(modelId)` returns a Responses
-      // API model (POST /responses); our proxy speaks /chat/completions.
       const op = createOpenAI({ baseURL, apiKey: 'platform-managed', fetch: proxyFetch })
-      return op.chat
+      // All catalog agents use the native stateless function protocol.
+      // Direct Chat Completions callers remain on their existing API.
+      const defaults = defaultSettingsMiddleware({
+        settings: {
+          providerOptions: { openai: { store: false, include: ['reasoning.encrypted_content'] } },
+        },
+      })
+      return (id) =>
+        usesOpenAIResponses(id)
+          ? wrapLanguageModel({ model: op.responses(id), middleware: defaults })
+          : op.chat(id)
     }
 
     case 'cerebras':

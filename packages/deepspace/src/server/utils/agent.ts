@@ -29,10 +29,8 @@ export type DeepSpaceAgentStreamOptions<TOOLS extends ToolSet> = Omit<
    */
   maxToolCalls?: number
   /**
-   * How much a Claude model thinks and writes, from `low` (fastest, cheapest)
-   * to `max`. Defaults to the model's `agentEffort` (`medium` on Opus 5.5,
-   * Sonnet 5.5 and Haiku 5.5). Models without an effort setting (GPT, Claude
-   * Haiku 4.5) ignore it.
+   * Reasoning effort defaults to the catalog value for models that
+   * support it. Other models ignore this setting.
    */
   effort?: DeepSpaceAIEffort
 }
@@ -129,7 +127,7 @@ export function streamDeepSpaceAgent<TOOLS extends ToolSet>(
     ...(boundedTools ? { tools: boundedTools } : {}),
     model: provider(selection.modelId),
     stopWhen: isStepCount(maxToolCalls + 1),
-    prepareStep: enforceToolCallLimit(prepareStep, maxToolCalls),
+    prepareStep: enforceToolCallLimit(prepareStep, maxToolCalls, selection.provider),
     providerOptions: agentProviderOptions(selection, effort),
   } as StreamTextOptions<TOOLS>)
 
@@ -140,7 +138,8 @@ function agentProviderOptions(
   selection: ResolvedDeepSpaceAgentModel,
   effort: DeepSpaceAIEffort | undefined,
 ): StreamTextOptions<ToolSet>['providerOptions'] {
-  if (selection.provider === 'openai') return { openai: { reasoningEffort: 'none' } }
+  if (selection.model.transport === 'responses')
+    return { openai: { reasoningEffort: effort ?? selection.model.agentEffort } }
   if (!selection.model.agentEffort) return undefined
   return { anthropic: { effort: effort ?? selection.model.agentEffort } }
 }
@@ -227,6 +226,7 @@ function toolLimitReachedMessage(maxToolCalls: number): string {
 function enforceToolCallLimit<TOOLS extends ToolSet>(
   prepareStep: PrepareStepFunction<TOOLS> | undefined,
   maxToolCalls: number,
+  provider: ResolvedDeepSpaceAgentModel['provider'],
 ): PrepareStepFunction<TOOLS> {
   return async (context) => {
     const prepared = await prepareStep?.(context)
@@ -238,12 +238,14 @@ function enforceToolCallLimit<TOOLS extends ToolSet>(
     // toolChoice 'none' makes the final step a text reply. The Anthropic
     // provider sends 'none' by dropping the tools, and Claude Fable 5.2
     // refuses a replayed thinking block once the tools change, so the final
-    // step sends the history without its thinking.
+    // Claude step omits thinking. Responses needs its encrypted reasoning
+    // alongside the final tool result, even when tools are now disabled.
+    const messages = prepared?.messages ?? context.messages
     return {
       ...prepared,
       toolChoice: 'none',
       messages: [
-        ...withoutReasoning(prepared?.messages ?? context.messages),
+        ...(provider === 'anthropic' ? withoutReasoning(messages) : messages),
         { role: 'user', content: toolLimitReachedMessage(maxToolCalls) },
       ],
     }

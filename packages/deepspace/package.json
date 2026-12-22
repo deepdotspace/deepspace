@@ -1,6 +1,6 @@
 {
   "name": "deepspace",
-  "version": "0.47.5",
+  "version": "0.48.0",
   "engines": {
     "node": ">=22.15.0 <23 || >=24 <25 || >=26 <27"
   },
@@ -90,7 +90,7 @@
     "@mdx-js/mdx": "^3.1.1",
     "acorn": "^8.16.0",
     "ai": "7.0.107",
-    "better-auth": "1.7.14",
+    "better-auth": "1.7.16",
     "citty": "^0.2.0",
     "cross-spawn": "^7.1.2",
     "esbuild": "^0.27.0",

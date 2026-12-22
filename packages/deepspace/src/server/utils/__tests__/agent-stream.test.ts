@@ -217,6 +217,10 @@ describe('streamDeepSpaceAgent effort', () => {
 
   it('ignores effort on models without the setting', () => {
     expect(providerOptionsFor('claude-haiku-4-5', 'high')).toBeUndefined()
-    expect(providerOptionsFor('gpt-6-sol', 'high')).toEqual({ openai: { reasoningEffort: 'none' } })
+  })
+
+  it('uses the configured OpenAI reasoning effort for native function calls', () => {
+    expect(providerOptionsFor('gpt-6-sol', 'high')).toEqual({ openai: { reasoningEffort: 'high' } })
+    expect(providerOptionsFor('gpt-6.3-astra')).toEqual({ openai: { reasoningEffort: 'low' } })
   })
 })

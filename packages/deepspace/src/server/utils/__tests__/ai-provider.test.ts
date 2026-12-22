@@ -4,8 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { generateText, tool } from 'ai'
-import { z } from 'zod'
+import { generateText } from 'ai'
 import { createDeepSpaceAI } from '../ai'
 
 const ENV = { API_WORKER_URL: 'https://api.example.com', APP_OWNER_JWT: 'owner-jwt' }
@@ -43,21 +42,23 @@ describe('createDeepSpaceAI with the real providers', () => {
     })
   })
 
-  it("sends reasoning_effort none for GPT-6 tool calls, which @ai-sdk/openai drops", async () => {
+  it('keeps direct-only OpenAI models on Chat Completions', async () => {
     fetchSpy.mockResolvedValueOnce(
       Response.json({
-        id: 'chatcmpl_1', object: 'chat.completion', created: 0, model: 'gpt-6-sol',
-        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'hi' } }],
+        id: 'chatcmpl_1',
+        object: 'chat.completion',
+        created: 0,
+        model: 'gpt-6.2-sol',
+        choices: [
+          { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'hi' } },
+        ],
         usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 },
       }),
     )
-    await generateText({
-      model: createDeepSpaceAI(ENV, 'openai')('gpt-6-sol'),
-      tools: { t: tool({ inputSchema: z.object({}), execute: async () => ({}) }) },
-      providerOptions: { openai: { reasoningEffort: 'none' } },
-      prompt: 'hi',
-    })
-    expect(lastBody()).toMatchObject({ model: 'gpt-6-sol', reasoning_effort: 'none' })
-    expect(lastBody().tools).toHaveLength(1)
+    await generateText({ model: createDeepSpaceAI(ENV, 'openai')('gpt-6.2-sol'), prompt: 'hi' })
+    expect(fetchSpy.mock.calls[0][0]).toBe(
+      'https://api.example.com/api/proxy/openai/v1/chat/completions',
+    )
+    expect(lastBody().messages).toHaveLength(1)
   })
 })

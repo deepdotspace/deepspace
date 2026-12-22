@@ -1,5 +1,17 @@
 # deepspace
 
+## 0.48.0
+
+### Minor Changes
+
+- Add GPT-6.3 Astra and move all OpenAI agent models to stateless Responses. Application functions can continue with reasoning enabled. The SDK no longer rewrites request bodies to force reasoning off.
+
+  Requests for these models support inline text, structured text output and application-defined functions. Hosted tools, remote content and stored state are unavailable. Existing Chat Completions clients and direct-only models retain their endpoint.
+
+### Patch Changes
+
+- Update Better Auth to 1.7.16 to address GHSA-q747-mqgr-4gh7 in installed apps.
+
 ## 0.47.5
 
 ### Patch Changes

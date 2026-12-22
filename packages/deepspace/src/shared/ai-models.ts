@@ -10,7 +10,7 @@
 export type DeepSpaceAIProvider = 'anthropic' | 'openai' | 'cerebras'
 export type DeepSpaceAgentProfileId = 'application' | 'documentation'
 export type DeepSpaceAgentSupport = 'multi-step' | 'single-step' | 'none'
-/** Anthropic's effort levels: how much a Claude model thinks and writes. */
+/** Effort levels supported by the shared agent runner. */
 export const DEEPSPACE_AI_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export type DeepSpaceAIEffort = (typeof DEEPSPACE_AI_EFFORTS)[number]
 
@@ -25,11 +25,11 @@ export interface DeepSpaceAIModel {
   /** Profiles in which the model has passed the complete runtime contract. */
   agentProfiles: readonly DeepSpaceAgentProfileId[]
   /** Provider transport currently used by the DeepSpace proxy adapter. */
-  transport: 'messages' | 'chat-completions'
+  transport: 'messages' | 'chat-completions' | 'responses'
   recommendation: 'frontier' | 'balanced' | 'fast' | 'available' | 'limited'
   /**
    * Effort level the agent sends when the app sets none. Present only on
-   * models that take Anthropic's effort setting.
+   * models that accept an explicit reasoning effort.
    */
   agentEffort?: DeepSpaceAIEffort
   note?: string
@@ -57,8 +57,8 @@ export interface DeepSpaceAgentProfile {
  * deployed app underneath a commit.
  */
 export const DEEPSPACE_MODEL_CATALOG_PROVENANCE = {
-  version: '2026-12-09',
-  verifiedAt: '2026-12-09',
+  version: '2026-12-22',
+  verifiedAt: '2026-12-22',
   sources: {
     anthropic: 'https://platform.claude.com/docs/en/api/beta/models/list',
     openai: 'https://developers.openai.com/api/docs/models/all',
@@ -92,14 +92,14 @@ const anthropicModel = createMultiStepModelFactory({
 const openAIModel = createMultiStepModelFactory({
   provider: 'openai',
   providerLabel: 'OpenAI',
-  transport: 'chat-completions',
+  transport: 'responses',
 })
 
 const DIRECT_GENERATION_NOTE =
   'Available for direct generation; the current proxy adapter has not passed multi-step tool-result continuation.'
 
 const RESPONSES_API_TOOLS_NOTE =
-  'Available for direct generation; its tool calling requires the Responses API, which the DeepSpace proxy does not serve.'
+  'Available for direct generation; not enabled for the Responses tool loop.'
 
 function openAIDirectModel<const Model extends Pick<DeepSpaceAIModel, 'id' | 'label' | 'family'>>(model: Model) {
   return {
@@ -144,14 +144,23 @@ export const DEEPSPACE_AI_MODELS = [
     agentEffort: 'medium',
   }),
   openAIModel({
+    id: 'gpt-6.3-astra',
+    label: 'GPT-6.3 Astra',
+    agentEffort: 'low',
+    family: 'GPT-6',
+    recommendation: 'frontier',
+  }),
+  openAIModel({
     id: 'gpt-6-sol',
     label: 'GPT-6 Sol',
+    agentEffort: 'low',
     family: 'GPT-6',
     recommendation: 'balanced',
   }),
   openAIModel({
     id: 'gpt-6-luna',
     label: 'GPT-6 Luna',
+    agentEffort: 'low',
     family: 'GPT-6',
     recommendation: 'fast',
   }),
@@ -189,9 +198,9 @@ export const DEEPSPACE_AI_MODELS = [
   anthropicModel({ id: 'claude-fable-5', label: 'Claude Fable 5', family: 'Claude 5', recommendation: 'frontier', agentEffort: 'high', legacy: true }),
   anthropicModel({ id: 'claude-sonnet-5', label: 'Claude Sonnet 5', family: 'Claude 5', recommendation: 'balanced', agentEffort: 'high', legacy: true }),
   anthropicModel({ id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', family: 'Claude 4.5', recommendation: 'fast', legacy: true }),
-  openAIModel({ id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', family: 'GPT-5.6', recommendation: 'frontier', legacy: true }),
-  openAIModel({ id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', family: 'GPT-5.6', recommendation: 'balanced', legacy: true }),
-  openAIModel({ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', family: 'GPT-5.6', recommendation: 'fast', legacy: true }),
+  openAIModel({ id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol', family: 'GPT-5.6', agentEffort: 'low', recommendation: 'frontier', legacy: true }),
+  openAIModel({ id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', family: 'GPT-5.6', agentEffort: 'low', recommendation: 'balanced', legacy: true }),
+  openAIModel({ id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna', family: 'GPT-5.6', agentEffort: 'low', recommendation: 'fast', legacy: true }),
 ] as const satisfies readonly DeepSpaceAIModel[]
 
 export const DEEPSPACE_AI_DEFAULTS = {
@@ -217,6 +226,12 @@ export const DEEPSPACE_AGENT_PROFILES = {
 } as const satisfies Record<DeepSpaceAgentProfileId, DeepSpaceAgentProfile>
 
 export type DeepSpaceAIModelId = (typeof DEEPSPACE_AI_MODELS)[number]['id']
+
+// Provider responses can name a dated snapshot of the requested alias.
+// Resolve the transport without changing the caller's actual model id.
+export function usesOpenAIResponses(modelId: string): boolean {
+  return getDeepSpaceAIModel(modelId.replace(/-\d{4}-\d{2}-\d{2}$/, ''))?.transport === 'responses'
+}
 
 export function getDeepSpaceAIModel(modelId: unknown): DeepSpaceAIModel | null {
   if (typeof modelId !== 'string') return null

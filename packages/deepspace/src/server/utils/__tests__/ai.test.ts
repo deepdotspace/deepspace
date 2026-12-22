@@ -60,37 +60,28 @@ describe('createDeepSpaceAI', () => {
     expect(init.body).toBe(body)
   })
 
-  describe('OpenAI tool calls on models that need reasoning_effort none', () => {
-    const TOOLS = [{ type: 'function', function: { name: 't', parameters: { type: 'object', properties: {} } } }]
-    const send = async (payload: Record<string, unknown>) => {
-      const openai = proxyFetchFor(
-        { API_WORKER_URL: 'https://api.example.com', APP_OWNER_JWT: 'owner-jwt' },
-        'openai',
-      )
-      await openai('https://api-worker.internal/api/proxy/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'content-length': '999' },
-        body: JSON.stringify({ messages: [], ...payload }),
-      })
-      const init = fetchSpy.mock.calls.at(-1)![1] as RequestInit
-      return { body: JSON.parse(String(init.body)), headers: new Headers(init.headers) }
-    }
-
-    it.each(['gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-terra', 'gpt-6-sol-2026-09-01'])('adds it for %s with tools and no effort', async (model) => {
-      const { body, headers } = await send({ model, tools: TOOLS })
-      expect(body.reasoning_effort).toBe('none')
-      expect(headers.has('content-length')).toBe(false)
+  it('forwards the native OpenAI request without rewriting provider settings', async () => {
+    const openai = proxyFetchFor(
+      { API_WORKER_URL: 'https://api.example.com', APP_OWNER_JWT: 'owner-jwt' },
+      'openai',
+    )
+    const body = JSON.stringify({
+      model: 'gpt-6-sol',
+      input: 'Hi',
+      store: false,
+      reasoning: { effort: 'high' },
     })
-
-    it.each([
-      ['an explicit effort', { model: 'gpt-6-sol', tools: TOOLS, reasoning_effort: 'high' }, 'high'],
-      ['no tools', { model: 'gpt-6-sol' }, undefined],
-      ['GPT-6 Astra, which rejects none', { model: 'gpt-6-astra', tools: TOOLS }, undefined],
-      ['an older model', { model: 'gpt-5.4-mini', tools: TOOLS }, undefined],
-    ])('leaves the request alone with %s', async (_case, payload, effort) => {
-      const { body } = await send(payload)
-      expect(body.reasoning_effort).toBe(effort)
+    await openai('https://api-worker.internal/api/proxy/openai/v1/responses', {
+      method: 'POST',
+      body,
+      headers: { authorization: 'Bearer platform-managed' },
     })
+    const [url, init] = fetchSpy.mock.calls[0]
+    expect(url).toBe('https://api.example.com/api/proxy/openai/v1/responses')
+    expect(init.body).toBe(body)
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Auth-Token')).toBe('owner-jwt')
+    expect(headers.has('authorization')).toBe(false)
   })
 
   it('sends app identity and the sandbox scope, never smuggled caller values', async () => {

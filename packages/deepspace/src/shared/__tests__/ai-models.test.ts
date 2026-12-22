@@ -20,6 +20,7 @@ describe('canonical DeepSpace model catalog', () => {
       'claude-fable-5-2',
       'claude-sonnet-5-5',
       'claude-haiku-5-5',
+      'gpt-6.3-astra',
       'gpt-6-sol',
       'gpt-6-luna',
       'gpt-6.2-astra',
@@ -29,7 +30,7 @@ describe('canonical DeepSpace model catalog', () => {
       'gpt-oss-120b',
       'qwen-3.8-27b',
     ])
-    expect(DEEPSPACE_MODEL_CATALOG_PROVENANCE.version).toBe('2026-12-09')
+    expect(DEEPSPACE_MODEL_CATALOG_PROVENANCE.version).toBe('2026-12-22')
     expect(Object.values(DEEPSPACE_MODEL_CATALOG_PROVENANCE.sources)
       .every((source) => source.startsWith('https://'))).toBe(true)
   })
