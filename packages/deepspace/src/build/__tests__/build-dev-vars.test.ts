@@ -54,7 +54,7 @@ describe('deepspaceBuild closeBundle sweep', () => {
     }
     writeFileSync(join(dir, 'dist', 'index.html'), '<html></html>')
 
-    deepspaceBuild({ appDir: dir }).closeBundle()
+    deepspaceBuild({ appDir: dir })[0].closeBundle()
 
     expect(existsSync(join(dir, 'dist', 'app-worker', '.dev.vars'))).toBe(false)
     expect(existsSync(join(dir, 'dist', 'other-worker', '.dev.vars'))).toBe(false)
@@ -72,7 +72,7 @@ describe('deepspaceBuild closeBundle sweep', () => {
     symlinkSync(outside, join(dir, 'dist', 'a-client', '.dev.vars'))
     writeFileSync(join(dir, 'dist', 'b-worker', '.dev.vars'), 'SECRET=1\n')
 
-    expect(() => deepspaceBuild({ appDir: dir }).closeBundle()).toThrow('Refusing unsafe build secret path')
+    expect(() => deepspaceBuild({ appDir: dir })[0].closeBundle()).toThrow('Refusing unsafe build secret path')
 
     expect(existsSync(join(dir, 'dist', 'b-worker', '.dev.vars'))).toBe(false)
     expect(existsSync(outside)).toBe(true)

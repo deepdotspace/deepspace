@@ -15,10 +15,10 @@ cannot retain the plaintext file.
 Both mechanisms stay, and they now share ONE implementation —
 `removeBuildDevVars` in `packages/deepspace/src/build/plugin.ts`:
 
-| Call site                                                | Covers                                                                                                    |
-| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `deepspaceBuild().closeBundle` (`src/build/plugin.ts`)   | every `vite build` of an app that adopted the plugin — `npm run build`, CI archives, any non-deploy build |
-| `buildDeployBundle` (`src/cli/commands/deploy/build.ts`) | **authoritative**: the exact worker dir the deploy reads, including apps that do not use the plugin       |
+| Call site                                                  | Covers                                                                                                    |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `deepspaceBuild()`'s `closeBundle` (`src/build/plugin.ts`) | every `vite build` of an app that adopted the plugin — `npm run build`, CI archives, any non-deploy build |
+| `buildDeployBundle` (`src/cli/commands/deploy/build.ts`)   | **authoritative**: the exact worker dir the deploy reads, including apps that do not use the plugin       |
 
 Neither subsumes the other: they have different lifetimes (any build vs. the
 artifact that ships), so deleting the plugin sweep would leave a plain

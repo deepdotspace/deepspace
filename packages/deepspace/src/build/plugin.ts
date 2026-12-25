@@ -1,5 +1,5 @@
 /**
- * `deepspaceBuild()` — the one Vite plugin an app's build config needs.
+ * `deepspaceBuild()` — the one Vite plugin entry an app's build config needs.
  *
  * It carries the build-time wiring that is identical in every DeepSpace app
  * and belongs to the SDK's contract rather than to app code:
@@ -15,7 +15,8 @@
  *      knowledge, not the app's;
  *   4. wasm imported through a package export (`pkg/wasm?module`) — see
  *      `resolveWasmModuleExport` below;
- *   5. a dev-server restart that fails — see `reportFailedRestarts` below.
+ *   5. a dev-server restart that fails — see `reportFailedRestarts` below;
+ *   6. the CSS links each prerendered page needs — see ./prerendered-css.
  *
  * Housing these here means a future fix to any of them ships in an SDK version
  * bump, with no edit to — and no migration of — a single app.
@@ -30,6 +31,8 @@ import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { appIdDefine } from './app-id'
 import type { ResolveAppIdOptions } from './app-id'
+import { prerenderedCss } from './prerendered-css'
+import type { PrerenderedCssPlugin } from './prerendered-css'
 
 /**
  * Delete Cloudflare's preview-only `.dev.vars` copy from ONE built worker dir.
@@ -189,7 +192,14 @@ export async function resolveWasmModuleExport(
 
 export type DeepspaceBuildOptions = ResolveAppIdOptions
 
-export function deepspaceBuild(options: DeepspaceBuildOptions): VitePluginLike {
+/** Vite flattens nested plugin arrays, so an app lists this call like one plugin. */
+export function deepspaceBuild(
+  options: DeepspaceBuildOptions,
+): [VitePluginLike, PrerenderedCssPlugin] {
+  return [appBuild(options), prerenderedCss()]
+}
+
+function appBuild(options: DeepspaceBuildOptions): VitePluginLike {
   const distDir = resolve(options.appDir, 'dist')
   return {
     name: 'deepspace-build',

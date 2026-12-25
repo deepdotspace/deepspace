@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.48.1
+
+### Patch Changes
+
+- Prerendered pages now link their own CSS, so a visitor no longer sees unstyled markup until JavaScript loads. `deepspaceBuild()` adds the links at build time: existing apps get the fix by updating `deepspace` and redeploying, with no source change. `deepspace deploy` also shows warnings from the SDK's build plugins, which a passing build used to hide.
+
 ## 0.48.0
 
 ### Minor Changes

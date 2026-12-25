@@ -145,12 +145,14 @@ export async function buildDeployBundle(options: {
   const buildStarted = Date.now()
   spinner.start('Building...')
   let preparedWranglerConfig: PreparedWranglerEnvConfig | undefined
+  let buildLog: string
   try {
     preparedWranglerConfig = prepareWranglerEnvConfig(appDir, envName)
     const appDomain = DEEPSPACE_ENV === 'staging' ? 'spacestest.com' : 'app.space'
-    execSync('npx vite build', {
+    buildLog = execSync('npx vite build 2>&1', {
       cwd: appDir,
       stdio: 'pipe',
+      encoding: 'utf8',
       env: {
         ...wranglerViteEnv(process.env, preparedWranglerConfig),
         // The Vite plugin's one documentation compile stamps release URLs.
@@ -171,11 +173,15 @@ export async function buildDeployBundle(options: {
       .filter(Boolean)
       .join('\n')
       .trim()
-    output.die(detail || errorMessage(error), 'build_failed')
+    return output.die(detail || errorMessage(error), 'build_failed')
   } finally {
     preparedWranglerConfig?.cleanup()
   }
   spinner.stop(`Built (${Math.round((Date.now() - buildStarted) / 1000)}s)`)
+  // A passing build's log is not shown, so repeat what the SDK's plugins reported.
+  for (const line of buildLog.split('\n')) {
+    if (line.startsWith('[deepspace]')) progress.warn(line)
+  }
 
   const deployConfigPath = join(appDir, '.wrangler', 'deploy', 'config.json')
   if (!existsSync(deployConfigPath)) {

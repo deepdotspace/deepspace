@@ -64,7 +64,7 @@ describe('resolveWasmModuleExport', () => {
   })
 
   it('runs before Vite resolves the specifier', () => {
-    const plugin = deepspaceBuild({ appDir: '/app' })
+    const [plugin] = deepspaceBuild({ appDir: '/app' })
     expect(plugin.resolveId.order).toBe('pre')
     expect(plugin.resolveId.filter.id.test('pkg/wasm?module')).toBe(true)
   })
