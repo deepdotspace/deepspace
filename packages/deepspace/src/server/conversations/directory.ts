@@ -18,6 +18,16 @@ const profile = z
             .regex(/^[a-zA-Z0-9_-]{1,80}$/)
             .refine((k) => !Object.hasOwn(Object.prototype, k)),
           description: z.string().trim().min(1).max(1000),
+          speakers: z
+            .array(
+              z
+                .string()
+                .regex(/^[a-zA-Z0-9_-]{1,80}$/)
+                .refine((k) => !Object.hasOwn(Object.prototype, k)),
+            )
+            .min(1)
+            .max(31)
+            .optional(),
         }),
       )
       .max(32)

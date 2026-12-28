@@ -6,6 +6,8 @@ export interface ConversationMessage {
   at: number
   direction: 'in' | 'out'
   text: string
+  /** Local participant identifier from the verified group roster. Never a model prediction. */
+  speaker?: string
   service?: string
   status: 'received' | 'sent' | 'failed'
   /** No text equivalent. Requires a human or a channel-specific media adapter. */
@@ -18,7 +20,7 @@ export interface ConversationMessage {
 
 export type ConversationEvent =
   | { type: 'message'; message: ConversationMessage }
-  | { type: 'typing'; active: boolean; at: number }
+  | { type: 'typing'; active: boolean; at: number; speaker?: string }
   | { type: 'stop' }
   | { type: 'outbound'; message: ConversationMessage }
 
@@ -40,17 +42,24 @@ export type ConversationDelivery =
   | { status: 'read' | 'delivered'; at: number }
   | { status: 'unconfirmed'; service: 'SMS' }
 
-/** One immutable sender/recipient pair. Only authenticated direct events may enter the inbox. */
+/** One immutable sender and destination. For groups the identity also binds the roster. */
 export interface ConversationChannel {
   readonly identity: string
   readonly recipient: string
+  /** A verified sent message that established this conversation, such as a group opener. */
+  readonly opening?: Readonly<{ id: number; at: number; text: string }>
+  /** Stable participant aliases used for group messages and evidence. */
+  readonly speakers?: readonly string[]
   verify(request: Request): Promise<ConversationEvent | null>
   /** Fail closed on revocation, ownership changes or competing automation. */
   ready(): Promise<'ready' | 'stopped'>
   /** Ascending, scoped rows. Only a complete history page can authorize dispatch. */
   history(
     after: number,
-  ): Promise<{ messages: ConversationMessage[]; through: number; more: boolean }>
+  ): Promise<{ messages: ConversationMessage[]; through: number; more: boolean; stopped?: true }>
+  /** Complete any network preflight before the final local reservation.
+   * The returned one-use function must dispatch without further reads. */
+  prepareSend?(text: string): Promise<'stopped' | (() => Promise<SendResult>)>
   send(text: string): Promise<SendResult>
   receipt(id: number): Promise<ConversationDelivery>
   /** Poll recent outgoing rows together, including late receipts and in-place fallback. */
@@ -81,12 +90,15 @@ export type ConversationPlan = z.infer<typeof planSchema>
 export interface ConversationObjective {
   id: string
   description: string
+  /** Restrict inbound evidence to these verified speakers. Owner evidence is separate. */
+  speakers?: readonly string[]
 }
 export type ConversationEvidence = {
   status: 'open' | 'in_progress' | 'done'
   at: number
   quote: string
   source: 'owner' | 'recipient'
+  speaker?: string
   messageId?: number
 }
 export interface ConversationTurn {
@@ -105,6 +117,8 @@ export type ConversationPlanner = (
 ) => Promise<ConversationPlan>
 
 export interface ConversationOptions {
+  /** Monotonic per enrollment. Set and increment for mutable policies to fence stale alarms. */
+  revision?: number
   name: string
   channel: ConversationChannel
   plan: ConversationPlanner

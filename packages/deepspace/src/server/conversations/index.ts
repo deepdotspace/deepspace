@@ -2,6 +2,12 @@ export { ConversationAgent } from './agent'
 export { createDeepSpaceConversationPlanner } from './planner'
 export {
   createZeroSettleChannel,
+  ZeroSettleGroupRefusal,
+  checkZeroSettleGroup,
+  createZeroSettleGroup,
+  createZeroSettleGroupChannel,
+  findZeroSettleGroup,
+  type ZeroSettleGroupOptions,
   routeZeroSettleWebhook,
   quoteZeroSettleLine,
   purchaseZeroSettleLine,
@@ -33,3 +39,4 @@ export {
   type ConversationContact,
   type ConversationEnrollment,
 } from './directory'
+export type { ZeroSettleMember, ZeroSettleGroupOpening } from './groups'

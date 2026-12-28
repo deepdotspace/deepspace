@@ -135,3 +135,10 @@ it('rolls back the address index if the contact write fails', async () => {
   await expect(d.enroll(example)).rejects.toThrow('Interrupted')
   expect(await d.find(example.recipient)).toBeNull()
 })
+
+it('retains explicit speaker restrictions on persisted objectives', async () => {
+  const open = fixture()
+  const objectives = [{id:'visit',description:'Visit confirmed',speakers:['alex']}]
+  const enrolled = await open().enroll({...example,objectives})
+  expect((await open().get(enrolled.id)).objectives).toEqual(objectives)
+})

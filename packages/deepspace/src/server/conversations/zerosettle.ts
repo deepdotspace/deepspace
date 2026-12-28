@@ -1,4 +1,14 @@
 import { z } from 'zod'
+import {
+  activeGroups,
+  chatId,
+  onLine,
+  parseCreated,
+  roster,
+  sentFields,
+  type ZeroSettleGroupOpening,
+  type ZeroSettleMember,
+} from './groups'
 import { isConversationStop } from './state'
 import { verifyTimestampedWebhook } from '../utils/timestamped-webhook'
 import {
@@ -28,6 +38,7 @@ const row = scope.extend({
   read_at_ms: id.nullish(),
   status: z.string(),
   kind: z.string().nullish(),
+  group_event: z.object({ type: z.string() }).nullish(),
   test: z.unknown().optional(),
   text: z.string().nullish(),
   guid: z.string().nullish(),
@@ -46,16 +57,25 @@ const failure = z.object({
     .optional(),
 })
 
-export type ZeroSettleOptions = {
+type ZeroSettleLine = {
   token: string
   line: string
   /** Required for multi-line and recyclable assignments. Omit only on a legacy single line. */
   lineId?: string
-  recipient: string
 } & (
   | { webhookSecret: string; webhookUrl: string; pollingOnly?: false }
   | { pollingOnly: true; webhookSecret?: never; webhookUrl?: never }
 )
+
+export type ZeroSettleOptions = ZeroSettleLine & { recipient: string }
+export type ZeroSettleGroupOptions = ZeroSettleLine & { members: readonly ZeroSettleMember[] }
+
+/** Positive proof that group creation was refused without a dispatch. */
+export class ZeroSettleGroupRefusal extends Error {
+  constructor(readonly code: string) {
+    super('ZeroSettle declined group creation: ' + code)
+  }
+}
 
 async function call(
   token: string,
@@ -69,7 +89,13 @@ async function call(
     method,
     redirect: 'manual',
     signal: AbortSignal.timeout(
-      path === '/typing' ? 1500 : path === '/line' ? 2800 : path === '/send' ? 80000 : 10000,
+      path === '/typing'
+        ? 1500
+        : path === '/line'
+          ? 2800
+          : path === '/send' || (path === '/groups' && body)
+            ? 80000
+            : 10000,
     ),
     headers: {
       authorization: 'Bearer ' + token,
@@ -81,6 +107,22 @@ async function call(
   const data: unknown = await response.json().catch(() => null)
   if (!response.ok) {
     const parsed = failure.safeParse(data)
+    if (
+      path === '/groups' &&
+      body &&
+      parsed.success &&
+      !parsed.data.record &&
+      [403, 409, 422, 429].includes(response.status) &&
+      [
+        'client_update_required',
+        'recipient_opted_out',
+        'new_contact_limit',
+        'not_on_imessage',
+        'invalid_request',
+        'daily_limit',
+      ].includes(parsed.data.error.code)
+    )
+      throw new ZeroSettleGroupRefusal(parsed.data.error.code)
     if (parsed.success && path === '/send') {
       const { error, record } = parsed.data
       if (error.code === 'recipient_opted_out') return { status: 'stopped' }
@@ -98,6 +140,9 @@ async function call(
           'line_busy',
           'line_draining',
           'unknown_line',
+          'unknown_chat',
+          'client_update_required',
+          'not_on_imessage',
           'managed_by_zerosettle',
           'invalid_request',
         ].includes(error.code)
@@ -178,6 +223,9 @@ export async function routeZeroSettleWebhook(
   request: Request,
   options: { webhookSecret: string; line: string; lineId?: string },
   route: (recipient: string, request: Request) => Promise<Response | null>,
+  routeGroup?: (chatId: string, request: Request) => Promise<Response | null>,
+  /** Also route a signed account opt-out to all enrolled groups containing this member. */
+  routeMemberStop?: (member: string, request: Request) => Promise<Response | null>,
 ): Promise<Response> {
   const ignored = () => new Response(null, { status: 204 })
   try {
@@ -192,7 +240,7 @@ export async function routeZeroSettleWebhook(
       ? event.contact
       : ['typing.started', 'typing.stopped'].includes(event.event)
         ? event.typing
-        : ['message.received', 'message.sent', 'message.read'].includes(event.event)
+        : ['message.received', 'message.sent', 'message.read', 'group.event'].includes(event.event)
           ? event.message
           : null
     const parsed = scope
@@ -200,30 +248,46 @@ export async function routeZeroSettleWebhook(
       .safeParse(target)
     if (!parsed.success) return ignored()
     const peer = parsed.data
+    const isGroup = peer.chat_id != null
+    if (isGroup && (stop || !routeGroup || !chatId.safeParse(peer.chat_id).success))
+      return ignored()
     if (
-      !phone.safeParse(peer.handle).success ||
-      peer.handle === line ||
-      peer.chat_id != null ||
-      peer.test ||
-      peer.kind === 'reaction' ||
-      peer.kind === 'tapback'
+      !isGroup &&
+      (event.event === 'group.event' ||
+        (!phone.safeParse(peer.handle).success &&
+          !(
+            stop &&
+            routeMemberStop &&
+            z.string().max(128).email().safeParse(peer.handle).success
+          )) ||
+        peer.handle === line)
     )
       return ignored()
+    if (peer.test || peer.kind === 'reaction' || peer.kind === 'tapback') return ignored()
     // A contact opt-out is account wide. The receiving channel checks retired assignments.
     if (
       !stop &&
       ((peer.line != null && peer.line !== line) || (peer.line_id ?? undefined) !== assigned)
     )
       return ignored()
-    const forwarded = new Request(request.url, {
-      method: 'POST',
-      body: raw,
-      headers: {
-        'x-zerosettle-signature': request.headers.get('x-zerosettle-signature')!,
-        'content-type': 'application/json',
-      },
-    })
-    const response = await route(peer.handle, forwarded)
+    const forward = () =>
+      new Request(request.url, {
+        method: 'POST',
+        body: raw,
+        headers: {
+          'x-zerosettle-signature': request.headers.get('x-zerosettle-signature')!,
+          'content-type': 'application/json',
+        },
+      })
+    const [response, memberStop] = await Promise.all([
+      isGroup
+        ? routeGroup!(chatId.parse(peer.chat_id), forward())
+        : phone.safeParse(peer.handle).success
+          ? route(peer.handle, forward())
+          : null,
+      stop && routeMemberStop ? routeMemberStop(peer.handle, forward()) : null,
+    ])
+    if (memberStop && !memberStop.ok) return new Response(null, { status: 503 })
     // The callback response must never include private routing data.
     return response ? new Response(null, { status: response.status }) : ignored()
   } catch (error) {
@@ -248,45 +312,38 @@ function message(m: Row): ConversationMessage | null {
     status: incoming ? 'received' : m.status === 'failed' ? 'failed' : 'sent',
     unsupported,
     service: m.service ?? 'iMessage',
-    ...(!incoming && m.read_at_ms && m.read_at_ms >= m.ts_ms && m.read_at_ms <= Date.now()
+    ...(!incoming &&
+    !m.chat_id &&
+    m.read_at_ms &&
+    m.read_at_ms >= m.ts_ms &&
+    m.read_at_ms <= Date.now()
       ? { delivery: 'read' as const, confirmedAt: m.read_at_ms }
       : {}),
     noHandoff: m.status === 'failed' && !m.guid && m.service !== 'SMS',
   }
 }
 
-export function createZeroSettleChannel(options: ZeroSettleOptions): ConversationChannel {
-  const {
-    token,
-    webhookSecret,
-    webhookUrl,
-    line,
-    lineId: assigned,
-    recipient,
-    pollingOnly,
-  } = options
+function connection(
+  options: ZeroSettleLine,
+  destinations: ReadonlyMap<string, string>,
+  groupChat: boolean,
+) {
+  const { token, webhookSecret, webhookUrl, line, lineId: assigned, pollingOnly } = options
   phone.parse(line)
-  phone.parse(recipient)
   if (assigned !== undefined) lineId.parse(assigned)
   if (
-    line === recipient ||
     !token?.trim() ||
     (pollingOnly === true
       ? webhookUrl !== undefined || webhookSecret !== undefined
       : !webhookSecret?.trim() || new URL(webhookUrl).protocol !== 'https:')
   )
     throw Error('Invalid ZeroSettle configuration')
-  const selector: Record<string, string> = assigned ? { line_id: assigned, line } : { line }
   const api = (path: string, body?: unknown) => call(token, path, body)
-  const matches = (m: z.infer<typeof scope>) =>
-    m.handle === recipient &&
-    m.chat_id == null &&
-    (m.line == null || m.line === line) &&
-    (assigned ? m.line_id === assigned : m.line_id == null)
   async function account() {
     const info = z
       .object({
         handle: z.string(),
+        group_chats: z.boolean().optional(),
         line_id: z.string().nullish(),
         lines: z.array(assignment).optional(),
         suspension_status: z.literal('active'),
@@ -296,6 +353,7 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
         typing_events: pollingOnly ? z.boolean() : z.literal(true),
       })
       .parse(await api('/line'))
+    if (groupChat && info.group_chats !== true) throw Error('Group chats unavailable')
     const entry = info.lines?.find((l) => l.id === assigned && l.number === line)
     const single = info.handle === line && (info.line_id ?? undefined) === assigned
     if (info.lines?.length ? !entry : !single) throw Error('ZeroSettle assignment changed')
@@ -305,7 +363,187 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
     return z
       .object({ opt_outs: z.array(z.object({ handle: z.string() })) })
       .parse(await api('/opt-outs'))
-      .opt_outs.some((o) => o.handle === recipient)
+      .opt_outs.some((o) => destinations.has(o.handle))
+  }
+
+  return {
+    api,
+    account,
+    optOuts,
+    groups: async () =>
+      activeGroups(await api('/groups'), { line, lineId: assigned }, destinations),
+    async ready(): Promise<'ready' | 'stopped'> {
+      const sender = await account()
+      const [agent, blocked] = await Promise.all([
+        api('/agent' + (sender ? '?group=' + sender : '')),
+        optOuts(),
+      ])
+      z.object({
+        managed_by: z.literal('api'),
+        response_time: z.literal('dont_reply'),
+        group_chat_mode: z.literal('disabled'),
+        triggers: z.array(z.object({ enabled: z.literal(false) })),
+      }).parse(agent)
+      return blocked ? 'stopped' : 'ready'
+    },
+  }
+}
+
+/** Read-only preflight for an owner-facing confirmation. Creation checks again. */
+export async function checkZeroSettleGroup(options: ZeroSettleGroupOptions) {
+  const client = connection(options, roster(options.line, options.members), true)
+  if ((await client.ready()) !== 'ready') return 'stopped' as const
+  if ((await client.groups()).length) return 'existing' as const
+  return 'ready' as const
+}
+
+/** Call only after reserving one approved opener in durable storage. Creation
+ * sends a message. An unconfirmed result or exception after POST is a hold,
+ * never permission to start another group. */
+export async function createZeroSettleGroup(
+  options: ZeroSettleGroupOptions,
+  opener: { text: string; name?: string },
+): Promise<ZeroSettleGroupOpening | { pendingId: number } | null> {
+  const { line, lineId: assigned } = options
+  const { client, payload, text, members } = await (async () => {
+    try {
+      const members = roster(line, options.members)
+      const { text, name } = z
+        .object({
+          text: z
+            .string()
+            .min(1)
+            .max(4000)
+            .refine((v) => v === v.trim()),
+          name: z.string().trim().min(1).max(60).optional(),
+        })
+        .parse(opener)
+      const client = connection(options, members, true)
+      if ((await client.ready()) !== 'ready')
+        throw new ZeroSettleGroupRefusal('recipient_opted_out')
+      if ((await client.groups()).length) throw new ZeroSettleGroupRefusal('existing_group')
+      const payload = { to: [...members.keys()], text, name, line, line_id: assigned }
+
+      return { client, payload, text, members }
+    } catch (error) {
+      if (error instanceof ZeroSettleGroupRefusal) throw error
+      throw new ZeroSettleGroupRefusal('preflight_unavailable')
+    }
+  })()
+  const result = await client.api('/groups', payload)
+  const pending = z
+    .object({
+      ok: z.literal(true),
+      status: z.literal('group_unconfirmed'),
+      record: z.object({
+        id,
+        text: z.literal(text),
+        direction: z.literal('out'),
+        ...sentFields,
+        line: z.string().nullish(),
+        line_id: z.string().nullish(),
+      }),
+    })
+    .safeParse(result)
+  if (pending.success && onLine({ line, lineId: assigned }, pending.data.record))
+    return { pendingId: pending.data.record.id }
+  return parseCreated(result, { line, lineId: assigned }, members, text)
+}
+
+/** Read-only reconciliation. Confirm the exact chat, roster, line, first sent
+ * text and reservation interval. Never infer a match from a label. */
+export async function findZeroSettleGroup(
+  options: ZeroSettleGroupOptions,
+  reservation: { text: string; since: number; until: number; pendingId?: number },
+): Promise<ZeroSettleGroupOpening | null> {
+  const { line, lineId: assigned } = options
+  const { text, since, until, pendingId } = z
+    .object({ text: z.string().min(1), since: id, until: id, pendingId: id.optional() })
+    .parse(reservation)
+  const members = roster(line, options.members)
+  const client = connection(options, members, true)
+  if ((await client.ready()) !== 'ready') return null
+  const rooms = await client.groups()
+  if (rooms.length !== 1) return null
+  const room = rooms[0]
+  const params = new URLSearchParams({ chat_id: room, after_id: '0', limit: '100' })
+  const page = z
+    .object({ messages: z.array(row).max(100), next_after_id: z.number().int().nonnegative() })
+    .parse(await client.api('/messages?' + params))
+  let last = 0
+  for (const r of page.messages) {
+    if (
+      r.id <= last ||
+      r.chat_id !== room ||
+      !onLine({ line, lineId: assigned }, r) ||
+      r.ts_ms < since ||
+      (r.kind !== 'group_event' &&
+        (r.direction === 'in'
+          ? !members.has(r.handle) || r.status !== 'received'
+          : r.handle !== room || !['sent', 'failed'].includes(r.status))) ||
+      (r.kind === 'group_event' &&
+        !['renamed', 'photo_changed'].includes(r.group_event?.type ?? ''))
+    )
+      return null
+    last = r.id
+  }
+  if (page.next_after_id !== last) return null
+  const m = page.messages.find((r) => r.kind !== 'group_event' && !r.test)
+  if (
+    !m ||
+    (m.kind && !['message', 'text'].includes(m.kind)) ||
+    m.direction !== 'out' ||
+    m.status !== 'sent' ||
+    m.chat_id !== room ||
+    m.handle !== room ||
+    m.text !== text ||
+    (pendingId !== undefined && m.id !== pendingId) ||
+    m.ts_ms < since ||
+    m.ts_ms > until ||
+    !onLine({ line, lineId: assigned }, m)
+  )
+    return null
+  return { chatId: room, opening: { id: m.id, at: m.ts_ms, text } }
+}
+
+export function createZeroSettleChannel(options: ZeroSettleOptions): ConversationChannel {
+  const recipient = phone.parse(options.recipient)
+  if (recipient === options.line) throw Error('Invalid ZeroSettle configuration')
+  return channel(options, recipient)
+}
+
+export function createZeroSettleGroupChannel(
+  options: ZeroSettleGroupOptions & ZeroSettleGroupOpening,
+): ConversationChannel {
+  const opening = z.object({ id, at: id, text: z.string().min(1).max(4000) }).parse(options.opening)
+  return channel(
+    options,
+    chatId.parse(options.chatId),
+    roster(options.line, options.members),
+    Object.freeze(opening),
+  )
+}
+
+function channel(
+  options: ZeroSettleLine,
+  recipient: string,
+  members?: Map<string, string>,
+  opening?: ZeroSettleGroupOpening['opening'],
+): ConversationChannel {
+  const { line, lineId: assigned, pollingOnly, webhookSecret } = options
+  const session = connection(options, members ?? new Map([[recipient, recipient]]), !!members)
+  const { api, account, optOuts } = session
+  const selector: Record<string, string> = assigned ? { line_id: assigned, line } : { line }
+  const target = members ? { chat_id: recipient } : { ...selector, to: recipient }
+  const matches = (m: z.infer<typeof scope>, out = false) =>
+    onLine({ line, lineId: assigned }, m) &&
+    (members
+      ? m.chat_id === recipient && (out ? m.handle === recipient : members.has(m.handle))
+      : m.handle === recipient && m.chat_id == null)
+  const decode = (m: Row) => {
+    const item = message(m)
+    if (members && item?.direction === 'in') item.speaker = members.get(m.handle)
+    return item
   }
   async function delivery(ids: number[]) {
     const checked = z.array(id).min(1).max(100).parse(ids)
@@ -342,23 +580,67 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
     }
     return reports
   }
-  return {
-    identity: JSON.stringify(['zerosettle', line, assigned, recipient]),
-    recipient,
-    async ready() {
-      const sender = await account()
-      const [agent, blocked] = await Promise.all([
-        api('/agent' + (sender ? '?group=' + sender : '')),
-        optOuts(),
+  async function ready(): Promise<'ready' | 'stopped'> {
+    if ((await session.ready()) === 'stopped') return 'stopped'
+    if (members && !(await session.groups()).includes(recipient)) return 'stopped'
+    return 'ready'
+  }
+  async function prepareSend(text: string) {
+    if ((await ready()) === 'stopped') return 'stopped' as const
+    let used = false
+    return async () => {
+      if (used) throw Error('Dispatch already consumed')
+      used = true
+      return dispatch(text)
+    }
+  }
+  async function dispatch(text: string): Promise<SendResult> {
+    const result = await api('/send', { ...target, text })
+    const refused = z
+      .union([
+        z.object({ status: z.literal('stopped') }),
+        z.object({ status: z.literal('refused'), awaitingReply: z.boolean() }),
+        z.object({ status: z.literal('failed'), id, transient: z.boolean() }),
       ])
-      z.object({
-        managed_by: z.literal('api'),
-        response_time: z.literal('dont_reply'),
-        group_chat_mode: z.literal('disabled'),
-        triggers: z.array(z.object({ enabled: z.literal(false) })),
-      }).parse(agent)
-      return blocked ? 'stopped' : 'ready'
-    },
+      .safeParse(result)
+    if (refused.success) return refused.data
+    const ok = z
+      .object({
+        ok: z.literal(true),
+        status: z.literal('message_sent'),
+        id,
+        record: scope.extend({ id, text: z.string(), direction: z.literal('out') }).optional(),
+      })
+      .parse(result)
+    if (
+      members &&
+      !z
+        .object({ test: z.literal(false).nullish(), record: z.object(sentFields) })
+        .safeParse(result).success
+    )
+      throw Error('Invalid group send receipt')
+    if (
+      ok.record &&
+      (!matches(ok.record, true) || ok.record.text !== text || ok.record.id !== ok.id)
+    )
+      throw Error('Unverified send')
+    return { status: 'accepted', id: ok.id }
+  }
+  return {
+    identity: members
+      ? JSON.stringify([
+          'zerosettle-group',
+          line,
+          assigned,
+          recipient,
+          [...members].sort(([a], [b]) => (a < b ? -1 : 1)),
+          opening,
+        ])
+      : JSON.stringify(['zerosettle', line, assigned, recipient]),
+    ...(members ? { speakers: Object.freeze([...members.values()]), opening } : {}),
+    recipient,
+    ready,
+    ...(members ? { prepareSend } : {}),
     async verify(request) {
       if (pollingOnly) throw new ConversationWebhookError(405)
       const verified = await signedEnvelope(request, webhookSecret)
@@ -367,7 +649,11 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
       if (event.event === 'contact.opted_out') {
         const contact = scope.safeParse(event.contact)
         // STOP applies to the whole account, including sibling lines.
-        if (!contact.success || contact.data.handle !== recipient || contact.data.chat_id != null)
+        if (
+          !contact.success ||
+          (members ? !members.has(contact.data.handle) : contact.data.handle !== recipient) ||
+          contact.data.chat_id != null
+        )
           return null
         if (contact.data.line_id && contact.data.line_id !== assigned) {
           // A sibling's STOP is account-wide, but a retired assignment can be replayed.
@@ -391,19 +677,38 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
         if (!t.success || !matches(t.data) || Math.abs(t.data.ts_ms - Date.now()) >= 60000)
           return null
         if (!assigned && !t.data.line) await account()
-        return { type: 'typing', active, at: t.data.ts_ms }
+        return {
+          type: 'typing',
+          active,
+          at: t.data.ts_ms,
+          ...(members ? { speaker: members.get(t.data.handle) } : {}),
+        }
+      }
+      if (members && event.event === 'group.event') {
+        const m = row.safeParse(event.message)
+        if (
+          !m.success ||
+          m.data.chat_id !== recipient ||
+          !onLine({ line, lineId: assigned }, m.data) ||
+          m.data.test ||
+          m.data.kind !== 'group_event' ||
+          m.data.ts_ms < opening!.at
+        )
+          return null
+        if (['renamed', 'photo_changed'].includes(m.data.group_event?.type ?? '')) return null
+        return { type: 'stop' }
       }
       const outbound = event.event === 'message.sent' || event.event === 'message.read'
       if (!outbound && event.event !== 'message.received') return null
       const m = row.safeParse(event.message)
       if (
         !m.success ||
-        !matches(m.data) ||
+        !matches(m.data, outbound) ||
         m.data.direction !== (outbound ? 'out' : 'in') ||
         m.data.status !== (outbound ? 'sent' : 'received')
       )
         return null
-      const item = message(m.data)
+      const item = decode(m.data)
       if (!item) return null
       if (!outbound && isConversationStop(item.text)) return { type: 'stop' }
       if (!assigned && !m.data.line) await account()
@@ -411,8 +716,7 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
     },
     async history(after) {
       const params = new URLSearchParams({
-        handle: recipient,
-        ...selector,
+        ...(members ? { chat_id: recipient } : { handle: recipient, ...selector }),
         after_id: String(after),
         limit: '100',
       })
@@ -422,40 +726,47 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
       let through = after
       const messages: ConversationMessage[] = []
       for (const m of page.messages) {
-        if (!matches(m) || m.id <= through) throw Error('Unscoped or unordered history')
+        if (m.id <= through) throw Error('Unordered history')
         through = m.id
-        const item = message(m)
+        if (
+          members &&
+          m.kind === 'group_event' &&
+          m.chat_id === recipient &&
+          onLine({ line, lineId: assigned }, m)
+        ) {
+          if (
+            !m.test &&
+            m.ts_ms >= opening!.at &&
+            !['renamed', 'photo_changed'].includes(m.group_event?.type ?? '')
+          )
+            return { messages: [], through: after, more: false, stopped: true }
+          continue
+        }
+        if (!matches(m, m.direction === 'out')) throw Error('Unscoped history')
+        if (
+          opening &&
+          m.id === opening.id &&
+          (m.direction !== 'out' || m.text !== opening.text || m.status !== 'sent')
+        )
+          throw Error('Opening mismatch')
+        const item = decode(m)
         if (item) messages.push(item)
       }
       if (through !== page.next_after_id) throw Error('Incomplete history')
       return { messages, through, more: page.messages.length === 100 }
     },
-    async send(text): Promise<SendResult> {
-      const result = await api('/send', { ...selector, to: recipient, text })
-      const refused = z
-        .union([
-          z.object({ status: z.literal('stopped') }),
-          z.object({ status: z.literal('refused'), awaitingReply: z.boolean() }),
-          z.object({ status: z.literal('failed'), id, transient: z.boolean() }),
-        ])
-        .safeParse(result)
-      if (refused.success) return refused.data
-      const ok = z
-        .object({
-          ok: z.literal(true),
-          status: z.literal('message_sent'),
-          id,
-          record: scope.extend({ id, text: z.string(), direction: z.literal('out') }).optional(),
-        })
-        .parse(result)
-      if (ok.record && (!matches(ok.record) || ok.record.text !== text || ok.record.id !== ok.id))
-        throw Error('Unverified send')
-      return { status: 'accepted', id: ok.id }
+    async send(text) {
+      if (members && (await ready()) !== 'ready') return { status: 'stopped' }
+      return dispatch(text)
     },
     async receipt(messageId) {
+      if (members) return 'unconfirmed'
       return (await delivery([messageId])).get(messageId) ?? 'unconfirmed'
     },
     async receipts(rows) {
+      // The delivery API excludes group messages. Acceptance is the last
+      // provider proof available. Never infer that every member read it.
+      if (members) return new Map()
       const reports = await delivery(rows.map((m) => m.id))
       // SMS fallback updates the same ID. after_id cannot see that mutation.
       const possible = rows.filter(
@@ -481,8 +792,7 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
     },
     async typing(active) {
       await api('/typing', {
-        to: recipient,
-        ...selector,
+        ...target,
         state: active ? 'start' : 'stop',
         ttl_s: active ? 20 : undefined,
       })

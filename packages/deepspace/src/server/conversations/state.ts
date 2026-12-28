@@ -12,10 +12,13 @@ import {
 export interface ConversationState extends ConversationStatus {
   binding: string
   definition?: string
+  revision?: number
+  disputed?: number[]
   enrolled?: number
   waitingForReply?: boolean
   version: number
   through: number
+  presence?: Record<string, { at: number; until: number }>
   activity: number
   quiet: number
   typing: number
@@ -117,6 +120,14 @@ export function isConversationStop(text: string) {
   )
 }
 
+function presence(s: ConversationState, speaker: string, time: number, active: boolean) {
+  const members = (s.presence ??= {})
+  const last = Object.hasOwn(members, speaker) ? members[speaker].at : 0
+  if (last > time || (active && last === time)) return
+  members[speaker] = { at: time, until: active ? time + 60000 : 0 }
+  s.typing = Math.max(...Object.values(members).map((x) => x.until))
+}
+
 export function receive(
   s: ConversationState,
   o: ConversationOptions,
@@ -142,6 +153,13 @@ export function receive(
   }
   const time = Math.min(at, now)
   if (event.type === 'typing') {
+    if (o.channel.speakers) {
+      if (event.speaker && o.channel.speakers.includes(event.speaker)) {
+        presence(s, event.speaker, time, event.active)
+        if (!event.active) s.quiet = Math.max(s.quiet, time + 1000)
+      }
+      return
+    }
     if (time > s.activity || (time === s.activity && !event.active)) {
       s.activity = time
       s.typing = event.active ? time + 60000 : 0
@@ -150,6 +168,23 @@ export function receive(
     return
   }
   const m = event.message
+  if (o.channel.speakers) {
+    const prior = s.messages.find((row) => row.id === m.id)
+    if (
+      (m.direction === 'in' && (!m.speaker || !o.channel.speakers.includes(m.speaker))) ||
+      (prior &&
+        (prior.direction !== m.direction || prior.speaker !== m.speaker || prior.text !== m.text))
+    ) {
+      if (prior) {
+        s.disputed = [...new Set([...(s.disputed ?? []), m.id])].slice(-60)
+        s.evidence = Object.fromEntries(
+          Object.entries(s.evidence).filter(([, e]) => e.messageId !== m.id),
+        )
+      }
+      pause(s, 'intervention')
+      return
+    }
+  }
   if (event.type === 'outbound') {
     if (m.delivery === 'read' && m.confirmedAt)
       reconcile(s, m.id, { status: 'read', at: m.confirmedAt }, now)
@@ -173,11 +208,13 @@ export function receive(
     pause(s, 'limit')
     return 'overflow'
   }
-  if (time >= s.activity) {
+  if (m.speaker && o.channel.speakers) presence(s, m.speaker, time, false)
+  else if (time >= s.activity) {
     s.activity = time
     s.typing = 0
   }
   s.waitingForReply = false
+  if (o.channel.speakers && s.draft?.reason === 'daily') s.checked = undefined
   s.quiet = Math.max(s.quiet, now + 8000)
   invalidate(s)
   if (m.unsupported) {
@@ -322,6 +359,7 @@ export function applyPlan(
   const plan = planSchema.parse(raw)
   const updated = new Set<string>()
   for (const change of plan.changes) {
+    const task = o.objectives?.find((t) => t.id === change.objective)
     const m = s.messages.find((row) => row.id === change.messageId)
     if (
       !m ||
@@ -329,7 +367,8 @@ export function applyPlan(
       !s.pending.includes(m.id) ||
       !m.text.includes(change.quote) ||
       /^(?:yes|y|ok(?:ay)?|yep|yeah|sure|no|nope|👍)[.!\s]*$/i.test(m.text.trim()) ||
-      !o.objectives?.some((task) => task.id === change.objective) ||
+      !task ||
+      (task.speakers && (!m.speaker || !task.speakers.includes(m.speaker))) ||
       updated.has(change.objective)
     )
       throw Error('Missing objective evidence')
@@ -344,12 +383,13 @@ export function applyPlan(
       status: change.status,
       quote: change.quote,
       source: 'recipient',
+      ...(m.speaker ? { speaker: m.speaker } : {}),
       messageId: m.id,
     }
   }
   const { windowDay, due, remaining } = clock(o, now)
   if (turn.reason === 'daily' && (!due || windowDay !== clock(o, turn.now).windowDay)) return
-  if (due || turn.reason === 'daily') s.checked = windowDay
+  if (turn.reason === 'daily' || (due && !o.channel.speakers)) s.checked = windowDay
   if (!plan.reply && !plan.handoff) s.pending = []
   s.attempts = 0
   s.issue = undefined

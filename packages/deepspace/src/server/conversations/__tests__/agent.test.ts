@@ -921,3 +921,153 @@ it('reports expired enrollment at start and resume rather than claiming an inact
     expect((await f.agent.status()).dailyArmed).toBe(false)
   }
 })
+
+it('binds the group opener to history and records only the assigned speaker’s evidence', async () => {
+  const f = fixture()
+  const channel = {
+    ...f.channel,
+    identity: 'group',
+    speakers: ['alex', 'jo'],
+    opening: { id: 1, at: start, text: 'Hello' },
+  }
+  const options = {
+    ...f.options,
+    channel,
+    objectives: [{ id: 'a', description: 'Confirmed', speakers: ['jo'] }],
+  }
+  const { storage } = memory()
+  const group = new ConversationAgent(storage, options)
+  expect(
+    () =>
+      new ConversationAgent(storage, {
+        ...options,
+        objectives: [{ ...options.objectives[0], speakers: ['third'] }],
+      }),
+  ).toThrow()
+  f.rows.push(sent(1, 'Hello'), { ...inbound(2, 'I collected it.'), speaker: 'alex' })
+  await group.start()
+  await group.tick()
+  expect((await group.status()).paused).toBe(false)
+  f.plan.mockResolvedValueOnce({
+    reply: 'Done',
+    handoff: false,
+    changes: [{ objective: 'a', quote: 'I collected it.', status: 'done', messageId: 2 }],
+  })
+  advance(10000)
+  await group.tick()
+  expect((await group.status()).evidence).toEqual({})
+  expect(f.send).not.toHaveBeenCalled()
+  f.rows.push({ ...inbound(3, 'I collected it.'), speaker: 'jo' })
+  await group.tick()
+  f.plan.mockResolvedValueOnce({
+    reply: null,
+    handoff: false,
+    changes: [{ objective: 'a', quote: 'I collected it.', status: 'done', messageId: 3 }],
+  })
+  advance(10000)
+  await group.tick()
+  expect((await group.status()).evidence.a).toMatchObject({
+    speaker: 'jo',
+    messageId: 3,
+    status: 'done',
+  })
+  expect((await group.status()).messages.map((m) => m.id)).toEqual([1, 2, 3])
+  const changed = new ConversationAgent(storage, {
+    ...options,
+    objectives: [{ ...options.objectives[0], speakers: ['alex'] }],
+  })
+  expect((await changed.status()).evidence).toEqual({})
+})
+
+it.each(['stop', 'pause', 'timeout', 'correction'])(
+  'cancels dispatch during final preflight: %s',
+  async (event) => {
+    const f = fixture({ daily })
+    f.channel.prepareSend = async () => {
+      if (event === 'timeout') throw Error('offline')
+      if (event === 'stop') await f.event({ type: 'stop' })
+      if (event === 'pause') await f.agent.pause()
+      if (event === 'correction') await f.say(2, 'Please wait')
+      return () => f.send('stale')
+    }
+    await f.tick()
+    expect(f.send).not.toHaveBeenCalled()
+    expect((await f.agent.status()).held).toBeUndefined()
+  },
+)
+it('stops permanently on a membership event found only in polled history', async () => {
+  const f = fixture({ daily })
+  f.channel.history = async () => ({ messages: [], through: 0, more: false, stopped: true })
+  await f.tick()
+  expect((await f.agent.status()).stopped).toBe(true)
+  expect(f.plan).not.toHaveBeenCalled()
+})
+it('does not echo an opener sent during the current daily window', async () => {
+  const f = fixture({ daily })
+  Object.assign(f.channel, { speakers: ['alex', 'jo'], opening: { id: 1, at: start, text: 'Hi' } })
+  f.rows.push(sent(1, 'Hi'))
+  await f.tick()
+  expect(f.plan).not.toHaveBeenCalled()
+})
+it('preserves a due check-in through unrelated silent group conversation and overlapping typing', async () => {
+  const f = fixture({ daily })
+  Object.assign(f.channel, { speakers: ['alex', 'jo'] })
+  await f.event({ type: 'typing', active: true, at: start, speaker: 'jo' })
+  await f.event({ type: 'message', message: { ...inbound(1), speaker: 'alex' } })
+  f.plan.mockResolvedValueOnce({ ...reply, reply: null })
+  await f.tick(8500)
+  expect(f.plan).not.toHaveBeenCalled()
+  await f.event({ type: 'typing', active: false, at: Date.now(), speaker: 'jo' })
+  await f.tick(1200)
+  expect(f.plan.mock.calls[0][0].reason).toBe('reply')
+  expect(f.wake()).toBeLessThanOrEqual(Date.now() + 1000)
+  await f.tick(1100)
+  expect(f.plan.mock.calls[1][0].reason).toBe('daily')
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+it('holds a conflicting webhook and history speaker before planning', async () => {
+  const f = fixture()
+  Object.assign(f.channel, { speakers: ['alex', 'jo'] })
+  await f.event({ type: 'message', message: { ...inbound(1), speaker: 'alex' } })
+  f.rows.push({ ...inbound(1), speaker: 'jo' })
+  await f.tick(9000)
+  expect((await f.agent.status()).issue).toBe('intervention')
+  await expect(f.agent.resume()).rejects.toThrow()
+  await f.agent.acknowledge([1])
+  await f.agent.resume()
+  await f.tick(1000)
+  expect((await f.agent.status()).evidence).toEqual({})
+  expect(f.plan).not.toHaveBeenCalled()
+})
+
+it('resumes a due daily draft interrupted by silent chatter during preflight', async () => {
+  const f = fixture({ daily })
+  Object.assign(f.channel, { speakers: ['alex', 'jo'] })
+  let first = true
+  f.channel.prepareSend = async (text) => {
+    if (first) {
+      first = false
+      await f.event({ type: 'message', message: { ...inbound(2), speaker: 'alex' } })
+    }
+    return () => f.send(text)
+  }
+  await f.tick()
+  f.plan.mockResolvedValueOnce({ ...reply, reply: null })
+  await f.tick(9000)
+  await f.tick(2000)
+  await f.tick(60000)
+  expect(f.plan.mock.calls.map(([turn]) => turn.reason)).toEqual(['daily', 'reply', 'daily'])
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+it('fences old profile instances without dropping a delayed stop', async () => {
+  const f = fixture({ revision: 1 })
+  await f.agent.start()
+  f.options.revision = 2
+  f.options.mode = 'review'
+  const current = f.reboot()
+  await current.pause()
+  await current.resume()
+  await expect(f.agent.tick()).rejects.toThrow('Stale conversation policy')
+  await f.event({ type: 'stop' })
+  expect((await current.status()).stopped).toBe(true)
+})

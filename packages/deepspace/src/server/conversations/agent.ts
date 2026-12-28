@@ -45,14 +45,23 @@ export class ConversationAgent {
     options: ConversationOptions,
   ) {
     const { name, channel, consent, objectives = [], daily, maxTurnsPerDay, mode } = options
+    z.number().int().nonnegative().optional().parse(options.revision)
     z.string().trim().min(1).max(100).parse(name)
     z.string().min(1).parse(channel.identity)
     z.string().min(1).parse(channel.recipient)
     z.enum(['review', 'automatic']).optional().parse(mode)
     z.number().int().min(1).max(500).optional().parse(maxTurnsPerDay)
-    z.array(z.object({ id: objectiveId, description: z.string().trim().min(1).max(1000) }))
+    z.array(
+      z.object({
+        id: objectiveId,
+        description: z.string().trim().min(1).max(1000),
+        speakers: z.array(objectiveId).min(1).max(31).optional(),
+      }),
+    )
       .max(32)
       .parse(objectives)
+    if (objectives.some((task) => task.speakers?.some((id) => !channel.speakers?.includes(id))))
+      throw Error('Unknown objective speaker')
     if (new Set(objectives.map((t) => t.id)).size !== objectives.length)
       throw Error('Duplicate objective')
     if (
@@ -103,12 +112,31 @@ export class ConversationAgent {
       throw Error('Stale conversation enrollment')
     }
     const state = saved ?? initial(this.binding)
-    if (state.definition !== this.definition) {
+    if (
+      state.enrolled === activeSince &&
+      state.revision !== undefined &&
+      (this.options.revision === undefined ||
+        this.options.revision < state.revision ||
+        (this.options.revision === state.revision && state.definition !== this.definition))
+    ) {
+      if (access === 'stop') return state
+      throw Error('Stale conversation policy')
+    }
+    if (state.definition !== this.definition || state.revision !== this.options.revision) {
+      state.revision = this.options.revision
       invalidate(state)
       state.definition = this.definition
       const active = this.options.objectives ?? []
       state.evidence = Object.fromEntries(
-        Object.entries(state.evidence).filter(([key]) => active.some((o) => o.id === key)),
+        Object.entries(state.evidence).filter(([key, evidence]) => {
+          const task = active.find((o) => o.id === key)
+          return (
+            task &&
+            (evidence.source === 'owner' ||
+              !task.speakers ||
+              (!!evidence.speaker && task.speakers.includes(evidence.speaker)))
+          )
+        }),
       )
     }
     const since = this.options.consent?.since
@@ -118,6 +146,16 @@ export class ConversationAgent {
       const renewed = state.enrolled !== undefined
       // A STOP belongs to the route and survives either transition.
       invalidate(state)
+      state.checked = undefined
+      const opening = channel.opening
+      if (!renewed && opening && since !== undefined && opening.at >= since) {
+        // The authenticated opener is already on the wire. Track it without replay
+        // and retain earlier, crossed inbound rows until history fills this cursor.
+        const local = clock(this.options, opening.at)
+        if (local.due) state.checked = local.windowDay
+        state.sentIds.push(opening.id)
+        state.lastDelivery = { id: opening.id, at: opening.at, status: 'accepted' }
+      }
       state.enrolled = since
       state.pending = []
       state.dailyArmed = false
@@ -129,7 +167,8 @@ export class ConversationAgent {
         : Object.fromEntries(
             Object.entries(state.evidence).filter(([, value]) => value.source === 'owner'),
           )
-      state.checked = undefined
+      state.disputed = undefined
+      state.presence = undefined
       state.quiet = state.typing = state.activity = 0
       state.lease = undefined
     }
@@ -268,6 +307,7 @@ export class ConversationAgent {
         !this.options.consent ||
         Date.now() >= (this.options.consent.until ?? Infinity) ||
         s.stopped ||
+        s.pending.some((id) => s.disputed?.includes(id)) ||
         s.sending
       )
         throw Error('Conversation is blocked')
@@ -413,6 +453,10 @@ export class ConversationAgent {
       const after = await edit((s) => s.through)
       const page = await channel.history(after)
       return edit((s) => {
+        if (page.stopped) {
+          receive(s, o, { type: 'stop' }, Date.now())
+          return false
+        }
         mergeHistory(s, o, page.messages, page.through, Date.now())
         if (s.issue === 'provider') s.issue = undefined
         return !page.more && eligible(s, o)
@@ -488,6 +532,17 @@ export class ConversationAgent {
       }
     }
     const current = await edit((s) => s)
+    if (
+      channel.speakers &&
+      snapshot.pending.length &&
+      !current.pending.length &&
+      !current.draft &&
+      current.dailyArmed &&
+      eligible(current, o) &&
+      clock(o, Date.now()).due &&
+      current.checked !== clock(o, Date.now()).windowDay
+    )
+      return 1000
     if (!eligible(current, o) || !current.draft?.approved)
       return current.pending.length ? 1000 : 5 * minute
     const draft = current.draft
@@ -529,6 +584,15 @@ export class ConversationAgent {
         return minute
       }
     }
+    // Remote checks can take seconds. A STOP, correction or expired lease during
+    // those reads must still be able to cancel dispatch without a held attempt.
+    const dispatch = channel.prepareSend
+      ? await channel.prepareSend(draft.text)
+      : () => channel.send(draft.text)
+    if (dispatch === 'stopped') {
+      await edit((s) => receive(s, o, { type: 'stop' }, Date.now()))
+      return minute
+    }
     const reserved = await edit((s) => {
       if (
         s.draft?.id !== draft.id ||
@@ -562,7 +626,7 @@ export class ConversationAgent {
       return true
     })
     if (!reserved) return 1000
-    const result: SendResult | undefined = await channel.send(draft.text).catch(() => undefined)
+    const result: SendResult | undefined = await dispatch().catch(() => undefined)
     await edit((s) => {
       const attempt = s.sending
       if (attempt?.id !== draft.id) return
@@ -664,7 +728,9 @@ export class ConversationAgent {
       now,
       objectives: o.objectives ?? [],
       evidence: s.evidence,
-      messages: s.messages.filter((m) => m.delivery !== 'failed' && m.delivery !== 'junk'),
+      messages: s.messages.filter(
+        (m) => !s.disputed?.includes(m.id) && m.delivery !== 'failed' && m.delivery !== 'junk',
+      ),
       pending: s.pending,
     }
   }

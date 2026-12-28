@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.51.0
+
+### Minor Changes
+
+- Start and operate ZeroSettle iMessage group conversations with verified membership, speaker-specific evidence, and separate routing for group and direct messages.
+
 ## 0.50.0
 
 ### Minor Changes

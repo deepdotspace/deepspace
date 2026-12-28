@@ -2,6 +2,9 @@ import { createHmac } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
   createZeroSettleChannel,
+  createZeroSettleGroup,
+  createZeroSettleGroupChannel,
+  findZeroSettleGroup,
   routeZeroSettleWebhook,
   configureZeroSettleSender,
   purchaseZeroSettleLine,
@@ -404,4 +407,292 @@ it('authenticates exact bytes before directory lookup and rechecks the scoped pe
     throw Error('directory unavailable')
   }
   expect((await routeZeroSettleWebhook(signed(event), options, failure)).status).toBe(503)
+})
+
+const chat = 'iMessage;+;chat123456789'
+const peer = '+13035550102'
+const config = {
+  ...options,
+  members: [
+    { id: 'alex', address: recipient },
+    { id: 'jo', address: peer },
+  ],
+}
+const group = { chat_id: chat, participants: [peer, recipient], line, line_id: lineId }
+const lineWithGroups = { ...account, group_chats: true }
+const ready = [lineWithGroups, manual, { opt_outs: [] }]
+const opening = { id: 10, at: message.ts_ms, text: 'Hello group' }
+const first = {
+  ...message,
+  id: 10,
+  text: opening.text,
+  direction: 'out',
+  status: 'sent',
+  chat_id: chat,
+  handle: chat,
+}
+const created = { ok: true, status: 'message_sent', id: 10, record: first, chat: group }
+const room = () => createZeroSettleGroupChannel({ ...config, chatId: chat, opening })
+const notice = { ...message, chat_id: chat }
+const send = {
+  ok: true,
+  status: 'message_sent',
+  id: 13,
+  record: { ...first, id: 13, text: 'Welcome' },
+}
+
+it('creates one group and pins the exact line, roster and sent opener', async () => {
+  const calls = mock(...ready, { groups: [] }, created)
+  expect(await createZeroSettleGroup(config, { text: opening.text, name: 'Pickup' })).toEqual({
+    chatId: chat,
+    opening,
+  })
+  expect(calls.mock.calls.filter(([, r]) => r.method === 'POST')).toHaveLength(1)
+  expect(JSON.parse(String(calls.mock.calls.at(-1)?.[1].body))).toEqual({
+    to: [recipient, peer],
+    line,
+    line_id: lineId,
+    name: 'Pickup',
+    text: opening.text,
+  })
+})
+it.each([
+  { ...created, status: 'group_unconfirmed', chat: null, record: null },
+  { ...created, id: 500 },
+  { ...created, chat: { ...group, participants: [peer, peer] } },
+  { ...created, record: { ...first, text: 'other' } },
+])('never retries an ambiguous creation', async (value) => {
+  const calls = mock(...ready, { groups: [] }, value)
+  expect(await createZeroSettleGroup(config, { text: opening.text })).toBeNull()
+  expect(calls).toHaveBeenCalledTimes(5)
+})
+it('reconciles via the exact sent opener and a single matching group without writing', async () => {
+  const reservation = { text: opening.text, since: opening.at - 100, until: opening.at + 100 }
+  const calls = mock(
+    ...ready,
+    { groups: [group] },
+    { messages: [first], next_after_id: first.id },
+    ...ready,
+    { groups: [group] },
+    { messages: [{ ...first, ts_ms: opening.at - 200 }], next_after_id: first.id },
+    ...ready,
+    { groups: [group, { ...group, chat_id: chat + '2' }] },
+  )
+  expect(await findZeroSettleGroup(config, reservation)).toEqual({ chatId: chat, opening })
+  expect(await findZeroSettleGroup(config, reservation)).toBeNull()
+  expect(await findZeroSettleGroup(config, reservation)).toBeNull()
+  expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+})
+it('rejects an ambiguous roster, duplicate group, missing capability and opt-out before any POST', async () => {
+  const calls = mock(...ready, { groups: [group] }, account, lineWithGroups, manual, {
+    opt_outs: [{ handle: peer }],
+  })
+  for (const address of [line, recipient])
+    await expect(
+      createZeroSettleGroup(
+        { ...config, members: [config.members[0], { id: 'other', address }] },
+        { text: 'Hi' },
+      ),
+    ).rejects.toThrow()
+  await expect(createZeroSettleGroup(config, { text: 'Hi' })).rejects.toThrow('existing_group')
+  await expect(createZeroSettleGroup(config, { text: 'Hi' })).rejects.toThrow('unavailable')
+  await expect(createZeroSettleGroup(config, { text: 'Hi' })).rejects.toThrow('recipient_opted_out')
+  expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+})
+it('uses the group ID for scoped history, presence and sending, with aliases instead of addresses', async () => {
+  const calls = mock(
+    { messages: [first, notice], next_after_id: 12 },
+    { ok: true },
+    ...ready,
+    { groups: [group] },
+    send,
+  )
+  const channel = room()
+  const page = await channel.history(0)
+  expect(page.messages[1]).toMatchObject({ speaker: 'alex', text: message.text })
+  expect(JSON.stringify(page)).not.toContain(recipient)
+  const url = new URL(calls.mock.calls[0][0])
+  expect(url.searchParams.get('chat_id')).toBe(chat)
+  expect(url.searchParams.has('handle')).toBe(false)
+  await channel.typing?.(true)
+  expect(JSON.parse(String(calls.mock.calls[1][1].body))).toMatchObject({
+    chat_id: chat,
+    state: 'start',
+  })
+  expect(await channel.send('Welcome')).toEqual({ status: 'accepted', id: 13 })
+  expect(JSON.parse(String(calls.mock.calls.at(-1)?.[1].body))).toEqual({
+    chat_id: chat,
+    text: 'Welcome',
+  })
+})
+it.each([
+  { participants: [recipient] },
+  { participants: [peer, recipient, line] },
+
+  { line_id: 'ln_abcdef1234567890' },
+  { left: true },
+])('stops before sending if the verified group changes %j', async (delta) => {
+  const calls = mock(...ready, { groups: [{ ...group, ...delta }] })
+  expect(await room().send('Hello')).toEqual({ status: 'stopped' })
+  expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+})
+it('preserves signed group bytes and never routes them as a direct message', async () => {
+  const direct = vi.fn(async () => null)
+  const target = vi.fn(async (key: string, r: Request) => {
+    expect(key).toBe(chat)
+    expect(await room().verify(r)).toMatchObject({ type: 'message', message: { speaker: 'alex' } })
+    return new Response('private')
+  })
+  const body = { event: 'message.received', message: notice }
+  const ok = await routeZeroSettleWebhook(signed(body), options, direct, target)
+  expect(await ok.text()).toBe('')
+  expect((await routeZeroSettleWebhook(signed(body, ' '), options, direct, target)).status).toBe(
+    401,
+  )
+  await routeZeroSettleWebhook(signed(body), options, direct)
+  expect(target).toHaveBeenCalledTimes(1)
+  expect(direct).not.toHaveBeenCalled()
+})
+it('ignores messages for other threads and rejects mixed pages and unverified group sends', async () => {
+  for (const delta of [
+    { chat_id: null },
+    { chat_id: chat + '2' },
+    { handle: line },
+    { line: peer },
+  ]) {
+    const incoming = { ...notice, ...delta }
+    expect(await room().verify(signed({ event: 'message.received', message: incoming }))).toBeNull()
+    mock({ messages: [incoming], next_after_id: incoming.id })
+    await expect(room().history(0)).rejects.toThrow()
+  }
+  mock(...ready, { groups: [group] }, { ...send, record: { ...send.record, chat_id: chat + '2' } })
+  await expect(room().send('Welcome')).rejects.toThrow()
+})
+it('distinguishes membership changes, renames, STOP and direct opt-outs', async () => {
+  const event = (type: string) =>
+    signed({
+      event: 'group.event',
+      message: { ...notice, kind: 'group_event', group_event: { type } },
+    })
+  expect(await room().verify(event('renamed'))).toBeNull()
+  expect(await room().verify(event('member_added'))).toEqual({ type: 'stop' })
+  expect(
+    await room().verify(
+      signed({ event: 'message.received', message: { ...notice, text: 'STOP' } }),
+    ),
+  ).toEqual({ type: 'stop' })
+  expect(
+    await room().verify(signed({ event: 'contact.opted_out', contact: { handle: peer } })),
+  ).toEqual({ type: 'stop' })
+})
+it('does not start a duplicate group on ambiguous assignment', async () => {
+  const calls = mock(...ready, { groups: [{ ...group, line: undefined, line_id: undefined }] })
+  await expect(createZeroSettleGroup(config, { text: 'test' })).rejects.toThrow(
+    'preflight_unavailable',
+  )
+  expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+})
+it('reports only proven group refusals, never a participant address', async () => {
+  mock(
+    ...ready,
+    { groups: [] },
+    Response.json({ error: { code: 'not_on_imessage', handle: peer } }, { status: 422 }),
+  )
+  await expect(createZeroSettleGroup(config, { text: 'test' })).rejects.toMatchObject({
+    code: 'not_on_imessage',
+  })
+})
+it('dispatches once after preflight without further reads and does not poll direct receipts', async () => {
+  const calls = mock(...ready, { groups: [group] }, send)
+  const channel = room()
+  const post = await channel.prepareSend!('Welcome')
+  if (post === 'stopped') throw Error('stopped')
+  expect(await post()).toEqual({ status: 'accepted', id: 13 })
+  await expect(post()).rejects.toThrow()
+  expect(await channel.receipt(13)).toBe('unconfirmed')
+  expect((await channel.receipts!([])).size).toBe(0)
+  expect(calls).toHaveBeenCalledTimes(5)
+})
+it('stops on polled membership change even after restoration', async () => {
+  mock({
+    messages: [{ ...notice, kind: 'group_event', group_event: { type: 'member_removed' } }],
+    next_after_id: notice.id,
+  })
+  expect((await room().history(0)).stopped).toBe(true)
+})
+it('preserves unconfirmed opening IDs and rejects a different sent message', async () => {
+  mock(
+    ...ready,
+    { groups: [] },
+    { ...created, status: 'group_unconfirmed', chat: null },
+    ...ready,
+    { groups: [group] },
+    { messages: [{ ...first, id: 11 }], next_after_id: 11 },
+  )
+  expect(await createZeroSettleGroup(config, { text: opening.text })).toEqual({
+    pendingId: first.id,
+  })
+  expect(
+    await findZeroSettleGroup(config, {
+      text: opening.text,
+      since: opening.at - 1,
+      until: opening.at + 1,
+      pendingId: first.id,
+    }),
+  ).toBeNull()
+})
+it('fans a verified member opt-out to enrolled groups and preserves the direct request', async () => {
+  const check = vi.fn(async (handle: string, req: Request) => {
+    expect(handle).toBe(peer)
+    expect(await room().verify(req)).toEqual({ type: 'stop' })
+    return null
+  })
+  const optOut = { event: 'contact.opted_out', contact: { handle: peer } }
+  expect(
+    (await routeZeroSettleWebhook(signed(optOut), options, check, undefined, check)).status,
+  ).toBe(204)
+  expect(check).toHaveBeenCalledTimes(2)
+})
+it('separates failed preflight reads from uncertain creation posts', async () => {
+  for (const result of [
+    new Response(null, { status: 503 }),
+    { groups: [{ ...group, participants: [peer, peer, recipient] }] },
+  ]) {
+    const calls = mock(...ready, result)
+    await expect(createZeroSettleGroup(config, { text: 'Hi' })).rejects.toMatchObject({
+      code: 'preflight_unavailable',
+    })
+    expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+  }
+  mock(...ready, { groups: [] }, new Response(null, { status: 503 }))
+  await expect(createZeroSettleGroup(config, { text: 'Hi' })).rejects.toThrow('request failed')
+})
+it.each([{ test: true }, { status: 'failed' }, { kind: 'reaction' }, { ts_ms: 0 }])(
+  'rejects contradictory group creation and send receipts %j',
+  async (delta) => {
+    mock(
+      ...ready,
+      { groups: [] },
+      { ...created, record: { ...first, ...delta } },
+      ...ready,
+      { groups: [group] },
+      { ...send, record: { ...send.record, ...delta } },
+    )
+    expect(await createZeroSettleGroup(config, { text: opening.text })).toBeNull()
+    await expect(room().send('Welcome')).rejects.toThrow()
+  },
+)
+it('rejects a mixed reconciliation page', async () => {
+  mock(
+    ...ready,
+    { groups: [group] },
+    { messages: [first, { ...notice, handle: line }], next_after_id: notice.id },
+  )
+  expect(
+    await findZeroSettleGroup(config, {
+      text: opening.text,
+      since: opening.at - 1,
+      until: opening.at + 1,
+    }),
+  ).toBeNull()
 })
