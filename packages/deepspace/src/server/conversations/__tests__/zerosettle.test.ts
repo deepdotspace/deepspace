@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
   createZeroSettleChannel,
+  routeZeroSettleWebhook,
   configureZeroSettleSender,
   purchaseZeroSettleLine,
   quoteZeroSettleLine,
@@ -366,4 +367,41 @@ it('allows explicit poll-only operation without a public listener and refuses an
     status: 405,
   })
   await expect(poll.ready()).rejects.toThrow()
+})
+
+it('authenticates exact bytes before directory lookup and rechecks the scoped peer', async () => {
+  const other = '+12025550198'
+  const lookup = vi.fn(async (peer: string, req: Request) => {
+    if (peer !== recipient) return null
+    const event = await channel.verify(req)
+    return new Response(null, { status: event ? 202 : 204 })
+  })
+  const run = (m: unknown) =>
+    routeZeroSettleWebhook(signed({ event: 'message.received', message: m }), options, lookup)
+  const event = { event: 'message.received', message }
+  expect((await routeZeroSettleWebhook(signed(event, '!'), options, lookup)).status).toBe(401)
+  expect((await routeZeroSettleWebhook(signed('a'.repeat(140000)), options, lookup)).status).toBe(
+    413,
+  )
+  for (const overrides of [
+    { test: true },
+    { line: other },
+    { line_id: null },
+    { kind: 'tapback' },
+    { chat_id: 'room' },
+    { handle: 'email' },
+    { handle: line },
+  ]) {
+    expect((await run({ ...message, ...overrides })).status).toBe(204)
+  }
+  expect(lookup).not.toHaveBeenCalled()
+  expect((await run({ ...message, handle: other })).status).toBe(204)
+  expect((await run(message)).status).toBe(202)
+  expect(lookup.mock.calls.map(([p]) => p)).toEqual([other, recipient])
+  const stopped = signed({ event: 'contact.opted_out', contact: { handle: recipient } })
+  expect((await routeZeroSettleWebhook(stopped, options, lookup)).status).toBe(202)
+  const failure = async () => {
+    throw Error('directory unavailable')
+  }
+  expect((await routeZeroSettleWebhook(signed(event), options, failure)).status).toBe(503)
 })

@@ -2,6 +2,7 @@ export { ConversationAgent } from './agent'
 export { createDeepSpaceConversationPlanner } from './planner'
 export {
   createZeroSettleChannel,
+  routeZeroSettleWebhook,
   quoteZeroSettleLine,
   purchaseZeroSettleLine,
   reconcileZeroSettlePurchase,
@@ -27,3 +28,8 @@ export type {
   ConversationDelivery,
   SendResult as ConversationSendResult,
 } from './contract'
+export {
+  ConversationDirectory,
+  type ConversationContact,
+  type ConversationEnrollment,
+} from './directory'

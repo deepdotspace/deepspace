@@ -121,7 +121,7 @@ export interface ConversationDraft {
   id: string
   recipient: string
   text: string
-  reason: ConversationTurn['reason']
+  reason: ConversationTurn['reason'] | 'outreach'
   createdAt: number
   expiresAt: number
   approved: boolean

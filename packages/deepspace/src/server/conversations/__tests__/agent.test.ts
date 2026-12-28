@@ -332,7 +332,9 @@ it('blocks unconsented, expired and paused sessions, and defers to a human outbo
   for (const consent of [null, { since: start - 5000, until: start }]) {
     const f = fixture({ daily, consent })
     await f.say(1)
-    await f.tick(10000)
+    await expect(f.agent.start()).rejects.toThrow('Enrollment required')
+    advance(10000)
+    await f.agent.tick()
     expect(f.plan).not.toHaveBeenCalled()
   }
   const f = fixture({ daily })
@@ -746,4 +748,176 @@ it('never moves confirmation later on a read or accepts a timestamp before the s
     delivery: 'read',
     confirmedAt: start + 2000,
   })
+})
+
+it('requires exact approval for owner-authored texts on unscheduled automatic channels', async () => {
+  const f = fixture({ objectives: [] })
+  const first = await f.agent.prepareText('Can you meet at noon?')
+  expect(first).toMatchObject({ reason: 'outreach', approved: false })
+  await f.tick()
+  expect(f.send).not.toHaveBeenCalled()
+  await expect(f.agent.prepareText('Different')).rejects.toThrow()
+  await expect(f.agent.approve(first.id, 'another', first.text)).rejects.toThrow()
+  await expect(f.agent.approve(first.id, 'peer', first.text + '!')).rejects.toThrow()
+  await f.reboot().approve(first.id, 'peer', first.text)
+  await Promise.all([f.agent.tick(), f.reboot().tick()])
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(first.text)
+  await expect(f.agent.approve(first.id, 'peer', first.text)).rejects.toThrow()
+  expect(f.plan).not.toHaveBeenCalled()
+})
+
+it('invalidates an outreach draft on intervening messages, expiry or a changed decision', async () => {
+  for (const change of ['inbox', 'expiry', 'pause', 'stop'] as const) {
+    const f = fixture({ mode: 'review' })
+    const draft = await f.agent.prepareText('Hello')
+    await f.agent.approve(draft.id, 'peer', draft.text)
+    if (change === 'inbox') f.rows.push(inbound(13))
+    if (change === 'expiry') advance(3600000)
+    if (change === 'pause') await f.agent.pause()
+    if (change === 'stop') await f.event({ type: 'stop' })
+    await f.tick()
+    expect(f.send).not.toHaveBeenCalled()
+    expect((await f.agent.status()).draft?.id).not.toBe(draft.id)
+    if (change !== 'expiry') await expect(f.agent.prepareText('Hello')).rejects.toThrow()
+  }
+  await expect(fixture({ consent: null }).agent.prepareText('Hello')).rejects.toThrow()
+  await expect(fixture().agent.prepareText(' ')).rejects.toThrow()
+})
+
+it('never replays a held one-off or a confirmed transient opener failure', async () => {
+  for (const lost of [false, true]) {
+    const f = fixture()
+    if (lost) f.send.mockRejectedValueOnce(Error('timeout'))
+    else f.send.mockResolvedValueOnce({ status: 'failed', id: 1, transient: true })
+    const d = await f.agent.prepareText('One-time request')
+    await f.agent.approve(d.id, 'peer', d.text)
+    await f.tick()
+    advance(64000)
+    await f.reboot().tick()
+    expect(f.send).toHaveBeenCalledTimes(1)
+    await expect(f.agent.prepareText('Another')).rejects.toThrow()
+    if (lost) await f.agent.closeHeld(d.id)
+    else await f.agent.resume()
+    const newDraft = await f.agent.prepareText('An unrelated new request')
+    expect(newDraft.id).not.toBe(d.id)
+    expect(newDraft.approved).toBe(false)
+    await expect(f.agent.approve(d.id, 'peer', d.text)).rejects.toThrow()
+    await f.tick()
+    expect(f.send).toHaveBeenCalledTimes(1)
+  }
+})
+
+it('keeps a reviewed exact follow-up when an earlier receipt gains a confirmation time', async () => {
+  const f = fixture()
+  const first = await f.agent.prepareText('First')
+  await f.agent.approve(first.id, 'peer', first.text)
+  await f.tick()
+  advance(5000)
+  const next = await f.agent.prepareText('Second')
+  await f.agent.approve(next.id, 'peer', next.text)
+  f.channel.receipt = async () => ({ status: 'delivered', at: start + 1000 })
+  await f.tick()
+  expect(f.send.mock.calls).toEqual([['First'], ['Second']])
+})
+
+it('rejects late work from an expired instance after the same route is renewed', async () => {
+  const f = fixture({ consent: { since: start - 100, until: start + 1 }, daily })
+  await f.agent.start()
+  advance(1000)
+  f.options.consent = { since: Date.now() }
+  const renewed = f.reboot()
+  await renewed.start()
+  const post = (agent: ConversationAgent, id: number) =>
+    agent.webhook(
+      new Request('https://example.org', {
+        method: 'POST',
+        body: JSON.stringify({ type: 'message', message: inbound(id) }),
+      }),
+    )
+  expect((await post(renewed, 1)).status).toBe(204)
+  expect((await post(f.agent, 2)).status).toBe(503)
+  await expect(f.agent.tick()).rejects.toThrow('Stale')
+  expect(await renewed.status()).toMatchObject({ pending: [1], dailyArmed: true })
+})
+
+it('protects active work from stale pre-consent events while accepting late STOP on that route', async () => {
+  for (const old of [null, { since: start - 10, until: start }]) {
+    const f = fixture({ consent: old, daily, mode: 'review' })
+    f.options.consent = { since: start }
+    const active = f.reboot()
+    await active.start()
+    const draft = await active.prepareText('Exact')
+    await active.approve(draft.id, 'peer', draft.text)
+    const post = async (event: ConversationEvent) =>
+      f.agent.webhook(
+        new Request('https://example.org', { method: 'POST', body: JSON.stringify(event) }),
+      )
+    expect((await post({ type: 'typing', active: true, at: start })).status).toBe(503)
+    expect(await active.status()).toMatchObject({
+      dailyArmed: true,
+      draft: { id: draft.id, approved: true },
+    })
+    expect((await post({ type: 'message', message: inbound(15, 'Please stop!') })).status).toBe(204)
+    await active.tick()
+    expect((await active.status()).stopped).toBe(true)
+    expect(f.send).not.toHaveBeenCalled()
+  }
+})
+
+it('does not import completion of another task reusing the same objective ID at renewal', async () => {
+  const f = fixture({ daily })
+  await f.agent.recordEvidence('a', { at: start, status: 'done', quote: 'First parcel' })
+  advance(100)
+  f.options.consent = { since: Date.now() }
+  f.options.objectives = [{ id: 'a', description: 'Another parcel' }]
+  const next = f.reboot()
+  await next.start()
+  await next.tick()
+  expect(f.plan.mock.calls[0][0].evidence).toEqual({})
+})
+
+it('keeps a handoff batch available for explicit human acknowledgment', async () => {
+  const f = fixture()
+  f.plan.mockResolvedValueOnce({ reply: null, handoff: true, changes: [] })
+  await f.say(1)
+  await f.say(2)
+  await f.tick(8000)
+  expect(await f.agent.status()).toMatchObject({ paused: true, pending: [1, 2], issue: 'handoff' })
+  await f.agent.acknowledge([1, 2])
+  expect((await f.agent.status()).pending).toEqual([])
+})
+
+it.each(['failed', 'refused', 'late receipt'])(
+  'does not replace owner outreach with a scheduled send on %s',
+  async (kind) => {
+    const f = fixture({ daily: { ...daily, minute: 16 } })
+    await f.agent.start()
+    if (kind === 'failed')
+      f.send.mockResolvedValueOnce({ status: 'failed', id: 1, transient: false })
+    if (kind === 'refused')
+      f.send.mockResolvedValueOnce({ status: 'refused', awaitingReply: false })
+    const prepare = async (text: string) => {
+      const d = await f.agent.prepareText(text)
+      await f.agent.approve(d.id, 'peer', text)
+    }
+    await prepare('Owner message')
+    await f.tick(59000)
+    if (kind === 'late receipt') {
+      f.channel.receipt = async () => 'failed'
+      await prepare('Owner follow-up')
+    }
+    await f.tick(2000)
+    expect(f.send).toHaveBeenCalledExactlyOnceWith('Owner message')
+    expect(f.plan).not.toHaveBeenCalled()
+    expect((await f.agent.status()).issue).toBe(kind === 'refused' ? 'refused' : 'failed')
+  },
+)
+
+it('reports expired enrollment at start and resume rather than claiming an inactive schedule', async () => {
+  for (const consent of [null, { since: start - 1000, until: start }]) {
+    const f = fixture({ consent })
+    await expect(f.agent.start()).rejects.toThrow()
+    await expect(f.agent.resume()).rejects.toThrow()
+    expect((await f.agent.status()).dailyArmed).toBe(false)
+  }
 })

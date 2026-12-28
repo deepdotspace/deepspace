@@ -141,6 +141,98 @@ async function rawBytes(request: Request) {
   return bytes.buffer.slice(0, n)
 }
 
+async function signedEnvelope(request: Request, webhookSecret: string) {
+  if (!webhookSecret?.trim()) throw new ConversationWebhookError(401)
+  const raw = await rawBytes(request)
+  if (
+    !(await verifyTimestampedWebhook(
+      raw,
+      request.headers.get('x-zerosettle-signature'),
+      webhookSecret,
+    ))
+  )
+    throw new ConversationWebhookError(401)
+  let value: unknown
+  try {
+    value = JSON.parse(new TextDecoder().decode(raw))
+  } catch {
+    throw new ConversationWebhookError(400)
+  }
+  const parsed = z
+    .object({
+      event: z.string(),
+      test: z.unknown().optional(),
+      contact: z.unknown().optional(),
+      typing: z.unknown().optional(),
+      message: z.unknown().optional(),
+    })
+    .safeParse(value)
+  if (!parsed.success || parsed.data.test || request.headers.has('x-zerosettle-test')) return null
+  return { event: parsed.data, raw }
+}
+
+/** One trusted owner-managed line, any number of direct conversations. Verify
+ * before lookup. Only forward to an existing conversation's webhook, which
+ * rechecks the original bytes, line, assignment, peer and event semantics. */
+export async function routeZeroSettleWebhook(
+  request: Request,
+  options: { webhookSecret: string; line: string; lineId?: string },
+  route: (recipient: string, request: Request) => Promise<Response | null>,
+): Promise<Response> {
+  const ignored = () => new Response(null, { status: 204 })
+  try {
+    const { webhookSecret, line, lineId: assigned } = options
+    phone.parse(line)
+    if (assigned !== undefined) lineId.parse(assigned)
+    const envelope = await signedEnvelope(request, webhookSecret)
+    if (!envelope) return ignored()
+    const { raw, event } = envelope
+    const stop = event.event === 'contact.opted_out'
+    const target = stop
+      ? event.contact
+      : ['typing.started', 'typing.stopped'].includes(event.event)
+        ? event.typing
+        : ['message.received', 'message.sent', 'message.read'].includes(event.event)
+          ? event.message
+          : null
+    const parsed = scope
+      .extend({ test: z.unknown().optional(), kind: z.string().nullish() })
+      .safeParse(target)
+    if (!parsed.success) return ignored()
+    const peer = parsed.data
+    if (
+      !phone.safeParse(peer.handle).success ||
+      peer.handle === line ||
+      peer.chat_id != null ||
+      peer.test ||
+      peer.kind === 'reaction' ||
+      peer.kind === 'tapback'
+    )
+      return ignored()
+    // A contact opt-out is account wide. The receiving channel checks retired assignments.
+    if (
+      !stop &&
+      ((peer.line != null && peer.line !== line) || (peer.line_id ?? undefined) !== assigned)
+    )
+      return ignored()
+    const forwarded = new Request(request.url, {
+      method: 'POST',
+      body: raw,
+      headers: {
+        'x-zerosettle-signature': request.headers.get('x-zerosettle-signature')!,
+        'content-type': 'application/json',
+      },
+    })
+    const response = await route(peer.handle, forwarded)
+    // The callback response must never include private routing data.
+    return response ? new Response(null, { status: response.status }) : ignored()
+  } catch (error) {
+    return new Response(null, {
+      status: error instanceof ConversationWebhookError ? error.status : 503,
+    })
+  }
+}
+
 function message(m: Row): ConversationMessage | null {
   if (m.test || m.kind === 'reaction' || m.kind === 'tapback') return null
   const incoming = m.direction === 'in'
@@ -269,33 +361,9 @@ export function createZeroSettleChannel(options: ZeroSettleOptions): Conversatio
     },
     async verify(request) {
       if (pollingOnly) throw new ConversationWebhookError(405)
-      const raw = await rawBytes(request)
-      if (
-        !(await verifyTimestampedWebhook(
-          raw,
-          request.headers.get('x-zerosettle-signature'),
-          webhookSecret,
-        ))
-      )
-        throw new ConversationWebhookError(401)
-      let value: unknown
-      try {
-        value = JSON.parse(new TextDecoder().decode(raw))
-      } catch {
-        throw new ConversationWebhookError(400)
-      }
-      const parsed = z
-        .object({
-          event: z.string(),
-          test: z.unknown().optional(),
-          contact: z.unknown().optional(),
-          typing: z.unknown().optional(),
-          message: z.unknown().optional(),
-        })
-        .safeParse(value)
-      if (!parsed.success || parsed.data.test || request.headers.has('x-zerosettle-test'))
-        return null
-      const event = parsed.data
+      const verified = await signedEnvelope(request, webhookSecret)
+      if (!verified) return null
+      const { event } = verified
       if (event.event === 'contact.opted_out') {
         const contact = scope.safeParse(event.contact)
         // STOP applies to the whole account, including sibling lines.

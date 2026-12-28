@@ -54,7 +54,7 @@ export function initial(binding: string): ConversationState {
   }
 }
 
-export function clock(options: ConversationOptions, now: number) {
+export function clock(options: Pick<ConversationOptions, 'daily'>, now: number) {
   const schedule = options.daily
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: schedule?.timeZone ?? 'UTC',
@@ -292,7 +292,7 @@ export function reconcile(
     status === 'failed' ||
     status === 'junk' ||
     before === 'failed' ||
-    previousTime !== m.confirmedAt
+    (previousTime !== m.confirmedAt && s.draft?.reason !== 'outreach')
   ) {
     if (s.draft?.reason === 'daily') s.checked = undefined
     invalidate(s)
@@ -350,7 +350,7 @@ export function applyPlan(
   const { windowDay, due, remaining } = clock(o, now)
   if (turn.reason === 'daily' && (!due || windowDay !== clock(o, turn.now).windowDay)) return
   if (due || turn.reason === 'daily') s.checked = windowDay
-  if (!plan.reply || plan.handoff) s.pending = []
+  if (!plan.reply && !plan.handoff) s.pending = []
   s.attempts = 0
   s.issue = undefined
   if (plan.handoff) {

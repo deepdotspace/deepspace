@@ -14,6 +14,7 @@ import {
   clock,
   eligible,
   initial,
+  isConversationStop,
   invalidate,
   mergeHistory,
   openObjectives,
@@ -81,13 +82,26 @@ export class ConversationAgent {
     this.definition = JSON.stringify([name, objectives, mode ?? 'review', daily])
   }
 
-  private state(saved?: ConversationState) {
+  private state(saved?: ConversationState, access: 'write' | 'status' | 'stop' = 'write') {
     const { channel } = this.options
     if (
       JSON.stringify([channel.identity, channel.recipient]) !== this.binding ||
       (saved && saved.binding !== this.binding)
     )
       throw Error('Conversation identity changed')
+    // A delayed alarm or verified callback from an expired enrollment must
+    // never reset the inbox, alarms or outstanding drafts of its successor.
+    const activeSince = this.options.consent?.since
+    if (
+      saved?.enrolled !== undefined &&
+      (activeSince === undefined || activeSince < saved.enrolled)
+    ) {
+      // Verified STOP applies to the immutable route even across enrollment boundaries.
+      if (access === 'stop') return saved
+      if (access === 'status' && activeSince === undefined)
+        return { ...initial(this.binding), stopped: saved.stopped, paused: true }
+      throw Error('Stale conversation enrollment')
+    }
     const state = saved ?? initial(this.binding)
     if (state.definition !== this.definition) {
       invalidate(state)
@@ -99,7 +113,9 @@ export class ConversationAgent {
     }
     const since = this.options.consent?.since
     if (state.enrolled !== since) {
-      // Consent can be added after webhook setup or revoked between turns.
+      // Keep pre-enrollment owner facts only on first activation. A renewed
+      // objective can reuse an ID for a different purpose.
+      const renewed = state.enrolled !== undefined
       // A STOP belongs to the route and survives either transition.
       invalidate(state)
       state.enrolled = since
@@ -108,9 +124,11 @@ export class ConversationAgent {
       state.answering = undefined
       state.reviewNext = undefined
       state.messages = []
-      state.evidence = Object.fromEntries(
-        Object.entries(state.evidence).filter(([, value]) => value.source === 'owner'),
-      )
+      state.evidence = renewed
+        ? {}
+        : Object.fromEntries(
+            Object.entries(state.evidence).filter(([, value]) => value.source === 'owner'),
+          )
       state.checked = undefined
       state.quiet = state.typing = state.activity = 0
       state.lease = undefined
@@ -118,9 +136,13 @@ export class ConversationAgent {
     return state
   }
 
-  private change<T>(fn: (s: ConversationState) => T, delay?: number) {
+  private change<T>(
+    fn: (s: ConversationState) => T,
+    delay?: number,
+    access: 'write' | 'stop' = 'write',
+  ) {
     return this.storage.transaction(async (tx) => {
-      const s = this.state(await tx.get<ConversationState>(key))
+      const s = this.state(await tx.get<ConversationState>(key), access)
       const result = fn(s)
       await tx.put(key, s)
       const since = this.options.consent?.since ?? 0
@@ -136,7 +158,12 @@ export class ConversationAgent {
   /** Call once after enrollment. Schedules a sweep even if all callbacks are lost. */
   async start() {
     await this.change((s) => {
-      if (!this.options.consent || s.stopped) throw Error('Enrollment required')
+      if (
+        !this.options.consent ||
+        Date.now() >= (this.options.consent.until ?? Infinity) ||
+        s.stopped
+      )
+        throw Error('Enrollment required')
       s.dailyArmed = true
     }, 1)
   }
@@ -153,7 +180,7 @@ export class ConversationAgent {
       lastDelivery,
       issue,
       sending,
-    } = this.state(await this.storage.get<ConversationState>(key))
+    } = this.state(await this.storage.get<ConversationState>(key), 'status')
     return {
       paused,
       dailyArmed,
@@ -172,11 +199,18 @@ export class ConversationAgent {
     try {
       const event = await this.options.channel.verify(request)
       if (event) {
-        const outcome = await this.change((s) => {
-          const composing = !!s.composeUntil
-          const overflow = receive(s, this.options, event, Date.now()) === 'overflow'
-          return { overflow, interrupt: composing && (!s.composeUntil || s.typing > Date.now()) }
-        }, 100)
+        const outcome = await this.change(
+          (s) => {
+            const composing = !!s.composeUntil
+            const overflow = receive(s, this.options, event, Date.now()) === 'overflow'
+            return { overflow, interrupt: composing && (!s.composeUntil || s.typing > Date.now()) }
+          },
+          100,
+          event.type === 'stop' ||
+            (event.type === 'message' && isConversationStop(event.message.text))
+            ? 'stop'
+            : 'write',
+        )
         if (outcome.interrupt) await this.indicate(false)
         if (outcome.overflow) return new Response(null, { status: 503 })
       }
@@ -230,7 +264,13 @@ export class ConversationAgent {
 
   async resume() {
     await this.change((s) => {
-      if (s.stopped || s.sending) throw Error('Conversation is blocked')
+      if (
+        !this.options.consent ||
+        Date.now() >= (this.options.consent.until ?? Infinity) ||
+        s.stopped ||
+        s.sending
+      )
+        throw Error('Conversation is blocked')
       invalidate(s)
       s.paused = false
       s.issue = undefined
@@ -256,6 +296,38 @@ export class ConversationAgent {
       if (s.draft?.reason === 'daily') s.checked = undefined
       invalidate(s)
       s.evidence[objective] = { ...fact, source: 'owner' }
+    }, 1)
+  }
+
+  /** Prepare an exact owner-authored opener or follow-up, even without objectives
+   * or a schedule. This never auto-approves or replaces unfinished work. */
+  async prepareText(text: string) {
+    if (!text.trim() || text !== text.trim() || text.length > 1600) throw Error('Invalid text')
+    return this.change((s) => {
+      const now = Date.now()
+      const o = this.options
+      if (
+        !eligible(s, o, now) ||
+        s.sending ||
+        s.pending.length ||
+        s.draft ||
+        s.waitingForReply ||
+        s.reviewNext ||
+        s.issue ||
+        s.lastDelivery?.status === 'junk'
+      )
+        throw Error('Conversation is not ready for outreach')
+      invalidate(s)
+      s.draft = {
+        id: crypto.randomUUID(),
+        reason: 'outreach',
+        text,
+        recipient: o.channel.recipient,
+        approved: false,
+        createdAt: now,
+        expiresAt: Math.min(o.consent?.until ?? Infinity, now + 60 * minute),
+      }
+      return structuredClone(s.draft)
     }, 1)
   }
 
@@ -572,6 +644,9 @@ export class ConversationAgent {
       reason === 'daily' &&
       (!s.dailyArmed ||
         s.waitingForReply ||
+        s.issue === 'failed' ||
+        s.issue === 'refused' ||
+        s.lastDelivery?.status === 'junk' ||
         !due ||
         s.checked === windowDay ||
         !openObjectives(s, o))

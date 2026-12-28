@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.50.0
+
+### Minor Changes
+
+- Manage multiple recipients on one messaging line with a durable contact directory, signed ZeroSettle routing and exact, reviewed one-off texts.
+
 ## 0.49.0
 
 ### Minor Changes
