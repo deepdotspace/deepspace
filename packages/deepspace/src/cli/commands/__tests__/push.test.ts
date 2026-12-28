@@ -15,6 +15,8 @@ import * as authModule from '../../auth'
 import * as appTargetModule from '../../lib/app-target'
 import * as repoApiModule from '../../lib/repo-api'
 import * as sourceApiModule from '../../lib/source-api'
+import * as gitRepository from '../../lib/git/repository'
+import * as gitSafety from '../../lib/git/safety'
 import * as vcPushModule from '../../lib/vc-push'
 import * as vcRemoteModule from '../../lib/vc-remote'
 
@@ -259,6 +261,71 @@ describe('the source latch announcement (source fixes at the first release/push)
     vi.spyOn(vcRemoteModule, 'ensureSpaceRemote').mockReturnValue('https://example.invalid/repo')
     return { branch, appId }
   }
+
+  it.each([false, true])('protects linked checkouts of a bare repo on first push (masked bare setting: %s)', async (masked) => {
+    const { appId, branch } = stage()
+    vi.mocked(vcRemoteModule.ensureSpaceRemote).mockRestore()
+    const root = repo!
+    const bare = join(root, 'source.git')
+    const remote = join(root, 'remote.git')
+    const checkout = join(root, 'checkout')
+    const sibling = join(root, 'sibling')
+    git(root, ['clone', '--quiet', '--bare', '.', bare])
+    git(root, ['init', '--quiet', '--bare', remote])
+    git(bare, ['worktree', 'add', '--quiet', checkout, branch])
+    git(bare, ['worktree', 'add', '--quiet', '--detach', sibling, 'HEAD'])
+    if (masked) {
+      // Conditional includes are resolved for this checkout, but Git's
+      // repository-format reader sees the *direct* shared setting.
+      const include = join(root, 'mask')
+      git(root, ['config', '--file', include, 'core.bare', 'false'])
+      const gitDir = git(checkout, ['rev-parse', '--absolute-git-dir']).trim()
+      git(bare, ['config', '--local', `includeIf.gitdir:${gitDir}.path`, include])
+      expect(git(checkout, ['config', '--local', '--includes', '--get', 'core.bare']).trim()).toBe('false')
+    }
+    const url = 'https://deploy.test'
+    git(bare, ['config', `url.${remote}.insteadOf`, `${url}/api/repo/${appId}`])
+    const oid = git(checkout, ['rev-parse', 'HEAD']).trim()
+    const entry = process.argv[1]
+    try {
+      process.argv[1] = join(checkout, 'node_modules', 'deepspace', 'dist', 'cli.js')
+      vi.stubEnv('DEEPSPACE_DEPLOY_URL', url)
+      const { output } = await runPushJson({ app: 'selected-app', branch }, checkout)
+      expect(git(remote, ['rev-parse', `refs/heads/${branch}`]).trim()).toBe(oid)
+      expect(output).toMatchObject({ ok: true, status: 'committed', branch, oid })
+      for (const dir of [checkout, sibling]) expect(git(dir, ['status', '--porcelain'])).toBe('')
+      expect(git(bare, ['config', '--local', '--get', 'core.bare']).trim()).toBe('true')
+      expect(git(bare, ['config', '--local', '--list'])).not.toMatch(/worktreeconfig|credential\./i)
+      expect((await runPushJson({ app: 'selected-app', branch }, checkout)).output).toMatchObject({
+        ok: true,
+        status: 'up_to_date',
+        oid,
+      })
+    } finally {
+      process.argv[1] = entry
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('reports a committed ref even when local tracking and status both fail', async () => {
+    const { branch } = stage()
+    vi.spyOn(vcPushModule, 'pushToSpace').mockReturnValue({ status: 'committed' } as never)
+    vi.spyOn(gitRepository, 'updateRef').mockImplementation(() => {
+      throw new Error('locked')
+    })
+    vi.spyOn(gitSafety, 'statusFiles').mockImplementation(() => {
+      throw new Error('unavailable')
+    })
+    const { output } = await runPushJson({ app: 'selected-app', branch }, repo)
+    expect(output).toMatchObject({
+      ok: true,
+      status: 'committed',
+      branch,
+      oid: git(repo!, ['rev-parse', 'HEAD']).trim(),
+      warnings: [expect.stringContaining('--force'), expect.stringContaining('uncommitted')],
+    })
+    expect(output).not.toHaveProperty('action')
+  })
 
   it('a committed push on a previously-unclaimed app announces the permanent DeepSpace claim', async () => {
     const { branch } = stage()

@@ -1,5 +1,11 @@
 # create-deepspace
 
+## 0.52.0
+
+### Minor Changes
+
+- Protect linked Git checkouts during first push and preserve confirmed push results when local bookkeeping fails. Add opt-in release checks for custom Durable Objects, tool limit and transport discovery, compact receipts for large record writes, checkout-scoped `dev stop`, and early dependency scanning for browser workers. The CLI no longer replays tool writes on HTTP 401. Stop dev before running tests or deploying from the same checkout.
+
 ## 0.51.0
 
 ## 0.50.0

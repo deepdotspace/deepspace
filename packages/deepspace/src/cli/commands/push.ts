@@ -234,7 +234,7 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
   }
 
   spinner.message(`Pushing ${branch} to the cloud repo…`)
-  const result = publish(push, { force, wasUnclaimed })
+  const result = pushToSpace(appDir, token, `${tipOid}:refs/heads/${branch}`, { force })
   const ok = result.status === 'up_to_date' || result.status === 'committed'
   // One probe answers both questions a rejected fast-forward raises. The
   // probe FETCHES, so the spinner stays up across it and is stopped below:
@@ -253,7 +253,30 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
   // say nothing about it, and "committed" is the word most likely to
   // convince an agent all its work is safe — name what stayed local, on both
   // surfaces (workspace sync already does the same).
-  const uncommitted = statusFiles(appDir)
+  // Porcelain already settled the remote outcome. Local bookkeeping can
+  // fail independently and must never invite a second push.
+  const warnings: string[] = []
+  if (result.status === 'committed') {
+    if (wasUnclaimed) {
+      process.stderr.write(
+        "This app's source is now DeepSpace — claimed by this push, permanently (a checkout " +
+          'that deploys from GitHub instead should not run `deepspace push`).\n',
+      )
+    }
+    // Never claim an up-to-date tip as ours. It may be a peer's commit.
+    try {
+      updateRef(appDir, spacePrivateRef(`pushed/${branch}`), tipOid)
+    } catch {
+      warnings.push('Could not save the local push record. A later --force may be refused.')
+    }
+  }
+  let uncommitted: string[] = []
+  try {
+    uncommitted = statusFiles(appDir)
+  } catch {
+    warnings.push('Could not check for uncommitted files. Run git status in this checkout.')
+  }
+  if (!json) for (const warning of warnings) p.log.warn(warning)
   if (!json && uncommitted.length > 0) {
     p.log.warn(
       `${uncommitted.length} uncommitted file${uncommitted.length === 1 ? '' : 's'} NOT pushed — ` +
@@ -268,6 +291,7 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
       appId,
       branch,
       oid: tipOid,
+      ...(warnings.length > 0 ? { warnings } : {}),
       ...(uncommitted.length > 0 ? { uncommitted } : {}),
     },
   }
@@ -517,31 +541,6 @@ function verifiedRemoteTip({ appDir, token, appId, branch }: PushContext): strin
 }
 
 type PushResult = ReturnType<typeof pushToSpace>
-
-function publish(
-  { appDir, token, branch, tipOid }: PushContext,
-  { force, wasUnclaimed }: { force: boolean; wasUnclaimed: boolean },
-): PushResult {
-  const result = pushToSpace(appDir, token, `${tipOid}:refs/heads/${branch}`, { force })
-  if (result.status !== 'committed') return result
-  // Record what THIS client just PUBLISHED, in a PRIVATE ref that only our own
-  // successful push writes — the "last pushed by me" baseline the --force
-  // orphan guard reads. `up_to_date` is deliberately EXCLUDED: it says the
-  // cloud tip already equals ours, which is just as true right after pulling
-  // a PEER's commit; recording it would claim ownership of work this checkout
-  // never published.
-  updateRef(appDir, spacePrivateRef(`pushed/${branch}`), tipOid)
-  // The latch fact: a committed pack on an unclaimed app means the server
-  // claimed DeepSpace source. stderr: it must reach --json callers without
-  // touching stdout.
-  if (wasUnclaimed) {
-    process.stderr.write(
-      "This app's source is now DeepSpace — claimed by this push, permanently (a checkout " +
-        'that deploys from GitHub instead should not run `deepspace push`).\n',
-    )
-  }
-  return result
-}
 
 const PUSH_STOP_LINE: Partial<Record<string, (branch: string, tipOid: string) => string>> = {
   up_to_date: (branch, tipOid) => `${branch} is already up to date at ${tipOid.slice(0, 10)}.`,

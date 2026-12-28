@@ -16,6 +16,8 @@ import { join } from 'node:path'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import * as p from '@clack/prompts'
 import {
+  resolveProbeBindings,
+  waitForRelease,
   blankSelectorRefusal,
   forbiddenDeployMessage,
   ownerJwtMissingRefusal,
@@ -2937,5 +2939,38 @@ describe('raw deploy bundles', () => {
     await expect(
       prepareRawProject({ 'wrangler.toml': text, 'worker.js': 'export default {}' }),
     ).rejects.toThrow(/period|rate.?limit/i)
+  })
+})
+
+describe('deploy custom readiness', () => {
+  const manifest = ['TASKS', 'OTHER', 'RECORD_ROOMS'].map((binding) => ({
+    binding,
+    className: binding,
+    sqlite: true,
+  }))
+
+  it('validates bounded opt-ins before publication', () => {
+    expect(resolveProbeBindings(undefined)).toEqual([])
+    expect(resolveProbeBindings('TASKS, OTHER,TASKS')).toEqual(['TASKS', 'OTHER'])
+    expect(resolveProbeBindings('task-store')).toEqual(['task-store'])
+    for (const input of ['', 'A'.repeat(257), 'TASKS,', '--json', '../TASKS', 'A,B,C,D,E'])
+      expect(() => resolveProbeBindings(input)).toThrow(/--probe-bindings/)
+  })
+
+  it.each([{}, { url: 'invalid', releaseStamp: 'v1' }])('retains the receipt with missing or malformed release evidence', async (body) => {
+    const spinner = { start: vi.fn(), stop: vi.fn(), message: vi.fn() }
+    const result = await waitForRelease(
+      spinner,
+      body,
+      'app_x',
+      { assets: [], doManifest: manifest },
+      ['TASKS'],
+    )
+    expect(result).toEqual({
+      serving: 'unverifiable',
+      dataPlane: 'unconfirmed',
+      uncheckedBindings: ['OTHER'],
+      bindingReadiness: [{ binding: 'TASKS', status: 'unverifiable' }],
+    })
   })
 })

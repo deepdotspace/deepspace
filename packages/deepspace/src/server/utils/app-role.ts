@@ -32,10 +32,10 @@ export async function resolveAppMembership(
 ): Promise<AppMembership | null> {
   if (userId === env.OWNER_USER_ID) return { member: true, role: 'admin' }
 
-  const stub = env.RECORD_ROOMS.get(
-    env.RECORD_ROOMS.idFromName(options.room ?? `app:${env.DEEPSPACE_APP_ID}`),
-  )
   try {
+    const stub = env.RECORD_ROOMS.get(
+      env.RECORD_ROOMS.idFromName(options.room ?? `app:${env.DEEPSPACE_APP_ID}`),
+    )
     const res = await stub.fetch(
       new Request('https://internal/api/tools/execute', {
         method: 'POST',

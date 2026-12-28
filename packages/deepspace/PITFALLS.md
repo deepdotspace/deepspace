@@ -21,6 +21,19 @@ should store it as opaque blobs (`application/octet-stream`, keyed by content
 hash) in an app-owned R2 binding, and run it only inside an opaque-origin
 sandbox iframe, never in the app's origin.
 
+**Running user-authored pages.** Use a dedicated origin without app cookies
+and an iframe with only `sandbox="allow-scripts"`. Keep the compiler and
+imports on an explicit allowlist. Restrict network access with a response
+CSP that starts with `default-src 'none'` and allows only the resources the
+renderer needs. Never send tokens or private records to the frame. Send a
+minimal view model. Bind messages to the expected frame and a fresh channel
+for each load. Opaque origins can all report `"null"`, so that string alone
+cannot identify a sender. Validate the message shape, cap resize requests,
+and authorize every action again in the parent and on the server. Keep a
+fallback outside the frame. Browser isolation provides no hard CPU or
+memory budget. See MDN on [iframe sandboxing](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/iframe#sandbox)
+and [message validation](https://developer.mozilla.org/en-US/docs/Web/API/Window/postMessage#security_concerns).
+
 **`"auto"` R2 bindings in local dev.** `deepspace dev start` simulates them
 (Miniflare exposes a local bucket named `auto`), so uploads work locally with
 no setup. Production provisions the real bucket on first deploy.
@@ -98,14 +111,44 @@ at runtime, and keep a non-GPU fallback.
 
 ## Agent tools
 
+**Starter routes.** The current starter already calls `registerAgent` in
+`worker.ts`. Add tools in `src/ai/tools.ts`. Website chat depends on the
+chat schema. `resolveAuth` and `resolveAgentAuth` live in
+`src/server/http-routes.ts`. Run `deepspace agent tools <app> --json` for
+registered transports and limits. A `membershipRequired` hint means to
+sign in to the app in a browser once.
+
 **Errors.** Throw `AgentToolError(code, message)` for anything the caller
 should read. Any other thrown error answers `tool_execution_failed` with an
 error id; the cause is in the worker log (`deepspace logs`, or the
 `deepspace dev` terminal) under the same id.
 
-**Result size.** Results over about 30 KB are refused
-(`tool_result_too_large`) unless they hold a list the SDK can trim. Return a
-summary line per item and add a detail tool for one item.
+**Request size.** `--input-file` accepts JSON under the same limits as
+inline input. Count UTF-8 bytes after serializing the entire request,
+including `{"input":...}` and escapes. The default is 65,536 bytes. For
+larger content pass an app-authorized storage reference or implement
+verified, resumable chunks. Before retrying a write after a timeout or
+exception, check whether it landed or use an app-defined idempotency key.
+
+**Large text inputs.** Owners and collaborators can use `deepspace app
+files put page.txt --private --key drafts/unique.txt --json`. Pass
+`storedKey` to a tool that expects it. Read it with
+`appFiles(context.env, { scope: 'self', userId: context.userId }).download(key)`.
+Use `readBoundedBodyText` with an app-specific limit and verify a digest
+before applying a change. Read back with `app files get` and the relative
+key in the same private scope. Remove temporary objects after use.
+
+**Write receipts.** Give `records_create` a stable `recordId` and
+`ifAbsent: true`. On `tool_failed` with `detail.toolCode: "conflict"`, read
+and compare the authorized record. Guard updates with `ifUpdatedAt`.
+For a custom tool, atomically store the operation ID, verified user,
+input digest and receipt with the mutation. Reuse that ID after a lost
+response. External side effects need provider support.
+
+**Result size.** Results over 30,000 bytes default to `tool_result_too_large`.
+Lists can be trimmed. A successful `records_create` or `records_update`
+with oversized readback returns `data.recordId` and `data.truncated: true`.
+Verify any other write before retrying.
 
 **Record tool results.** Results arrive as `{ success, data }`, and the
 shapes differ: `records.get` gives `data.record`, `records.query` gives
@@ -137,7 +180,46 @@ restores files but not owner-billed calls. Anyone who ran `deepspace dev`
 holds the identity token, which reads and writes every user's files: rotate
 after removing such a collaborator. A transfer rotates on its own.
 
+## Custom Durable Objects after deploy
+
+`deploy --json` reports a committed release separately from its readiness.
+`serving` covers the edge and assets. `dataPlane` checks the app record room
+only. To probe a custom namespace, import `registerBindingReadiness` and
+`bindingReadinessResponse` from `deepspace/worker`. Older apps should add
+`DEEPSPACE_RELEASE_OPERATION_ID?: string` to their Worker `Env` type.
+
+```ts
+// In worker.ts BEFORE registerPlatformProxyRoutes(app), for a declared TASKS binding
+registerBindingReadiness(app, ['TASKS'])
+
+// Inside the custom object's fetch(request), after initialization
+if (request.method === 'GET' && new URL(request.url).pathname === '/internal/readiness') {
+  return bindingReadinessResponse(this.env)
+}
+```
+
+Run `deepspace deploy --probe-bindings TASKS --json`. Check the
+`bindingReadiness` entry for `TASKS` alongside the `releaseId` before
+writing. The public route probes only a fixed synthetic object named
+`deepspace:readiness`. Reserve this name and keep initialization and the
+handler safe to repeat without business writes. Confirmation samples the
+current Worker and object version from this client. Other regions and
+objects may still be rolling out.
+
 ## Testing and local development
+
+**One run per checkout.** Run `deepspace dev stop` here before
+`deepspace test run` (including unit tests) or `deepspace deploy`. Changing ports still shares Vite state and
+`.dev.vars`. For older CLIs, interrupt the original `dev start` command.
+Stopping only its Vite child can trigger a restart. Use separate checkouts
+and ports for parallel servers.
+
+**Drafts reset on first browser worker use.** Vite can discover imports
+late and reload the page. Name client workers `src/**/*.worker.ts` for
+the current starter's dependency scan, or add their entries to
+`optimizeDeps.entries` in `vite.config.ts`. For dynamically loaded packages,
+list the actual dependency names in `optimizeDeps.include`. Check with a
+cold dev cache and a filled form.
 
 **Driving a running dev server from a script.** The `users()` fixture only
 works inside `deepspace test`. For exploratory scripts against
@@ -154,8 +236,8 @@ const context = await newSignedInContext(browser, pickTestAccounts(1)[0], 'http:
 **Response headers.** `public/_headers` applies only after deploy, and only
 to static assets (pages and files from `public/`); worker responses never get
 it. `deepspace dev` does not apply it at all, so check framing and CSP rules
-on a deployed URL. To let the app frame one of its own static files (a
-sandbox page under `public/`), add a rule for that path with
+on a deployed URL. Never host executable uploads in the app origin. To frame a trusted,
+app-authored static file, add a rule for that path with
 `! X-Frame-Options`, `! Content-Security-Policy`, and a CSP with
 `frame-ancestors 'self'`; a client route can't be framed that way. A strict
 `script-src` that reaches dev pages some other way (a header set in worker

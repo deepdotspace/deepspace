@@ -175,6 +175,7 @@ export interface DeployCommitResponse {
   /** This upload's release-stamp nonce; lets the wait prove WHICH release the
    *  edge serves. Absent from an older platform or a resumed activation. */
   releaseStamp?: string
+  releaseOperationId?: string
   /** A deploy that succeeded but leaves something broken (`owner_redeploy_required`). */
   warning?: { code: string; message: string }
   /** Why another release of this app, still running or left unfinished, blocks

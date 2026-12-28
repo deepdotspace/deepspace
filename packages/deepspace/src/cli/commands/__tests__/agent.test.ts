@@ -171,6 +171,9 @@ describe('agent requests and output', () => {
     const human = await runAgentTools({ app: 'example', json: false })
     const machine = await runAgentTools({ app: 'example', json: true })
     expect(human.data).toEqual(machine.data)
+    expect(machine.data).toMatchObject({ cliLimits: { requestBytes: 65536, responseBytes: 1048576 } })
+    expect(machine.data).not.toHaveProperty('transports')
+    expect(machine.data).not.toHaveProperty('limits')
     expect(lines.join('\n')).toContain('Example (app_01, https://example.app.space)')
     expect(lines.join('\n')).toContain('search: Search the project')
     expect(lines.join('\n')).toContain('"query"')
@@ -180,6 +183,22 @@ describe('agent requests and output', () => {
     expect((fetchMock.mock.calls[0][1].headers as Record<string, string>).authorization).toBe(
       'Bearer jwt-secret',
     )
+  })
+
+  it('reports complete-request and result limits separately with the registered transports', async () => {
+    mockToken()
+    const limits = { requestBytes: 65536, resultBytes: 30000 }
+    const transports = { http: true, mcp: true, browser: true, inApp: false }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Response.json({ ok: true, app, tools: [], limits, transports })),
+    )
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    expect((await runAgentTools({ app: 'example' })).data).toMatchObject({ limits, transports })
+    expect(log.mock.calls.flat().join(' ')).toContain(
+      '65536 bytes per complete request, 30000 bytes per result',
+    )
+    expect(log.mock.calls.flat().join(' ')).toContain('browser on, inApp off')
   })
 
   it('posts parsed input and returns matching human / machine invoke data', async () => {
@@ -351,6 +370,29 @@ describe('agent requests and output', () => {
     })
 
     expect(JSON.stringify(result)).not.toContain('jwt-secret')
+  })
+
+  it('keeps conditional write conflicts machine-readable', async () => {
+    mockToken()
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      Response.json({ code: 'tool_failed', error: 'Already saved', detail: { toolCode: 'conflict' } }, { status: 422 }),
+    ))
+    await expect(runAgentInvoke({ app: 'example', tool: 'records_create', json: true })).rejects.toMatchObject({
+      code: 'tool_failed',
+      extra: { detail: { toolCode: 'conflict' } },
+    })
+  })
+
+  it('never replays a tool that returned 401 after a write', async () => {
+    mockToken()
+    const write = vi.fn(async () =>
+      Response.json({ code: 'provider_auth_failed', error: 'Check the saved record.' }, { status: 401 }),
+    )
+    vi.stubGlobal('fetch', write)
+    await expect(runAgentInvoke({ app: 'example', tool: 'save', json: true })).rejects.toMatchObject({
+      code: 'provider_auth_failed',
+    })
+    expect(write).toHaveBeenCalledOnce()
   })
 
   it('remints exactly once after a 401 without falling back to the ordinary token', async () => {

@@ -28,7 +28,9 @@
 
 import { LOCAL_RUN_ARGS, localRunTarget, prepareLocalRun, type DevSelection } from '../lib/local-run'
 import { existsSync, readFileSync, statSync, watch } from 'node:fs'
-import { basename, join, sep } from 'node:path'
+import { createRequire } from 'node:module'
+import { claimLocalServer, stopLocalDev } from '../lib/local-server'
+import { basename, delimiter, dirname, join, resolve, sep } from 'node:path'
 import spawn from 'cross-spawn'
 import { ensureToken, sessionClaims } from '../auth'
 import { detectAppName } from '../lib/app-context'
@@ -174,6 +176,25 @@ export function offlineDevVars(
   return { path, writtenAt: statSync(path).mtime, reason }
 }
 
+export const stopDev = defineDeepspaceCommand({
+  meta: { name: 'stop', description: 'Stop the dev start supervisor for this checkout' },
+  args: { dir: { type: 'positional', description: 'App directory', required: false } },
+  async run({ args }) {
+    const { appDir } = localRunTarget({}, args.dir as string | undefined)
+    if (typeof args.dir === 'string' && resolve(args.dir) !== appDir) {
+      throw new Refusal('Pass the exact app directory containing wrangler.toml.', 'not_in_app_repo')
+    }
+    const result = await stopLocalDev(appDir)
+    if (!args.json)
+      console.log(
+        result.stopped
+          ? `Stopped deepspace dev start (pid ${result.pid}, port ${result.port}).`
+          : 'No supervised dev server found in this checkout.',
+      )
+    return { data: result }
+  },
+})
+
 export default defineDeepspaceCommand({
   meta: {
     name: 'dev',
@@ -213,9 +234,6 @@ export default defineDeepspaceCommand({
     const host =
       typeof args.host === 'string' && args.host.trim() ? args.host.trim() : DEFAULT_DEV_HOST
 
-    const junk = removeMacosJunk(appDir)
-    if (junk > 0) say(`Removed ${junk} macOS metadata file(s) (._*, .DS_Store)`)
-
     // Inside a Claude Code worktree the desktop preview tool reads only the
     // MAIN repo's launch.json and would serve the main repo's stale code
     // (anthropics/claude-code#56688) — so upsert a cwd-pinned entry there.
@@ -233,6 +251,10 @@ export default defineDeepspaceCommand({
       arg: args.port as string | undefined,
       worktree: () => (linkedWorktree ? deriveWorktreePort(linkedWorktree.worktreeRoot) : null),
     })
+    using server = claimLocalServer(appDir, 'dev', port)
+    const junk = removeMacosJunk(appDir)
+    if (junk > 0) say(`Removed ${junk} macOS metadata file(s) (._*, .DS_Store)`)
+
     if (worktree) {
       const upserted = upsertWorktreeLaunchConfig(
         worktree.mainRepoRoot,
@@ -246,6 +268,7 @@ export default defineDeepspaceCommand({
       )
       if (upserted) {
         port = upserted.port
+        server.setPort(port)
         say(
           `Claude worktree detected — preview tool: use preview_start with name "${upserted.entryName}" (port ${upserted.port})`,
         )
@@ -329,6 +352,10 @@ export default defineDeepspaceCommand({
       : {}
     // prepareWranglerEnvConfig throws typed errors that already carry slugs;
     // let them through untouched rather than flattening them to a message.
+    // Resolve before writing a temporary config so a missing dependency
+    // cannot leave a generated Wrangler file behind.
+    const vitePackage = createRequire(join(appDir, 'package.json')).resolve('vite/package.json')
+    const viteEntry = join(dirname(vitePackage), 'bin', 'vite.js')
     const wranglerConfig: PreparedWranglerEnvConfig = prepareWranglerEnvConfig(appDir, wranglerEnv, {
       localRuntime: true,
     })
@@ -350,11 +377,13 @@ export default defineDeepspaceCommand({
 
     // --clearScreen false: vite would otherwise wipe the CLI's own preflight
     // output (secrets summary, port choice) the moment it boots.
-    const startVite = (force: boolean) =>
-      spawn(
-        'npx',
+    // Supervise the actual Vite child. Terminating an npx wrapper can leave
+    // its grandchild serving on the port after the supervisor reports exit.
+    const startVite = (force: boolean) => {
+      const child = spawn(
+        process.execPath,
         [
-          'vite',
+          viteEntry,
           '--port',
           String(port),
           '--strictPort',
@@ -371,11 +400,16 @@ export default defineDeepspaceCommand({
           // in-place restart (which would otherwise leave a server answering
           // 404) because this loop starts a fresh one.
           env: wranglerViteEnv(process.env, wranglerConfig, {
+            // Keep local binaries available to plugins that spawn commands.
+            PATH: [join(appDir, 'node_modules', '.bin'), process.env.PATH].filter(Boolean).join(delimiter),
             DEEPSPACE_PORT: String(port),
             DEEPSPACE_DEV_SUPERVISED: '1',
           }),
         },
       )
+      server.setChild(child.pid)
+      return child
+    }
     let vite = startVite(Boolean(args.force))
     // The readiness envelope. `--json` used to emit nothing until the server
     // had already exited, which is the one moment a caller waiting to drive it
@@ -444,6 +478,7 @@ export default defineDeepspaceCommand({
       stopped.abort()
       vite.kill()
     }
+    server.onStop(stop)
     process.on('SIGINT', stop)
     process.on('SIGTERM', stop)
 
@@ -455,6 +490,7 @@ export default defineDeepspaceCommand({
     while (true) {
       const running = vite
       code = await new Promise<number | null>((res) => running.on('close', res))
+      server.setChild(undefined)
       if (devExitNext(code, stopping, everReady) !== 'restart') break
       if (!args.json) {
         console.warn(

@@ -57,11 +57,14 @@ export default defineConfig({
     // late, re-optimized, and the page reloaded on first `dev` boot (a stray
     // "reading 'useState'" error, or a 504 "Outdated Optimize Dep" under
     // scripted tests). Scanning every client component up front avoids that.
-    // Worker modules are .ts and stay out; prerender-entry.tsx runs only at
-    // build time and tests never reach the browser. Dev-only.
+    // Name browser workers *.worker.ts so their dependencies are found before
+    // the first interaction. For other filenames add an entry or list their
+    // packages in optimizeDeps.include. Keep server-only modules out.
     entries: [
       './index.html',
       './src/**/*.tsx',
+      './src/**/*.worker.ts',
+      '!./src/server/**/*.worker.ts',
       '!./src/prerender-entry.tsx',
       '!./src/**/*.test.tsx',
       '!./src/**/*.spec.tsx',

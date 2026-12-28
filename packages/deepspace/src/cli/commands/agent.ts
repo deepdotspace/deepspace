@@ -21,6 +21,7 @@ import { APP_NAME_RULES } from '../../server/rooms/app-name'
 import { normalizeAgentTargetOrigin } from '../../server/agent-target'
 import { BodyTooLargeError, readBoundedBodyText } from '../../shared/bounded-body'
 import {
+  type AgentToolDiscovery,
   AGENT_TOOL_REQUEST_BODY_CAP,
   AGENT_TOOL_RESPONSE_BODY_CAP,
 } from '../../shared/agent-tool-protocol'
@@ -42,7 +43,7 @@ export interface AgentTool {
   outputSchema?: unknown
 }
 
-interface ToolsResponse {
+interface ToolsResponse extends Partial<AgentToolDiscovery> {
   ok: true
   app: AgentApp
   tools: AgentTool[]
@@ -127,7 +128,7 @@ function serializeAgentInput(input: unknown): string {
   const body = JSON.stringify({ input })
   if (Buffer.byteLength(body) > AGENT_TOOL_REQUEST_BODY_CAP) {
     throw new Refusal(
-      `Tool request exceeds the ${AGENT_TOOL_REQUEST_BODY_CAP}-byte limit.`,
+      `Serialized tool request is ${Buffer.byteLength(body)} bytes. The ${AGENT_TOOL_REQUEST_BODY_CAP}-byte limit includes JSON escapes and the input envelope.`,
       'input_too_large',
     )
   }
@@ -216,7 +217,24 @@ function parseToolsResponse(value: unknown): ToolsResponse {
   if (!value.tools.every(validTool)) {
     throw new Refusal('The app returned an invalid tool definition.', 'invalid_agent_response')
   }
-  return { ok: true, app: value.app, tools: value.tools }
+  // Legacy Workers have no discovery metadata. Only project known fields
+  // from a remote app, and never invent a capability it did not report.
+  const response: ToolsResponse = { ok: true, app: value.app, tools: value.tools }
+  const { limits, transports } = value
+  const validBytes = (n: unknown): n is number =>
+    typeof n === 'number' && Number.isSafeInteger(n) && n > 0
+  if (isRecord(limits) && validBytes(limits.requestBytes) && validBytes(limits.resultBytes)) {
+    response.limits = { requestBytes: limits.requestBytes, resultBytes: limits.resultBytes }
+  }
+  if (isRecord(transports) && transports.http === true && transports.mcp === true) {
+    response.transports = {
+      http: true,
+      mcp: true,
+      ...(typeof transports.browser === 'boolean' ? { browser: transports.browser } : {}),
+      ...(typeof transports.inApp === 'boolean' ? { inApp: transports.inApp } : {}),
+    }
+  }
+  return response
 }
 
 function parseInvokeResponse(value: unknown): InvokeResponse {
@@ -384,7 +402,7 @@ function httpRefusal(response: { status: number; body: unknown }, tokens: string
     return new Refusal(
       'No agent endpoint answered for this app. Either the app name/id is wrong ' +
         '(`deepspace app list` shows yours), or the app does not register assistant tools — ' +
-        'its worker needs `registerAgent(app, { tools, inApp: false })` deployed.',
+        'check the existing registerAgent call in worker.ts and its local option before adding routes.',
       'agent_endpoint_not_found',
     )
   }
@@ -410,6 +428,9 @@ async function callAgent(
       if (response.status < 200 || response.status >= 300) throw httpRefusal(response, tokens)
       return redactValue(response.body, tokens)
     }
+    // A tool can return 401 from a downstream provider after it writes.
+    // Only discovery is safe to replay.
+    if (init.method !== 'GET') throw httpRefusal(response, tokens)
     // A server 401 can mean the short-lived token expired between minting and
     // verification. Remint and retry once; never fall back to the ordinary
     // platform bearer.
@@ -434,6 +455,20 @@ export async function runAgentTools(args: { app: string; json?: boolean }): Prom
   )
   if (!args.json) {
     console.log(`App: ${body.app.name} (${body.app.id}, ${target.url})`)
+    console.log(`CLI limits: ${MAX_INPUT_BYTES} bytes per request, ${MAX_RESPONSE_BYTES} bytes per HTTP response.`)
+    if (body.transports) {
+      console.log(
+        'Transports: ' +
+          Object.entries(body.transports)
+            .map(([name, enabled]) => `${name} ${enabled ? 'on' : 'off'}`)
+            .join(', '),
+      )
+    }
+    if (body.limits) {
+      console.log(
+        `Worker UTF-8 JSON limits: ${body.limits.requestBytes} bytes per complete request, ${body.limits.resultBytes} bytes per result.`,
+      )
+    }
     if (body.tools.length === 0) console.log('Tools: none')
     else {
       console.log('Tools:')
@@ -446,7 +481,16 @@ export async function runAgentTools(args: { app: string; json?: boolean }): Prom
       }
     }
   }
-  return { data: { app: body.app, url: target.url, tools: body.tools } }
+  return {
+    data: {
+      app: body.app,
+      url: target.url,
+      tools: body.tools,
+      cliLimits: { requestBytes: MAX_INPUT_BYTES, responseBytes: MAX_RESPONSE_BYTES },
+      ...(body.limits && { limits: body.limits }),
+      ...(body.transports && { transports: body.transports }),
+    },
+  }
 }
 
 export async function runAgentInvoke(args: {

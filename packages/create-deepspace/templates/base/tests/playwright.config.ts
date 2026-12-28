@@ -8,7 +8,7 @@ import { chromiumLaunchOptions } from 'deepspace/testing'
  *
  * The test runner owns this server. A busy port is a hard failure so a test
  * can never attach to an unrelated or shutting-down app. To run suites in
- * parallel, give each one a different --port.
+ * parallel, use separate checkouts with different --port values.
  */
 const PORT = Number(process.env.DEEPSPACE_PORT ?? 5173)
 // Use the address the test server binds to. New Chromium releases can apply

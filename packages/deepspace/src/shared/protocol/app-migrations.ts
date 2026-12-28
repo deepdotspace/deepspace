@@ -82,6 +82,9 @@ export const SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID = '2026-12-scaffold-focus-an
 /** The app-owned record-room debug proxy is restricted to local dev/test. */
 export const LOCAL_DEBUG_ROUTES_MIGRATION_ID = '2026-12-local-debug-routes'
 
+/** Discovery metadata and worker entry hints live in app-owned scaffold files. */
+export const AGENT_DISCOVERY_MIGRATION_ID = '2026-12-agent-discovery'
+
 export type AppMigrationIdsValidation =
   | { valid: true; ids: string[] }
   | { valid: false; reason: string }

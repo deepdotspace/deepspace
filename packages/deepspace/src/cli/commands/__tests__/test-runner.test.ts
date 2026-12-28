@@ -18,6 +18,7 @@ import * as appContext from '../../lib/app-context'
 import { Refusal } from '../../lib/command'
 import * as authModule from '../../auth'
 import * as devVarsModule from '../../lib/dev-vars'
+import { claimLocalServer, stopLocalDev } from '../../lib/local-server'
 import { prepareLocalRun } from '../../lib/local-run'
 import * as secrets from '../../lib/secrets'
 import * as installStatusModule from '../../lib/install-status'
@@ -239,6 +240,82 @@ describe('outside an app directory', () => {
 })
 
 describe('Playwright server ownership', () => {
+  it('identifies the dev supervisor before auth even on another port and releases the test claim', async () => {
+    const dir = makeAppWithSpecs([...DEFAULT_SUITE_SPECS])
+    const dev = claimLocalServer(dir, 'dev', 5198)
+    try {
+      const { envelope } = await runDefaultSuite(dir, true, { suite: 'all', port: '5199' })
+      expect(envelope).toMatchObject({
+        ok: false,
+        code: 'local_server_in_use',
+        owner: 'deepspace dev start',
+        pid: process.pid,
+        port: 5198,
+        error: expect.stringContaining('deepspace dev stop'),
+      })
+      expect(authModule.ensureToken).not.toHaveBeenCalled()
+      expect(
+        spawnSyncMock.mock.calls.every(
+          ([command, args]) => command === 'git' && args[0] === 'check-ignore',
+        ),
+      ).toBe(true)
+    } finally {
+      dev[Symbol.dispose]()
+    }
+    const tests = claimLocalServer(dir, 'test', 5199)
+    try {
+      expect(await stopLocalDev(dir)).toEqual({ stopped: false })
+      expect(() => claimLocalServer(dir, 'dev', 5198)).toThrow(/test run/)
+    } finally {
+      tests[Symbol.dispose]()
+    }
+  })
+
+  it('protects dev credentials even when the requested test suite has no server', async () => {
+    const dir = makeAppWithSpecs([])
+    const vars = join(dir, '.dev.vars')
+    writeFileSync(vars, 'OWNER_USER_ID=test\n')
+    using dev = claimLocalServer(dir, 'dev', 5198)
+    const { envelope } = await runDefaultSuite(dir, true, { suite: 'unit', env: 'staging' })
+    expect(envelope).toMatchObject({ code: 'local_server_in_use', port: dev.port })
+    expect(authModule.ensureToken).not.toHaveBeenCalled()
+    expect(devVarsModule.writeDevVars).not.toHaveBeenCalled()
+    expect(readFileSync(vars, 'utf8')).toBe('OWNER_USER_ID=test\n')
+  })
+
+  it('only asks the owning supervisor in this checkout to stop and waits for release', async () => {
+    const dir = makeAppWithSpecs([])
+    const other = join(dir, 'other')
+    const dev = claimLocalServer(dir, 'dev', 5198)
+    const sibling = claimLocalServer(other, 'dev', 5199)
+    const onStop = vi.fn(() => dev[Symbol.dispose]())
+    const otherStop = vi.fn()
+    try {
+      dev.setPort(5200)
+      dev.onStop(onStop)
+      sibling.onStop(otherStop)
+      expect(await stopLocalDev(dir)).toEqual({ stopped: true, pid: process.pid, port: 5200 })
+      expect(onStop).toHaveBeenCalledOnce()
+      expect(otherStop).not.toHaveBeenCalled()
+      expect(await stopLocalDev(dir)).toEqual({ stopped: false })
+    } finally {
+      dev[Symbol.dispose]()
+      sibling[Symbol.dispose]()
+    }
+  })
+
+  it('keeps ownership while Vite survives its supervisor, without signalling the recorded PID', async () => {
+    const dir = makeAppWithSpecs([])
+    using dev = claimLocalServer(dir, 'dev', 5198)
+    const child = 12345678
+    dev.setChild(child)
+    const alive = vi.spyOn(installStatusModule, 'processAlive').mockImplementation((pid) => pid === child)
+    await expect(stopLocalDev(dir)).rejects.toMatchObject({ code: 'dev_stop_pending' })
+    expect(() => claimLocalServer(dir, 'deploy', 0)).toThrow(/Vite/)
+    alive.mockReturnValue(false)
+    expect(await stopLocalDev(dir)).toEqual({ stopped: false })
+  })
+
   it('refuses a busy port before installing or spawning Playwright', async () => {
     const dir = makeAppWithSpecs([...DEFAULT_SUITE_SPECS])
     const lines: string[] = []
@@ -257,7 +334,11 @@ describe('Playwright server ownership', () => {
     await command.run({ args: { json: true, port: '5199' } })
 
     expect(ensurePlaywright).not.toHaveBeenCalled()
-    expect(spawnSyncMock).not.toHaveBeenCalled()
+    expect(
+      spawnSyncMock.mock.calls.every(
+        ([command, args]) => command === 'git' && args[0] === 'check-ignore',
+      ),
+    ).toBe(true)
     expect(JSON.parse(lines.at(-1) ?? '{}')).toMatchObject({
       ok: false,
       code: 'port_in_use',

@@ -66,14 +66,14 @@ function createAccessResolver(options: RegisterAgentOptions, resolveIdentity: ty
     const room = options.room?.(auth.userId, env)
     const membership = await resolveAppMembership(env, auth.userId, request.signal, { room })
     if (!membership) return { ok: false, status: 503 }
-    if (!membership.member) return { ok: false, status: 403 }
+    if (!membership.member) return { ok: false, status: 403, membershipRequired: true }
 
     if (options.authorize) {
       try {
         if (
           !(await options.authorize({ userId: auth.userId, claims: auth.claims, request, env }))
         ) {
-          return { ok: false, status: 403 }
+          return { ok: false, status: 403, membershipRequired: false }
         }
       } catch {
         // The callback failed rather than denied — fail closed but retryable.
@@ -96,6 +96,7 @@ export function registerAgent(app: Hono<AppContext>, options: RegisterAgentOptio
   if (options.local !== false) {
     registerAgentToolRoutes(app, {
       buildTools: options.tools,
+      inApp: options.inApp !== false,
       resolveAccess: createAccessResolver(options, resolveAgentAuth),
       resolveBrowserAccess: createAccessResolver(options, resolveAuth),
     })

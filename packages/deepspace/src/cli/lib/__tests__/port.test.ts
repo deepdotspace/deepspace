@@ -43,6 +43,7 @@ describe('ensurePortFree (DEV-5)', () => {
       const started = Date.now()
       await expect(ensurePortFree(port, '0.0.0.0')).rejects.toMatchObject({
         code: 'port_in_use',
+        action: undefined,
       })
       // A live server never frees itself — the refusal must not burn the
       // shutting-down grace window first.

@@ -171,7 +171,7 @@ function capToolOutputs<TOOLS extends ToolSet>(tools: TOOLS | undefined): TOOLS 
               return capFinalYield(output as AsyncIterable<unknown>)
             }
             return Promise.resolve(output).then((value) =>
-              capToolResultSize(value, DEFAULT_CONTEXT_CONFIG.toolResultCap),
+              capToolResultSize(value, DEFAULT_CONTEXT_CONFIG.toolResultCap, definition.outputSchema ? undefined : name),
             )
           },
         },

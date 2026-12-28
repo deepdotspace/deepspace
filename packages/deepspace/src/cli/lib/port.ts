@@ -13,7 +13,7 @@ export const DEFAULT_PORT = 5173
 
 /**
  * The one busy-port guard for `dev start` and `test run` (DEV-5): refuse a
- * held port with a friendly `deepspace dev kill` / `--port` remedy instead of
+ * held port with a different-port remedy instead of
  * vite's raw --strictPort EADDRINUSE stack. Three states, one answer each:
  * port free → proceed; port held by a live server (HTTP answers) → refuse
  * now, it won't go away on its own; port held but HTTP dead — a previous
@@ -32,21 +32,12 @@ export async function ensurePortFree(port: number, host: string, waitMs = 15_000
       if (!(await isPortListening(port, host))) return
     }
   }
-  // ALWAYS explicit: bare `dev kill` resolves its target through dev's own
-  // precedence (worktree port, the app's last launch.json port, …), which
-  // can name a DIFFERENT port than the one that just refused — the r2 AX
-  // pass looped exactly there: refuse on 5173 → kill targets 5310 →
-  // "portFree: true" about a port nobody asked about → refuse on 5173.
-  const killArgv = ['deepspace', 'dev', 'kill', '--port', String(port)]
+  // An open port alone cannot establish ownership. Never offer an
+  // executable kill action for what may be another project or process.
   throw new Refusal(
-    `Port ${port} is already in use.\n` +
-      `Free it with \`${killArgv.join(' ')}\`, or use another port: \`--port <other>\`.`,
+    `Port ${port} is already in use. Check its owner before stopping it, or choose another --port.`,
     'port_in_use',
-    // The machine action the contract documents for this refusal — the prose
-    // named it while `--json` carried none (2026-08-28 coldstart AX). Not
-    // actionRequired: freeing the port and choosing another port are both
-    // legitimate, so the choice stays the caller's.
-    { extra: { port }, action: { cwd: process.cwd(), argv: killArgv } },
+    { extra: { port } },
   )
 }
 

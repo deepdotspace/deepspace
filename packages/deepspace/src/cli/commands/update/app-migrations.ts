@@ -5,6 +5,7 @@ import { APP_ID_ADOPTION_EDITS, APP_ID_ADOPTION_TOGETHER } from '../../../build/
 import {
   ACTION_ROUTES_BEARER_GUARD_MIGRATION_ID,
   ACTION_TOOLS_DELETE_WHERE_MIGRATION_ID,
+  AGENT_DISCOVERY_MIGRATION_ID,
   AGENT_TOOL_CONTEXT_MIGRATION_ID,
   AI_SDK_7_MIGRATION_ID,
   BUILD_INJECTED_APP_ID_MIGRATION_ID,
@@ -158,6 +159,13 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     files: ['src/server/http-routes.ts or the app-owned debug proxy', 'worker.ts'],
     guidance:
       "In the /api/debug/* proxy, return 404 unless c.env.DEEPSPACE_DEV === 'true'. Keep the existing sign-in and admin checks. Declare DEEPSPACE_DEV?: string in the Worker env type and remove ALLOW_DEBUG_ROUTES if no app code uses it. If the proxy was its only consumer, delete the unused ALLOW_DEBUG_ROUTES secret in each affected config. For deployed data, use `deepspace data sql --write` or `deepspace data export`.",
+  },
+  {
+    id: AGENT_DISCOVERY_MIGRATION_ID,
+    description: 'Optional: report assistant access and scan browser worker dependencies before first use',
+    files: ['src/ai/agent.ts', 'worker.ts', 'vite.config.ts'],
+    guidance:
+      "Keep a single registerAgent call. In src/ai/agent.ts pass inApp: options.inApp !== false to registerAgentToolRoutes. On a missing membership row return membershipRequired: true alongside status: 403. Use false for a policy denial. If you use custom Durable Objects, see PITFALLS.md for opt-in readiness. For browser workers add './src/**/*.worker.ts' and '!./src/server/**/*.worker.ts' to optimizeDeps.entries, adjusting the paths to your client code.",
   },
   {
     id: SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,

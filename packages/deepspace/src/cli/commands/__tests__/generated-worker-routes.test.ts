@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Hono } from 'hono'
+import { bindingReadinessResponse, registerBindingReadiness } from '../../../server/rooms/binding-readiness'
 import { asSchema, tool } from 'ai'
 import type { ToolSet } from 'ai'
 import { importPKCS8, SignJWT } from 'jose'
@@ -51,7 +52,7 @@ interface TestEnv {
 }
 
 type TestContext = { Bindings: TestEnv }
-type RegisterRoutes = (app: Hono<TestContext>) => void
+type RegisterRoutes = <Env extends TestEnv>(app: Hono<{ Bindings: Env }>) => void
 interface TestVerifyResult {
   userId: string
   claims: Record<string, unknown>
@@ -228,6 +229,10 @@ function spaAssetLayer(present: Record<string, [body: string, contentType: strin
 describe('generated worker route owners', () => {
   it('advertises free-form record objects without weakening input validation', async () => {
     const tools = buildGeneratedTools(async () => ({ success: true }))
+    for (const write of [tools.records_create, tools.records_update]) {
+      expect(write.description).toContain('record?')
+      expect(write.description).toContain('truncated: true')
+    }
     const createSchema = asSchema(tools.records_create.inputSchema)
     const querySchema = asSchema(tools.records_query.inputSchema)
 
@@ -403,6 +408,19 @@ describe('generated worker route owners', () => {
       env({ ...bindings, RECORD_ROOMS: ownerRooms }),
     )
     expect(owner.status).toBe(200)
+    expect(await owner.json()).toMatchObject({
+      transports: { http: true, mcp: true, browser: true, inApp: true },
+    })
+    const localOnly = new Hono<TestContext>()
+    registerAgent(localOnly, { tools: () => ({}), inApp: false })
+    const discovery = await localOnly.request(
+      'https://app.test/_deepspace/agent/tools',
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+      bindings,
+    )
+    expect(await discovery.json()).toMatchObject({
+      transports: { http: true, mcp: true, browser: true, inApp: false },
+    })
     expect(ownerRequests).toEqual([])
 
     const missingMember = new Hono<TestContext>()
@@ -428,6 +446,7 @@ describe('generated worker route owners', () => {
       }),
     )
     expect(denied.status).toBe(403)
+    expect(await denied.json()).toMatchObject({ code: 'forbidden', detail: { membershipRequired: true } })
   })
 
   it('answers 503, not 403, when the membership read cannot complete', async () => {
@@ -524,6 +543,7 @@ describe('generated worker route owners', () => {
     expect(website.status).toBe(403)
     expect(agentAtWebsite.status).toBe(401)
     expect(discovery.status).toBe(403)
+    expect(await discovery.clone().text()).not.toMatch(/browser|membershipRequired/)
     expect(invoke.status).toBe(403)
     const browser = await app.request(
       'https://app.test/_deepspace/agent/browser/tools',
@@ -1482,6 +1502,24 @@ describe('generated worker route owners', () => {
     } finally {
       delete templateActions[actionName]
     }
+  })
+
+  it('serves a registered custom object probe ahead of both generated catch-alls', async () => {
+    const release = { DEEPSPACE_RELEASE_OPERATION_ID: 'v1' }
+    const bindings = {
+      ...release, DEEPSPACE_APP_ID: 'app_test',
+      TASKS: {
+        idFromName: () => 'test',
+        get: () => ({ fetch: async () => bindingReadinessResponse(release) }),
+      } as unknown as DurableObjectNamespace,
+    }
+    const app = new Hono<{ Bindings: TestEnv & typeof bindings }>()
+    registerBindingReadiness(app, ['TASKS'])
+    registerPlatformProxyRoutes(app)
+    registerStaticRoutes(app)
+    const res = await app.request('/_deepspace/readiness/TASKS', undefined, bindings)
+    expect(await res.json()).toEqual({ ok: true, appId: 'app_test', binding: 'TASKS', operation: 'v1' })
+    expect((await app.request('/_deepspace/readiness/OTHER', undefined, bindings)).status).toBe(404)
   })
 
   it('rejects unlisted browser proxies and registers the SPA fallback last', async () => {

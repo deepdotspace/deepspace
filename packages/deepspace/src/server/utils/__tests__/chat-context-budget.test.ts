@@ -293,3 +293,19 @@ describe('boundToolResult', () => {
     expect(boundToolResult(blob, 1000)).toEqual({ fits: false, bytes: JSON.stringify(blob).length })
   })
 })
+
+describe('large record write receipts', () => {
+  it('only acknowledges the same saved ID within the byte budget', () => {
+    const record = { recordId: 'one', data: { value: 'x'.repeat(2048) } }
+    const data = { recordId: 'one', record }
+    const saved = { success: true, data }
+    expect(capToolResultSize(saved, 128, 'records_create')).toEqual({
+      success: true, data: { recordId: 'one', truncated: true },
+    })
+    expect(boundToolResult(saved, 8, 'records_create').fits).toBe(false)
+    expect(boundToolResult(saved, 128, 'records_get').fits).toBe(false)
+    expect(boundToolResult({ ...saved, success: false }, 128, 'records_create').fits).toBe(false)
+    const mismatch = { ...saved, data: { ...data, recordId: 'two' } }
+    expect(boundToolResult(mismatch, 128, 'records_update').fits).toBe(false)
+  })
+})

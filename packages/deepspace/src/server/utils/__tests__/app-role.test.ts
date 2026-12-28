@@ -62,6 +62,12 @@ describe('resolveAppMembership', () => {
     expect(names).toEqual([])
   })
 
+  it('reports an unreachable namespace as unverified even if lookup throws', async () => {
+    const { env } = makeEnv({})
+    env.RECORD_ROOMS.get = () => { throw new Error('Worker not found.') }
+    expect(await resolveAppMembership(env, 'u1')).toBeNull()
+  })
+
   it('reports a refused read as unverified, never as "not a member"', async () => {
     const { env } = makeEnv({}, 'Unknown collection: users')
     expect(await resolveAppMembership(env, 'u1')).toBeNull()

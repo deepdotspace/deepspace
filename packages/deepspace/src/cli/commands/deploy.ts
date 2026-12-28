@@ -1,5 +1,7 @@
 /** Build and deploy a DeepSpace app through the platform deploy worker. */
 
+import { claimLocalServer } from '../lib/local-server'
+import { MAX_BINDING_NAME_LENGTH } from '../../server/rooms/binding-manifest'
 import * as p from '@clack/prompts'
 import { progress, withProgress } from '../lib/progress'
 import { defineCommand } from 'citty'
@@ -15,11 +17,11 @@ import type { CliAction } from '../lib/output'
 import { preflightNodeVersion } from '../lib/preflight'
 import { createSpinner } from '../lib/spinner'
 import {
+  stillServingRelease,
   wakeWorker,
+  waitForBinding,
   waitForDataPlane,
   waitForLiveRelease,
-  type DataPlaneWait,
-  type ReleaseWait,
 } from '../lib/edge-propagation'
 import {
   DEFAULT_MAX_TOTAL_DEPLOY_BYTES,
@@ -95,6 +97,10 @@ export default defineCommand({
         'Confirm that a changed wrangler `name` renames this app (its URL moves; data, secrets, and collaborators travel). Without this flag an interactive prompt asks.',
       default: false,
     },
+    'probe-bindings': {
+      type: 'string',
+      description: 'Check up to four comma-separated custom DO bindings registered with registerBindingReadiness after deploy.',
+    },
     'claim-released': {
       type: 'boolean',
       description:
@@ -153,10 +159,12 @@ interface DeployArgs {
   rename?: boolean
   'ignore-stale'?: boolean
   'claim-released'?: boolean
+  'probe-bindings'?: string
 }
 
 async function runDeploy(args: DeployArgs, output: DeployOutput): Promise<void> {
   preflightNodeVersion('deploy')
+  const probeBindings = resolveProbeBindings(args['probe-bindings'])
   const selectorRefusal = blankSelectorRefusal(args)
   if (selectorRefusal) output.die(selectorRefusal.error, selectorRefusal.code)
   const appDir = resolve(args.dir ?? '.')
@@ -170,7 +178,9 @@ async function runDeploy(args: DeployArgs, output: DeployOutput): Promise<void> 
   // must not race two package managers into one node_modules.
   const releaseLock = acquireDeployLock(appDir)
   try {
-    await runLockedDeploy(args, output, appDir, envName)
+    // Deploy refreshes the same .dev.vars and builds with the same Vite config.
+    using checkout = claimLocalServer(appDir, 'deploy', 0)
+    await runLockedDeploy(args, output, checkout.appDir, envName, probeBindings)
   } finally {
     releaseLock()
   }
@@ -181,6 +191,7 @@ async function runLockedDeploy(
   output: DeployOutput,
   appDir: string,
   envName: string | undefined,
+  probeBindings: string[],
 ): Promise<void> {
   if (!output.json) p.intro('Deploying DeepSpace app')
   output.showIntro()
@@ -212,6 +223,11 @@ async function runLockedDeploy(
   const spinner = createSpinner()
   const bundle = await buildDeployBundle({ appDir, appName, appId, envName, output, spinner })
   requireWorkerModulesCapability({ deployUrl: DEPLOY_URL, spinner, output }, capabilities, bundle)
+  const missing = probeBindings.filter((name) => !bundle.doManifest?.some(({ binding }) => binding === name))
+  if (missing.length) {
+    spinner.stop('Deploy failed')
+    output.die(`Undeclared DO bindings in --probe-bindings: ${missing.join(', ')}.`, 'invalid_probe_bindings')
+  }
   const oversized = oversizedAssetRefusal(bundle.assets)
   if (oversized) {
     spinner.stop('Deploy failed')
@@ -253,7 +269,7 @@ async function runLockedDeploy(
     output,
     spinner,
   })
-  await reportRelease({ output, spinner, appDir, appId, appName, bundle, repository, body, renamedFromHost: rename.fromHost })
+  await reportRelease({ probeBindings, output, spinner, appDir, appId, appName, bundle, repository, body, renamedFromHost: rename.fromHost })
 }
 
 /** The app's name for this env, refused unless wrangler.toml already spells it canonically. */
@@ -373,6 +389,7 @@ async function settleRename(
  * platform) can't be checked from here and says so.
  */
 async function reportRelease(release: {
+  probeBindings: string[]
   output: DeployOutput
   spinner: ReturnType<typeof createSpinner>
   appDir: string
@@ -394,19 +411,27 @@ async function reportRelease(release: {
     )
   }
   const started = Date.now()
-  const readiness: { serving: ReleaseWait } & DataPlaneWait = body.url
-    ? await waitForRelease(spinner, body.url, body.releaseStamp, appId, release.bundle)
-    : { serving: 'unverifiable', dataPlane: 'unconfirmed' }
+  const label = body.releaseId ?? 'this release'
+  spinner.message(`Committed ${label}. Checking the edge…`)
+  const timer = setInterval(() => {
+    spinner.message(`Still checking ${label} (${Math.round((Date.now() - started) / 1000)}s)…`)
+  }, 10_000)
+  let readiness
+  try {
+    readiness = await waitForRelease(spinner, body, appId, release.bundle, release.probeBindings)
+  } finally {
+    clearInterval(timer)
+  }
   const { serving, dataPlane } = readiness
   if (serving === 'confirmed') {
-    spinner.stop(`Deployed! (edge${dataPlane === 'confirmed' ? ' + data plane' : ''} confirmed in ${Math.round((Date.now() - started) / 1000)}s)`)
+    spinner.stop(`Deployed! (edge${dataPlane === 'confirmed' ? ' + app record room' : ''} confirmed in ${Math.round((Date.now() - started) / 1000)}s)`)
     // Verified from here; other regions may still be rolling over (lib/edge-propagation.ts).
     progress.success(`Live at: ${body.url}`)
   } else {
     spinner.stop(serving === 'unconfirmed' ? 'Deployed — readiness could not be confirmed from here' : 'Deployed — serving could not be verified from here')
     progress.warn(
-      !body.url
-        ? 'The platform returned no URL for this release, so the CLI cannot check what the edge serves.'
+      !releaseUrl(body.url)
+        ? 'The platform returned no usable URL for this release, so the CLI cannot check what the edge serves.'
         : serving === 'unconfirmed'
           ? 'The CLI could not confirm the new release marker and client assets. The edge may still be ' +
               'rolling out, or this environment may be unable to reach it. Check the live URL before retrying deployment.'
@@ -414,6 +439,21 @@ async function reportRelease(release: {
             'CLI cannot tell which release the edge answers with.',
     )
     if (body.url) progress.info(`URL: ${body.url}`)
+  }
+  for (const check of readiness.bindingReadiness) {
+    const message = `${label} · ${check.binding}: ${check.status}`
+    if (check.status === 'confirmed') progress.info(message)
+    else {
+      const reason = 'reason' in check && check.reason ? ` (${check.reason})` : ''
+      const status = 'httpStatus' in check && check.httpStatus ? ` HTTP ${check.httpStatus}` : ''
+      const hint = 'reason' in check && check.reason === 'route_not_found'
+        ? ' Check registerBindingReadiness before registerPlatformProxyRoutes.'
+        : ''
+      progress.warn(`${message}${reason}${status}. Verify this binding before writing. The release is committed.${hint}`)
+    }
+  }
+  if (readiness.uncheckedBindings.length) {
+    progress.info(`DO bindings without a probe: ${readiness.uncheckedBindings.join(', ')}`)
   }
   await syncPostDeployCommerce(appDir, appId, output.nonInteractive)
   if (!output.json) {
@@ -443,18 +483,68 @@ async function reportRelease(release: {
   })
 }
 
-async function waitForRelease(
+/** Bound the fan-out and refuse typos before publishing any source or release. */
+export function resolveProbeBindings(raw: string | undefined): string[] {
+  if (raw === undefined) return []
+  const names =
+    typeof raw === 'string' ? [...new Set(raw.split(',').map((name) => name.trim()))] : []
+  if (
+    !names.length ||
+    names.length > 4 ||
+    names.some((name) => name.length > MAX_BINDING_NAME_LENGTH || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(name))
+  ) {
+    throw new Refusal(
+      'Pass one to four comma-separated DO binding names from the built Wrangler configuration to --probe-bindings.',
+      'invalid_probe_bindings',
+    )
+  }
+  return names
+}
+
+function releaseUrl(url: string | undefined): url is string {
+  return typeof url === 'string' && /^https?:\/\//i.test(url) && URL.canParse(url)
+}
+
+export async function waitForRelease(
   spinner: ReturnType<typeof createSpinner>,
-  url: string,
-  releaseStamp: string | undefined,
+  body: { url?: string; releaseStamp?: string; releaseOperationId?: string },
   appId: string,
-  bundle: Awaited<ReturnType<typeof buildDeployBundle>>,
-): Promise<{ serving: ReleaseWait } & DataPlaneWait> {
-  spinner.message('Waiting for the edge to serve this release...')
+  bundle: Pick<Awaited<ReturnType<typeof buildDeployBundle>>, 'assets' | 'doManifest'>,
+  probeBindings: string[],
+) {
+  const { url, releaseStamp, releaseOperationId } = body
+  const uncheckedBindings = (bundle.doManifest ?? [])
+    .map(({ binding }) => binding)
+    .filter((name) => name !== 'RECORD_ROOMS' && !probeBindings.includes(name))
+  const unverified = (state: 'unconfirmed' | 'unverifiable') => ({
+      serving: state,
+      dataPlane: 'unconfirmed' as const,
+      uncheckedBindings,
+      bindingReadiness: probeBindings.map((binding) => ({
+        binding,
+        status: 'unverifiable' as const,
+      })),
+  })
+  if (!releaseUrl(url) || !releaseStamp) return unverified('unverifiable')
   const serving = await waitForLiveRelease(url, releaseStamp, 90_000, publicAssetsForReadiness(bundle.assets))
-  if (serving !== 'confirmed') return { serving, dataPlane: 'unconfirmed' }
-  const result = await waitForDataPlane(url, appId, 30_000)
+  if (serving !== 'confirmed') return unverified(serving)
+  spinner.message(
+    `Checking the app record room${probeBindings.length ? ' and ' + probeBindings.join(', ') : ''}…`,
+  )
+  const [result, bindingReadiness] = await Promise.all([
+    waitForDataPlane(url, appId, 30_000),
+    Promise.all(
+      probeBindings.map((binding) => waitForBinding(url, appId, binding, releaseOperationId, 30_000)),
+    ),
+  ])
   await wakeWorker(url)
+  if (!(await stillServingRelease(url, releaseStamp))) {
+    // Do not credit a superseded release. Keep observed failures actionable.
+    return {
+      ...unverified('unconfirmed'),
+      bindingReadiness: bindingReadiness.map((check) => ({ ...check, status: 'unverifiable' as const })),
+    }
+  }
   if (result.dataPlane === 'unverifiable' && [401, 403].includes(result.dataPlaneHttpStatus)) {
     progress.warn(
       `The app refused the public readiness check (HTTP ${result.dataPlaneHttpStatus}). ` +
@@ -462,12 +552,12 @@ async function waitForRelease(
     )
   } else if (result.dataPlane === 'unconfirmed') {
     progress.warn(
-      'The edge serves the new release, but the CLI could not confirm its data plane. ' +
+      'The edge serves the new release, but the CLI could not confirm its app record room. ' +
         'The worker may still be rolling out, or the CLI may be unable to reach it. ' +
         'Open the live app and verify its backend before reporting it ready.',
     )
   }
-  return { serving, ...result }
+  return { serving, ...result, bindingReadiness, uncheckedBindings }
 }
 
 async function syncCommerce(

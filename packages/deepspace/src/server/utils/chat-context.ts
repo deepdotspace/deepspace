@@ -180,6 +180,12 @@ export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength
 }
 
+/** Shared by admission and output trimming so a caller-supplied ID always fits. */
+export function recordWriteReceipt(toolName: string | undefined, recordId: unknown) {
+  if (toolName !== 'records_create' && toolName !== 'records_update') return
+  if (typeof recordId === 'string' && recordId) return { success: true, data: { recordId, truncated: true } }
+}
+
 /**
  * Fit one JSON-serializable tool result under `byteCap`, or report that it
  * cannot fit.
@@ -196,11 +202,22 @@ export function utf8ByteLength(text: string): number {
 export function boundToolResult(
   result: unknown,
   byteCap: number,
+  toolName?: string,
 ): { fits: true; result: unknown } | { fits: false; bytes: number } {
   const bytes = utf8ByteLength(JSON.stringify(result) ?? 'null')
   if (bytes <= byteCap) return { fits: true, result }
 
   if (result && typeof result === 'object') {
+    // The built-in write already committed. Keep its ID even when the
+    // optional readback would overflow. Never synthesize a receipt for
+    // reads, unconfirmed writes or a different record.
+    const receipt = recordWriteReceipt(toolName, getPath(result, ['data', 'recordId']))
+    if (
+      receipt &&
+      getPath(result, ['success']) === true &&
+      getPath(result, ['data', 'record', 'recordId']) === receipt.data.recordId &&
+      utf8ByteLength(JSON.stringify(receipt)) <= byteCap
+    ) return { fits: true, result: receipt }
     const located = locateTrimmableArray(result as ResultObj)
     if (located) {
       const { path, items } = located
@@ -238,7 +255,7 @@ export function boundToolResult(
  * {@link boundToolResult}, falling back to an error with a small preview that
  * tells the model to narrow its query.
  */
-export function capToolResultSize(result: unknown, byteCap: number): unknown {
+export function capToolResultSize(result: unknown, byteCap: number, toolName?: string): unknown {
   let serialized: string | undefined
   try {
     serialized = JSON.stringify(result)
@@ -250,7 +267,7 @@ export function capToolResultSize(result: unknown, byteCap: number): unknown {
   // to do with non-serializable shapes; this function's job is only to
   // cap oversized payloads.
   if (typeof serialized !== 'string') return result
-  const bounded = boundToolResult(result, byteCap)
+  const bounded = boundToolResult(result, byteCap, toolName)
   if (bounded.fits) return bounded.result
 
   return {

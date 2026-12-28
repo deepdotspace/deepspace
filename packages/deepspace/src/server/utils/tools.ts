@@ -23,6 +23,7 @@ export interface ToolSchema {
 }
 
 const RECORD_SHAPE = '{ recordId, data: { ...columns }, createdBy, createdAt, updatedAt }'
+const WRITE_RESULT = `{ recordId, record?: ${RECORD_SHAPE}, truncated?: true } (truncated: true means the write succeeded but the readback was too large)`
 
 /**
  * Discriminated union so callers don't have to guard on `error` being
@@ -149,7 +150,7 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       recordId: { type: 'string', description: 'Custom record ID (auto-generated if omitted)', required: false },
       ifAbsent: { type: 'boolean', description: 'Only create: refuse with code "conflict" when a record with this recordId already exists', required: false },
     },
-    returns: `{ recordId, record: ${RECORD_SHAPE} }`,
+    returns: WRITE_RESULT,
   },
   {
     name: 'records.update',
@@ -161,7 +162,7 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       ifMatch: { type: 'object', description: 'Only update when these fields currently hold these values (compare-and-set); otherwise refuse with code "conflict" and the current values', required: false },
       ifUpdatedAt: { type: 'string', description: 'Only update if the record\'s updatedAt still equals this value (from a previous read); otherwise refuse with code "conflict"', required: false },
     },
-    returns: `{ recordId, record: ${RECORD_SHAPE} }`,
+    returns: WRITE_RESULT,
   },
   {
     name: 'records.delete',

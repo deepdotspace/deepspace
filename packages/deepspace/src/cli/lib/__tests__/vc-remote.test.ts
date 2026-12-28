@@ -1,7 +1,7 @@
 /** Remote URL, environment-only auth, and credential-helper behavior. */
 
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -230,6 +230,57 @@ describe('ensureSpaceRemote against a real repository', () => {
       ).not.toBe(0)
     } finally {
       process.argv[1] = savedEntry
+    }
+  })
+
+  it.each(['core.worktree', 'extensions.worktreeConfig'])(
+    'leaves shared %s and existing helpers alone when setup is unsafe or disabled',
+    (setting) => {
+      const key = 'credential.https://deploy.test.helper'
+      git(['config', '--local', setting, setting === 'core.worktree' ? repo : 'false'])
+      git(['config', '--local', key, 'existing-helper'])
+      const entry = process.argv[1]
+      try {
+        process.argv[1] = join(repo, 'node_modules', 'deepspace', 'dist', 'cli.js')
+        ensureSpaceRemote(repo, 'app_01LOCAL')
+        expect(git(['config', '--local', '--get-all', key])).toBe('existing-helper')
+        expect(git(['config', '--local', '--list'])).not.toMatch(/worktreeconfig=true/i)
+      } finally {
+        process.argv[1] = entry
+      }
+    },
+  )
+
+  it('keeps a symlinked checkout-local CLI out of global config', () => {
+    const link = join(configDir, 'link')
+    symlinkSync(repo, link, 'junction')
+    writeFileSync(join(repo, 'cli.js'), '// fixture')
+    vi.stubEnv('TMPDIR', join(configDir, 'elsewhere'))
+    const entry = process.argv[1]
+    try {
+      process.argv[1] = join(link, 'cli.js')
+      ensureSpaceRemote(repo, 'app_01LOCAL')
+      const key = 'credential.https://deploy.test.helper'
+      expect(runGit(repo, ['config', '--global', '--get', key], { allowFail: true }).status).toBe(1)
+      expect(git(['config', '--worktree', '--get', key])).toContain('git-credential')
+    } finally {
+      process.argv[1] = entry
+    }
+  })
+
+  it('leaves dormant sibling configuration disabled', () => {
+    const sibling = join(configDir, 'sibling')
+    git(['worktree', 'add', '--quiet', '--detach', sibling, 'HEAD'])
+    const gitDir = runGit(sibling, ['rev-parse', '--absolute-git-dir']).stdout.toString().trim()
+    writeFileSync(join(gitDir, 'config.worktree'), '[core]\n  bare = true\n')
+    const entry = process.argv[1]
+    try {
+      process.argv[1] = join(repo, 'node_modules', 'deepspace', 'dist', 'cli.js')
+      ensureSpaceRemote(repo, 'app_01LOCAL')
+      expect(runGit(sibling, ['status', '--porcelain']).status).toBe(0)
+      expect(git(['config', '--local', '--list'])).not.toMatch(/worktreeconfig=true/i)
+    } finally {
+      process.argv[1] = entry
     }
   })
 

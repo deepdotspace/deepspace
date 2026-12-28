@@ -37,6 +37,7 @@
 import { LOCAL_RUN_ARGS, localRunTarget, prepareLocalRun } from '../lib/local-run'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, type Dirent } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
+import { claimLocalServer } from '../lib/local-server'
 import { sync as spawnSync } from 'cross-spawn'
 import { ensureToken, sessionClaims } from '../auth'
 import { appStateDir } from '../lib/app-state'
@@ -269,6 +270,9 @@ export default defineDeepspaceCommand({
       worktree: () => resolveWorktreePort(appDir),
     })
 
+    // Unit runs also refresh the shared .dev.vars before starting Vitest.
+    using server = claimLocalServer(appDir, 'test', files === null ? 0 : port)
+
     // A LIVE concurrent install outranks everything else: it costs stat
     // calls to see, and `not_authenticated` while the scaffolder is visibly
     // installing hid the state it exists to report — and the heal's work is
@@ -281,7 +285,7 @@ export default defineDeepspaceCommand({
     // The runner owns its server (reuseExistingServer: false), so any live
     // listener on the port is refused before auth work; a previous
     // run's server still shutting down gets a bounded grace first.
-    if (files !== null) await ensurePortFree(port, '0.0.0.0')
+    if (files !== null) await ensurePortFree(server.port, '0.0.0.0')
 
     const token = await ensureToken()
     await prepareLocalRun(selection, token, sessionClaims(token).sub, 'test', say)

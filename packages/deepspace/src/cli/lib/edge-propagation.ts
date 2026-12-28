@@ -13,7 +13,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { RELEASE_STAMP_PATH } from '../../shared/app-routing'
+import { BINDING_READINESS_PATH, RELEASE_STAMP_PATH } from '../../shared/app-routing'
 
 export { RELEASE_STAMP_PATH } from '../../shared/app-routing'
 
@@ -145,7 +145,7 @@ export async function waitForDataPlane(
   timeoutMs: number,
 ): Promise<DataPlaneWait> {
   const deadline = Date.now() + timeoutMs
-  const probe = async (attempt: number, remaining: number): Promise<boolean | UnsupportedProbe> => {
+  const probe = async (attempt: number, remaining: number): Promise<boolean | number> => {
     const result = await getOnFreshConnection(
       bustedUrl(`/ws/app:${appId}`, url, attempt),
       Math.min(5_000, remaining),
@@ -153,22 +153,74 @@ export async function waitForDataPlane(
     if (!result) return false
     const { statusCode } = result
     // Only carry the HTTP status back to the user. The body can be a private login page.
-    const unsupported: UnsupportedProbe = { dataPlane: 'unverifiable', dataPlaneHttpStatus: statusCode }
-    if (statusCode >= 400 && statusCode < 500) return unsupported
+    if (statusCode >= 400 && statusCode < 500) return statusCode
     if (statusCode !== 200) return false
     try {
       const health = JSON.parse(result.body)
-      if (health?.room !== 'record') return unsupported
+      if (health?.room !== 'record') return statusCode
       return health.ok === true && health.scopeId === `app:${appId}`
     } catch {
-      return unsupported
+      return statusCode
     }
   }
   // Avoid a burst of requests to apps without a public readiness endpoint.
   const first = await probe(0, timeoutMs)
-  if (typeof first !== 'boolean') return first
-  const result = await agreeingProbes(Math.max(0, deadline - Date.now()), probe, PROBE_CONCURRENCY)
-  return typeof result === 'string' ? { dataPlane: result } : result
+  const result = typeof first === 'number'
+    ? first
+    : await agreeingProbes(Math.max(0, deadline - Date.now()), probe, PROBE_CONCURRENCY)
+  return typeof result === 'number'
+    ? { dataPlane: 'unverifiable', dataPlaneHttpStatus: result }
+    : { dataPlane: result }
+}
+
+/** A matching static asset or record room cannot vouch for another namespace.
+ * Only public status codes leave this probe, never error or login bodies.
+ */
+export async function waitForBinding(
+  url: string,
+  appId: string,
+  binding: string,
+  operation: string | undefined,
+  timeoutMs: number,
+) {
+  if (!operation) return { binding, status: 'unverifiable' as const, reason: 'missing_operation' }
+  let lastFailure: number | undefined
+  const probe = async (attempt: number, remaining: number) => {
+    const response = await getOnFreshConnection(
+      bustedUrl(`${BINDING_READINESS_PATH}/${encodeURIComponent(binding)}`, url, attempt),
+      Math.min(5_000, remaining),
+    )
+    const status = response?.statusCode
+    if (status === 401 || status === 403) return status
+    if (response && status === 200) {
+      try {
+        const health = JSON.parse(response.body)
+        if (
+          health?.ok === true &&
+          health.appId === appId &&
+          health.binding === binding &&
+          health.operation === operation
+        ) return true
+      } catch {
+        // A stale Worker can serve HTML here during rollout.
+      }
+    }
+    if (status !== undefined) lastFailure = status
+    return false
+  }
+  const result = await agreeingProbes(timeoutMs, probe, PROBE_CONCURRENCY)
+  if (typeof result === 'number')
+    return { binding, status: 'unverifiable' as const, reason: 'access_denied', httpStatus: result }
+  if (result === 'confirmed') return { binding, status: result }
+  const reason = lastFailure === 404 ? 'route_not_found'
+    : lastFailure === 200 ? 'unexpected_response'
+    : lastFailure ? 'unavailable' : 'no_agreement'
+  return { binding, status: result, reason, httpStatus: lastFailure }
+}
+
+/** A slow object check can outlive the release it was meant to verify. */
+export function stillServingRelease(url: string, stamp: string): Promise<boolean> {
+  return servesRelease(bustedUrl(RELEASE_STAMP_PATH, url, 0), stamp)
 }
 
 /** Several independent connections must agree. A terminal result stops even
@@ -179,14 +231,14 @@ type Probe<T> = (attempt: number, remaining: number) => Promise<T>
 function agreeingProbes(timeoutMs: number, probe: Probe<boolean>, concurrency?: number): Promise<Agreement>
 function agreeingProbes(
   timeoutMs: number,
-  probe: Probe<boolean | UnsupportedProbe>,
+  probe: Probe<boolean | number>,
   concurrency: number,
-): Promise<Agreement | UnsupportedProbe>
+): Promise<Agreement | number>
 async function agreeingProbes(
   timeoutMs: number,
-  probe: Probe<boolean | UnsupportedProbe>,
+  probe: Probe<boolean | number>,
   concurrency = 1,
-): Promise<Agreement | UnsupportedProbe> {
+): Promise<Agreement | number> {
   const deadline = Date.now() + timeoutMs
   let attempt = 0
   let streak = 0

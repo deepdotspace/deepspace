@@ -8,6 +8,9 @@
  *  asset; the CLI polls it to learn which release an edge is serving. */
 export const RELEASE_STAMP_PATH = '/.well-known/deepspace/release.json'
 
+/** Opt-in, release-specific probes for custom Durable Object namespaces. */
+export const BINDING_READINESS_PATH = '/_deepspace/readiness'
+
 /** Static asset manifest key and size for the dispatcher, even on cache hits
  *  without Content-Length. Never an authorization or identity signal. */
 export const STATIC_MEDIA_HEADER = 'X-DeepSpace-Static-Media'

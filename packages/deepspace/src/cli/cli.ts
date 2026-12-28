@@ -31,7 +31,7 @@ import login from './commands/login'
 import data from './commands/data'
 import agentAccount from './commands/agent-account'
 import logout from './commands/logout'
-import dev from './commands/dev'
+import dev, { stopDev } from './commands/dev'
 import kill from './commands/kill'
 import test from './commands/test'
 import screenshot from './commands/screenshot'
@@ -178,7 +178,7 @@ const app = defineCommand({
 
 const devGroup = defineCommand({
   meta: { name: 'dev', description: 'Local development' },
-  subCommands: { start: rename(dev, 'start'), kill },
+  subCommands: { start: rename(dev, 'start'), stop: stopDev, kill },
 })
 const testGroup = defineCommand({
   meta: { name: 'test', description: 'App tests and test tooling' },

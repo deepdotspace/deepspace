@@ -4,13 +4,13 @@
  * The transfer itself is real Git; push protocol parsing lives in `vc-push.ts`.
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { DEEPSPACE_ENV, PLATFORM_URLS, type DeepSpaceEnvironment } from '../env'
 import { decodeJwtPayload } from '../../shared/jwt'
 import { shQuote } from './cli-format'
-import { runGit } from './git/process'
+import { gitLine, runGit } from './git/process'
 import { declaredAppIds } from './app-identity'
 import { InputError } from './cli-errors'
 
@@ -83,9 +83,13 @@ export function runGitRemote(
 function entryIsTransient(cwd: string): boolean {
   const entry = process.argv[1]
   if (!entry) return true
-  if (/[\\/]_npx[\\/]/.test(entry) || entry.startsWith(tmpdir())) return true
-  const rel = relative(resolve(cwd), resolve(entry))
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  function transient(root: string, file: string): boolean {
+    const rel = relative(root, file)
+    return /[\\/]_npx[\\/]/.test(file) || file.startsWith(tmpdir()) ||
+      (!isAbsolute(rel) && !/^\.\.(?:[\\/]|$)/.test(rel))
+  }
+  // A launcher symlink may be inside the checkout or point into it.
+  return transient(cwd, entry) || transient(realpathSync(cwd), realpathSync(entry))
 }
 
 /** Does an existing pinned helper entry still point at usable files? */
@@ -129,11 +133,36 @@ function installCredentialHelper(cwd: string, url: string): void {
       // an ephemeral Codex/Claude/app-local CLI path there: deleting that
       // checkout would break plain Git in all siblings. Git's worktree config
       // keeps the helper beside the checkout whose executable it references.
-      const enabled = runGit(cwd, ['config', '--local', 'extensions.worktreeConfig', 'true'], {
-        allowFail: true,
-      })
-      if (enabled.status !== 0) return
-      runGit(cwd, ['config', '--local', '--unset-all', key], { allowFail: true })
+      // Enabling the extension makes shared core.bare and core.worktree
+      // apply to *every* linked checkout. Leave layouts requiring migration
+      // (and explicit opt-outs) alone. Wrapped commands already carry auth.
+      // Git reads repository format directly. A conditional include can
+      // mask core.bare for this command while leaving siblings broken.
+      const local = (key: string) =>
+        runGit(cwd, ['config', '--local', '--no-includes', '--type=bool', '--get-all', key], {
+          allowFail: true,
+        })
+      const extension = local('extensions.worktreeConfig')
+      if (extension.status === 1) {
+        const bare = local('core.bare')
+        if (bare.status !== 1 && (bare.status !== 0 || bare.stdout.toString().trim() !== 'false')) return
+        const worktree = runGit(cwd, ['config', '--local', '--no-includes', '--get-all', 'core.worktree'], {
+          allowFail: true,
+        })
+        if (worktree.status !== 1) return
+        // Activating a dormant config.worktree anywhere can silently change
+        // a sibling's Git root, credentials or hooks.
+        const common = resolve(cwd, gitLine(cwd, ['rev-parse', '--git-common-dir']))
+        const siblings = resolve(common, 'worktrees')
+        if (existsSync(resolve(common, 'config.worktree'))) return
+        if (existsSync(siblings) && readdirSync(siblings).some((id) =>
+          existsSync(resolve(siblings, id, 'config.worktree')))) return
+        runGit(cwd, ['config', '--local', 'extensions.worktreeConfig', 'true'])
+      } else if (extension.status !== 0 || extension.stdout.toString().trim() !== 'true') {
+        return
+      }
+      // The empty first value resets inherited helpers in this checkout.
+      // Never delete another checkout's shared helper.
     }
     const current = runGit(cwd, ['config', scope, '--get-all', key], { allowFail: true })
     if (current.status === 0) {

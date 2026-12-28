@@ -132,6 +132,7 @@ describe('assembled templates', () => {
           'registerPlatformProxyRoutes(app)',
           'registerStaticRoutes(app)',
         ]
+        expect(worker.match(/registerAgent\(app,/g)).toHaveLength(1)
         const positions = registrations.map((registration) => worker.indexOf(registration))
         expect(positions.every((position) => position >= 0)).toBe(true)
         expect(positions).toEqual([...positions].sort((left, right) => left - right))
@@ -148,6 +149,8 @@ describe('assembled templates', () => {
         }
 
         const httpRoutes = readFileSync(join(app, 'src/server/http-routes.ts'), 'utf-8')
+        expect(httpRoutes).toContain('export async function resolveAuth(')
+        expect(httpRoutes).toContain('export async function resolveAgentAuth(')
         expect(httpRoutes.indexOf("app.all('/api/auth/sign-out'")).toBeLessThan(
           httpRoutes.indexOf("app.all('/api/auth/*'"),
         )

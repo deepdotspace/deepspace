@@ -6,6 +6,7 @@ import {
   AGENT_TOOL_REQUEST_BODY_CAP,
   AGENT_TOOL_RESPONSE_BODY_CAP,
   registerAgentToolRoutes,
+  registerAgentToolTransports,
   type AgentToolContext,
   type AgentToolAccessResult,
   type AgentToolRouteEnv,
@@ -111,7 +112,10 @@ describe('agent tool routes', () => {
     const response = await app.request('https://app.test/_deepspace/agent/tools', undefined, env)
 
     expect(response.status).toBe(403)
-    expect(((await json(response)) as { code: string }).code).toBe('forbidden')
+    expect(await json(response)).toMatchObject({
+      code: 'forbidden',
+      error: expect.stringContaining('browser'),
+    })
   })
 
   it('passes through a retryable 503 when the access check could not complete', async () => {
@@ -782,9 +786,14 @@ describe('shared agent transports', () => {
       result: { tools: unknown[] }
     }
     expect(mcp.result.tools).toEqual(http.tools)
+    const limits = { requestBytes: AGENT_TOOL_REQUEST_BODY_CAP, resultBytes: DEFAULT_CONTEXT_CONFIG.toolResultCap }
+    expect(http).toMatchObject({ limits, transports: { http: true, mcp: true, browser: false } })
+    expect(mcp.result).toMatchObject({ _meta: { 'deep.space/discovery': { limits } } })
     const md = await app.request(base + '/tools.md', {}, env)
     expect(md.headers.get('Cache-Control')).toBe('no-store')
-    expect(await md.text()).toContain(JSON.stringify(http.tools[0].inputSchema))
+    const markdown = await md.text()
+    expect(markdown).toContain(JSON.stringify(http.tools[0].inputSchema))
+    expect(markdown).toContain(`${limits.requestBytes} bytes per complete request, ${limits.resultBytes} bytes per tool result`)
     const init = await (
       await app.request(base + '/mcp', rpc('initialize', { protocolVersion: '2025-06-18' }), env)
     ).json()
@@ -792,6 +801,20 @@ describe('shared agent transports', () => {
       '2025-06-18',
     )
   })
+  it('advertises transport-specific caps even when the tool set is empty', async () => {
+    const app = new Hono<{ Bindings: object }>()
+    registerAgentToolTransports(app, {
+      basePath: '/custom',
+      describe: () => ({ id: 'example', name: 'Test' }),
+      resolveTools: async () => ({}),
+      requestBodyCap: 8000,
+      resultCap: 4000,
+    })
+    expect(await (await app.request('/custom/tools')).json()).toMatchObject({
+      limits: { requestBytes: 8000, resultBytes: 4000 },
+    })
+  })
+
   it('keeps scalar-input tools on HTTP without invalidating MCP discovery', async () => {
     const { env } = makeEnv()
     const app = makeApp(env, {
@@ -958,6 +981,42 @@ describe('shared agent transports', () => {
       )
     }
   })
+  it.each(['records_create', 'records_update'])('rejects an unreturnable %s ID before execution', async (name) => {
+    const { env } = makeEnv()
+    const write = vi.fn(async () => ({ success: true }))
+    const app = makeApp(env, {
+      buildTools: () => ({ [name]: tool({ inputSchema: z.object({ recordId: z.string() }), execute: write }) }),
+    })
+    const res = await app.request(
+      base + '/tools/' + name,
+      { method: 'POST', body: JSON.stringify({ input: { recordId: '星'.repeat(10_000) } }) },
+      env,
+    )
+    expect(await res.json()).toMatchObject({ ok: false, code: 'invalid_tool_input' })
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it.each(['records_create', 'records_update'])('returns the saved ID when %s readback is too large', async (name) => {
+    const { env } = makeEnv()
+    const recordId = 'generated-1'
+    const record = { recordId, data: { text: '星'.repeat(11_000) } }
+    const write = vi.fn(async () => ({ success: true, data: { recordId, record } }))
+    const app = makeApp(env, {
+      buildTools: () => ({ [name]: tool({ inputSchema: z.object({}), execute: write }) }),
+    })
+    const http = await app.request(
+      base + '/tools/' + name,
+      { method: 'POST', body: JSON.stringify({ input: {} }) },
+      env,
+    )
+    const receipt = { success: true, data: { recordId, truncated: true } }
+    expect(await http.json()).toEqual({ ok: true, result: receipt })
+    expect(write).toHaveBeenCalledOnce()
+    const mcp = await app.request(base + '/mcp', rpc('tools/call', { name }), env)
+    expect(await mcp.json()).toMatchObject({ result: { isError: false, structuredContent: receipt } })
+    expect(write).toHaveBeenCalledTimes(2)
+  })
+
   it('reports a refused SDK tool result as a tool error on every transport', async () => {
     // The built-in record tools return the SDK ToolResult. A refused write
     // used to arrive as `ok: true` over HTTP and `isError: false` over MCP.
@@ -992,7 +1051,7 @@ describe('shared agent transports', () => {
     }
     expect(mcp.result.isError).toBe(false)
     expect(mcp.result.structuredContent).toEqual({ success: true, data: { recordId: 'r1' } })
-    outcomes.push({ success: false, error: 'UPDATE DENIED: role=viewer, collection=items' })
+    outcomes.push({ success: false, code: 'conflict', error: 'Already exists' })
     const denied = (await (
       await app.request(base + '/mcp', rpc('tools/call', { name: 'records_create' }), env)
     ).json()) as {
@@ -1003,6 +1062,7 @@ describe('shared agent transports', () => {
     expect(JSON.parse(denied.result.content[0].text)).toMatchObject({
       ok: false,
       code: 'tool_failed',
+      detail: { toolCode: 'conflict' },
     })
   })
   it('holds a validator-less jsonSchema tool to the schema it publishes', async () => {

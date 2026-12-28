@@ -112,6 +112,8 @@ export interface Env extends DOBindings<typeof __DO_MANIFEST__> {
   APP_NAME: string
   /** Immutable record-scope and platform identity. */
   DEEPSPACE_APP_ID: string
+  /** Deployment identity used by opt-in custom Durable Object readiness checks. */
+  DEEPSPACE_RELEASE_OPERATION_ID?: string
   OWNER_USER_ID: string
   /**
    * Long-lived owner JWT used for developer-billed server calls. User-billed
@@ -148,6 +150,7 @@ registerAgent(app, {
   tools: buildTools,
   inApp: schemas.some((schema) => schema.name === AI_CHATS_SCHEMA.name),
 })
+// Register opt-in custom DO readiness here, before the /_deepspace/* proxy.
 registerPlatformProxyRoutes(app)
 registerStaticRoutes(app)
 

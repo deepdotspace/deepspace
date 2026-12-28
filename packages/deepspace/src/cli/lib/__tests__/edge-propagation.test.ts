@@ -13,6 +13,7 @@ import { createServer, type Server } from 'node:http'
 import { createHash } from 'node:crypto'
 import {
   RELEASE_STAMP_PATH,
+  waitForBinding,
   waitForDataPlane,
   waitForHostReleased,
   waitForLiveRelease,
@@ -258,4 +259,55 @@ it.each([
     dataPlaneHttpStatus: status,
   })
   expect(Date.now() - started).toBeLessThan(1000)
+})
+
+describe('waitForBinding', () => {
+  const health = { ok: true, appId: 'app_x', binding: 'TASKS', operation: 'live' }
+  it('waits through a transient failure and requires independent matching probes', async () => {
+    let requests = 0
+    server = createServer((req, res) => {
+      if (!req.url?.startsWith('/_deepspace/readiness/TASKS?')) return void res.writeHead(404).end()
+      requests++
+      if (requests === 2) return void res.writeHead(503).end()
+      res.end(JSON.stringify(health))
+    })
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+    const { port } = server!.address() as { port: number }
+    expect(await waitForBinding(`http://127.0.0.1:${port}`, 'app_x', 'TASKS', 'live', 10_000)).toEqual({
+      binding: 'TASKS', status: 'confirmed',
+    })
+    expect(requests).toBeGreaterThanOrEqual(15)
+  })
+  it('retains the last HTTP failure across later transport errors', async () => {
+    let requests = 0
+    server = createServer((_req, res) => {
+      if (++requests <= 5) res.writeHead(503).end()
+      else res.destroy()
+    })
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
+    const { port } = server!.address() as { port: number }
+    expect(await waitForBinding(`http://127.0.0.1:${port}`, 'app_x', 'TASKS', 'live', 1200)).toMatchObject({
+      status: 'unconfirmed', reason: 'unavailable', httpStatus: 503,
+    })
+    expect(requests).toBeGreaterThan(5)
+  })
+  it.each([401, 403, 404, 503])('returns bounded diagnostics for HTTP %i', async (httpStatus) => {
+    const edge = await startStatusEdge([httpStatus], 'private login body')
+    const denied = httpStatus === 401 || httpStatus === 403
+    const result = await waitForBinding(edge.url, 'app_x', 'TASKS', 'live', denied ? 5000 : 400)
+    expect(result).toEqual({
+      binding: 'TASKS', httpStatus,
+      status: denied ? 'unverifiable' : 'unconfirmed',
+      reason: denied ? 'access_denied' : httpStatus === 404 ? 'route_not_found' : 'unavailable',
+    })
+  })
+  it.each([{ appId: 'other' }, { operation: 'old' }, { binding: 'OTHER' }, { ok: false }])(
+    'cannot credit a mismatched reply %j',
+    async (override) => {
+      const edge = await startStatusEdge([200], JSON.stringify({ ...health, ...override }))
+      expect(await waitForBinding(edge.url, 'app_x', 'TASKS', 'live', 400)).toMatchObject({
+        status: 'unconfirmed', reason: 'unexpected_response', httpStatus: 200,
+      })
+    },
+  )
 })
