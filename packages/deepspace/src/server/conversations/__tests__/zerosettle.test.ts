@@ -1,0 +1,369 @@
+import { createHmac } from 'node:crypto'
+import { afterEach, expect, it, vi } from 'vitest'
+import {
+  createZeroSettleChannel,
+  configureZeroSettleSender,
+  purchaseZeroSettleLine,
+  quoteZeroSettleLine,
+  reconcileZeroSettlePurchase,
+} from '..'
+
+const line = '+12025550101',
+  recipient = '+12025550102',
+  lineId = 'ln_1234567890abcdef'
+const options = {
+  line,
+  lineId,
+  recipient,
+  token: 'fixture',
+  webhookSecret: 'fixture',
+  webhookUrl: 'https://example.org/events',
+}
+const channel = createZeroSettleChannel(options)
+const assignment = { number: line, id: lineId, group_id: 'lg_1234567890abcdef' }
+const billing = { handle: line, created_at: '2026-01-01', line_id: null, lines: [] }
+const account = {
+  handle: line,
+  lines: [assignment],
+  webhook_url: options.webhookUrl,
+  suspension_status: 'active',
+  optout_events: true,
+  instant_typing: false,
+  typing_events: true,
+}
+const manual = {
+  managed_by: 'api',
+  group_chat_mode: 'disabled',
+  response_time: 'dont_reply',
+  triggers: [],
+}
+const message = {
+  line,
+  line_id: lineId,
+  handle: recipient,
+  id: 12,
+  ts_ms: Date.now(),
+  direction: 'in',
+  text: 'hello 🍏',
+  status: 'received',
+}
+const signed = (value: unknown, append = '') => {
+  const t = Math.floor(Date.now() / 1000)
+  const raw = JSON.stringify(value)
+  const signature = createHmac('sha256', options.webhookSecret)
+    .update(t + '.' + raw)
+    .digest('hex')
+  return new Request(options.webhookUrl, {
+    method: 'POST',
+    headers: { 'x-zerosettle-signature': 't=' + t + ',v1=' + signature },
+    body: raw + append,
+  })
+}
+function mock(...responses: unknown[]) {
+  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => {
+    const response = responses.shift()
+    if (!response) throw Error('Unexpected call')
+    return response instanceof Response ? response : Response.json(response)
+  })
+  vi.stubGlobal('fetch', fetcher)
+  return fetcher
+}
+afterEach(() => vi.unstubAllGlobals())
+it('verifies exact bytes before parsing and caps streamed bodies', async () => {
+  const payload = { event: 'message.received', message }
+  expect(await channel.verify(signed(payload))).toMatchObject({
+    type: 'message',
+    message: { id: 12, text: message.text },
+  })
+  await expect(channel.verify(signed(payload, ' '))).rejects.toMatchObject({ status: 401 })
+  await expect(channel.verify(signed(' '.repeat(131072)))).rejects.toMatchObject({ status: 413 })
+})
+it.each([
+  { handle: line },
+  { chat_id: 'group' },
+  { line_id: null },
+  { line: recipient },
+  { line_id: 'ln_abcdef1234567890' },
+  { kind: 'tapback' },
+  { direction: 'out' },
+  { status: 'sent' },
+  { id: 0 },
+])('ignores non-direct and non-message deliveries %j', async (delta) => {
+  expect(
+    await channel.verify(signed({ event: 'message.received', message: { ...message, ...delta } })),
+  ).toBeNull()
+})
+it('handles account opt-outs, fresh inbound typing, and synthetic events separately', async () => {
+  expect(
+    await channel.verify(signed({ event: 'contact.opted_out', contact: { handle: recipient } })),
+  ).toEqual({ type: 'stop' })
+  const typing = { ...message, state: 'start', ts_ms: Date.now() }
+  expect(await channel.verify(signed({ event: 'typing.started', typing }))).toMatchObject({
+    active: true,
+  })
+  expect(
+    await channel.verify(signed({ event: 'typing.started', typing: { ...typing, ts_ms: 1 } })),
+  ).toBeNull()
+  expect(
+    await channel.verify(signed({ event: 'message.received', test: true, message })),
+  ).toBeNull()
+})
+it('independently checks compact single-line events and refuses reassignment', async () => {
+  const single = createZeroSettleChannel({ ...options, lineId: undefined })
+  const payload = {
+    event: 'message.received',
+    message: { ...message, line_id: undefined, line: undefined },
+  }
+  mock({ ...account, lines: undefined }, account)
+  expect(await single.verify(signed(payload))).toMatchObject({ type: 'message' })
+  await expect(single.verify(signed(payload))).rejects.toThrow()
+})
+it('requires the right group, no hosted automation and a clear account opt-out list', async () => {
+  const calls = mock(
+    account,
+    manual,
+    { opt_outs: [] },
+    account,
+    { ...manual, triggers: [{ enabled: true }] },
+    { opt_outs: [] },
+    account,
+    manual,
+    { opt_outs: [{ handle: recipient }] },
+  )
+  expect(await channel.ready()).toBe('ready')
+  expect(calls.mock.calls[1][0]).toContain('/agent?group=' + assignment.group_id)
+  await expect(channel.ready()).rejects.toThrow()
+  expect(await channel.ready()).toBe('stopped')
+})
+it('checks every history record and pins the assigned line on read, send and presence', async () => {
+  const calls = mock(
+    { messages: [message], next_after_id: 12 },
+    { ok: true, status: 'message_sent', id: 14 },
+    { ok: true },
+    { messages: [{ ...message, line: recipient }], next_after_id: 12 },
+  )
+  expect((await channel.history(1)).through).toBe(12)
+  expect(calls.mock.calls[0][0]).toContain('handle=%2B12025550102&line_id=' + lineId)
+  expect(await channel.send('Hello')).toEqual({ status: 'accepted', id: 14 })
+  await channel.typing!(true)
+  for (const [, init] of calls.mock.calls.slice(1))
+    expect(JSON.parse(String(init.body))).toMatchObject({ to: recipient, line_id: lineId })
+  await expect(channel.history(1)).rejects.toThrow()
+})
+it('rejects redirects and never calls a fallback endpoint', async () => {
+  const calls = mock(
+    new Response(null, { status: 307, headers: { location: 'https://example.org' } }),
+  )
+  await expect(channel.send('test')).rejects.toThrow()
+  expect(calls.mock.calls[0][1].redirect).toBe('manual')
+  expect(calls).toHaveBeenCalledTimes(1)
+})
+it('distinguishes handoff, delivery, read, unrelated receipt and a recorded failure', async () => {
+  const delivered = { id: 3, status: 'delivered', delivered_at_ms: Date.now() }
+  mock(
+    ...[
+      { ...delivered, source: 'handoff' },
+      delivered,
+      { ...delivered, read_at_ms: Date.now() },
+      { ...delivered, id: 5 },
+      { id: 3, status: 'failed' },
+    ].map((record) => ({ messages: [record] })),
+  )
+  for (const status of ['handoff', 'delivered', 'read', 'unconfirmed', 'failed']) {
+    const receipt = await channel.receipt(3)
+    expect(typeof receipt === 'object' ? receipt.status : receipt).toBe(status)
+  }
+})
+it('rejects a changed quote before purchase and scopes configuration to a singleton group', async () => {
+  const quote = {
+    plan: 'fixture',
+    count: 1 as const,
+    today_cents: 100,
+    monthly_cents: 100,
+    billing_cycle: 'per_line',
+    available: true,
+    renews_at: '2027-01-01',
+  }
+  const calls = mock(
+    billing,
+    quote,
+    billing,
+    { ...quote, today_cents: 101 },
+    billing,
+    quote,
+    { ok: true, lines: [assignment] },
+    account,
+    manual,
+    { ...account, lines: [assignment, assignment] },
+  )
+  const approved = await quoteZeroSettleLine(options.token)
+  await expect(purchaseZeroSettleLine(options.token, approved, 'once')).rejects.toThrow()
+  expect(calls).toHaveBeenCalledTimes(4)
+  await purchaseZeroSettleLine(options.token, approved, 'once')
+  expect(calls.mock.calls[6][1].headers).toMatchObject({ 'Idempotency-Key': 'once' })
+  await configureZeroSettleSender(options.token, assignment)
+  expect(calls.mock.calls[8][0]).toContain('/agent?group=' + assignment.group_id)
+  await expect(configureZeroSettleSender(options.token, assignment)).rejects.toThrow()
+})
+
+it('does not wait for a compact line lookup on signed STOP', async () => {
+  const single = createZeroSettleChannel({ ...options, lineId: undefined })
+  const calls = mock()
+  expect(
+    await single.verify(
+      signed({
+        event: 'message.received',
+        message: { ...message, line: undefined, line_id: undefined, text: 'STOP' },
+      }),
+    ),
+  ).toEqual({ type: 'stop' })
+  expect(calls).not.toHaveBeenCalled()
+})
+it('distinguishes definite refusals, uncertain sends, and contradictory delivery evidence', async () => {
+  const failure = (status: number, code: string) => Response.json({ error: { code } }, { status })
+  mock(
+    failure(403, 'awaiting_reply'),
+    failure(429, 'new_contact_limit'),
+    failure(503, 'phone_timeout'),
+    { messages: [{ id: 1, status: 'failed', delivered_at_ms: 1 }] },
+    { messages: [{ id: 1, status: 'delivered_as_junk' }] },
+  )
+  expect(await channel.send('hello')).toEqual({ status: 'refused', awaitingReply: true })
+  expect(await channel.send('hello')).toEqual({ status: 'refused', awaitingReply: false })
+  await expect(channel.send('hello')).rejects.toThrow()
+  expect(await channel.receipt(1)).not.toBe('failed')
+  expect(await channel.receipt(1)).not.toBe('failed')
+})
+it('handles pending quotes, per-line renewal estimates and pending card actions without a second charge', async () => {
+  const q = {
+    account: billing,
+    plan: 'fixture',
+    count: 1 as const,
+    today_cents: 100,
+    monthly_cents: 100,
+    billing_cycle: 'per_line',
+    available: true,
+    renews_at: '2027-01-01',
+  }
+  const calls = mock(
+    billing,
+    { ...q, renews_at: '2027-01-02' },
+    Response.json({ ok: false, action_url: 'https://example.org' }, { status: 202 }),
+    billing,
+    { pending: true, action_url: null },
+  )
+  expect(await purchaseZeroSettleLine(options.token, q, 'once')).toEqual({
+    pending: true,
+    action_url: 'https://example.org',
+  })
+  expect(await purchaseZeroSettleLine(options.token, q, 'once')).toEqual({
+    pending: true,
+    action_url: null,
+  })
+  expect(calls).toHaveBeenCalledTimes(5)
+})
+it('ignores nested provider probes even on STOP and recognizes manual sender activity', async () => {
+  expect(
+    await channel.verify(
+      signed({ event: 'message.received', message: { ...message, text: 'STOP', test: true } }),
+    ),
+  ).toBeNull()
+  expect(await channel.verify(signed({ event: 'message.received', message }))).toMatchObject({
+    message: { service: 'iMessage' },
+  })
+  expect(
+    await channel.verify(
+      signed({ event: 'message.sent', message: { ...message, direction: 'out', status: 'sent' } }),
+    ),
+  ).toMatchObject({ type: 'outbound' })
+  mock({ messages: [{ ...message, test: true }], next_after_id: 12 })
+  expect((await channel.history(0)).messages).toEqual([])
+})
+
+it('holds HTTP timeouts even with a failed record and never treats junk as retry proof', async () => {
+  mock(
+    Response.json(
+      { error: { code: 'phone_timeout' }, record: { id: 1, status: 'failed' } },
+      { status: 503 },
+    ),
+    { messages: [{ id: 1, status: 'delivered_as_junk' }] },
+  )
+  await expect(channel.send('Hi')).rejects.toThrow()
+  expect(await channel.receipt(1)).toBe('junk')
+})
+it('accepts scoped native read updates, preserving delivery time and in-place SMS fallback', async () => {
+  const t = Date.now() - 1000
+  const previous = { ...message, direction: 'out', status: 'sent', ts_ms: t }
+  const calls = mock(
+    {
+      messages: [
+        { id: 12, status: 'unconfirmed' },
+        { id: 13, status: 'delivered', delivered_at_ms: t + 2, read_at_ms: t + 7 },
+      ],
+    },
+    { messages: [{ ...previous, service: 'SMS' }], next_after_id: 12 },
+  )
+  const m = {
+    ...previous,
+    at: t,
+    direction: 'out' as const,
+    status: 'sent' as const,
+    delivery: 'failed' as const,
+  }
+  const result = await channel.receipts!([m, { ...m, id: 13 }])
+  expect(calls.mock.calls[0][0]).toContain('ids=12,13')
+  expect(result.get(12)).toEqual({ status: 'unconfirmed', service: 'SMS' })
+  expect(result.get(13)).toEqual({ status: 'read', at: t + 2 })
+  expect(
+    await channel.verify(
+      signed({ event: 'message.read', message: { ...previous, read_at_ms: t + 7 } }),
+    ),
+  ).toMatchObject({ type: 'outbound', message: { delivery: 'read', confirmedAt: t + 7 } })
+})
+it('scopes charges to the quoted account and reconciles activation without another POST', async () => {
+  const terms = {
+    plan: 'fixture',
+    count: 1,
+    today_cents: 100,
+    monthly_cents: 100,
+    billing_cycle: 'per_line',
+    available: true,
+    renews_at: '2027-01-01',
+  }
+  const other = { ...billing, handle: recipient }
+  const newLine = { ...assignment, number: recipient }
+  const calls = mock(billing, terms, other, terms, { ...billing, lines: [assignment, newLine] })
+  const approved = await quoteZeroSettleLine('A')
+  if ('pending' in approved) throw Error()
+  await expect(purchaseZeroSettleLine('B', approved, 'one')).rejects.toThrow()
+  expect(await reconcileZeroSettlePurchase('A', approved)).toEqual([newLine])
+  expect(calls.mock.calls.every(([, request]) => request.method === 'GET')).toBe(true)
+})
+it('does not import retired assignment opt-outs, but observes a current sibling STOP', async () => {
+  const sibling = { ...assignment, id: 'ln_aaaaaaaaaaaaaaaa' }
+  const event = { event: 'contact.opted_out', contact: { handle: recipient, line_id: sibling.id } }
+  mock(account, { opt_outs: [] }, { ...account, lines: [assignment, sibling] })
+  expect(await channel.verify(signed(event))).toBeNull()
+  expect(await channel.verify(signed(event))).toEqual({ type: 'stop' })
+})
+
+it('allows explicit poll-only operation without a public listener and refuses an existing callback', async () => {
+  const poll = createZeroSettleChannel({
+    line,
+    lineId,
+    recipient,
+    token: 'fixture',
+    pollingOnly: true,
+  })
+  mock(
+    { ...account, webhook_url: null, optout_events: false, typing_events: false },
+    manual,
+    { opt_outs: [] },
+    account,
+  )
+  expect(await poll.ready()).toBe('ready')
+  await expect(poll.verify(signed({ event: 'message.received', message }))).rejects.toMatchObject({
+    status: 405,
+  })
+  await expect(poll.ready()).rejects.toThrow()
+})

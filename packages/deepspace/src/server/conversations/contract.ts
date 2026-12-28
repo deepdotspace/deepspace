@@ -1,0 +1,153 @@
+import { z } from 'zod'
+
+export interface ConversationMessage {
+  /** Stable, monotonically increasing provider row ID. May arrive out of order. */
+  id: number
+  at: number
+  direction: 'in' | 'out'
+  text: string
+  service?: string
+  status: 'received' | 'sent' | 'failed'
+  /** No text equivalent. Requires a human or a channel-specific media adapter. */
+  unsupported?: boolean
+  /** Positive proof that a failed send had no fallback or device handoff. */
+  noHandoff?: boolean
+  delivery?: ConversationReceipt | 'accepted'
+  confirmedAt?: number
+}
+
+export type ConversationEvent =
+  | { type: 'message'; message: ConversationMessage }
+  | { type: 'typing'; active: boolean; at: number }
+  | { type: 'stop' }
+  | { type: 'outbound'; message: ConversationMessage }
+
+export type SendResult =
+  | { status: 'accepted'; id: number }
+  | { status: 'failed'; id: number; transient: boolean }
+  | { status: 'stopped' }
+  | { status: 'refused'; awaitingReply: boolean }
+
+export type ConversationReceipt =
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'unconfirmed'
+  | 'handoff'
+  | 'junk'
+export type ConversationDelivery =
+  | ConversationReceipt
+  | { status: 'read' | 'delivered'; at: number }
+  | { status: 'unconfirmed'; service: 'SMS' }
+
+/** One immutable sender/recipient pair. Only authenticated direct events may enter the inbox. */
+export interface ConversationChannel {
+  readonly identity: string
+  readonly recipient: string
+  verify(request: Request): Promise<ConversationEvent | null>
+  /** Fail closed on revocation, ownership changes or competing automation. */
+  ready(): Promise<'ready' | 'stopped'>
+  /** Ascending, scoped rows. Only a complete history page can authorize dispatch. */
+  history(
+    after: number,
+  ): Promise<{ messages: ConversationMessage[]; through: number; more: boolean }>
+  send(text: string): Promise<SendResult>
+  receipt(id: number): Promise<ConversationDelivery>
+  /** Poll recent outgoing rows together, including late receipts and in-place fallback. */
+  receipts?(
+    rows: readonly ConversationMessage[],
+  ): Promise<ReadonlyMap<number, ConversationDelivery>>
+  typing?(active: boolean): Promise<void>
+}
+
+export class ConversationWebhookError extends Error {
+  constructor(readonly status: 400 | 401 | 405 | 413) {
+    super('Invalid conversation webhook')
+  }
+}
+
+export const evidenceSchema = z.object({
+  objective: z.string().min(1).max(80),
+  status: z.enum(['open', 'in_progress', 'done']),
+  messageId: z.number().int().positive(),
+  quote: z.string().trim().min(1).max(500),
+})
+export const planSchema = z.object({
+  changes: z.array(evidenceSchema).max(32),
+  reply: z.string().trim().min(1).max(1600).nullable(),
+  handoff: z.boolean(),
+})
+export type ConversationPlan = z.infer<typeof planSchema>
+export interface ConversationObjective {
+  id: string
+  description: string
+}
+export type ConversationEvidence = {
+  status: 'open' | 'in_progress' | 'done'
+  at: number
+  quote: string
+  source: 'owner' | 'recipient'
+  messageId?: number
+}
+export interface ConversationTurn {
+  name: string
+  reason: 'daily' | 'reply'
+  now: number
+  objectives: readonly ConversationObjective[]
+  evidence: Record<string, ConversationEvidence>
+  messages: readonly ConversationMessage[]
+  /** Only these new inbound records can change objective state. */
+  pending: readonly number[]
+}
+export type ConversationPlanner = (
+  turn: ConversationTurn,
+  signal: AbortSignal,
+) => Promise<ConversationPlan>
+
+export interface ConversationOptions {
+  name: string
+  channel: ConversationChannel
+  plan: ConversationPlanner
+  /** Use a durable consent record. Revocation must also call pause(). */
+  consent: { since: number; until?: number } | null
+  /** Defaults to exact, one-use owner approval. Automatic mode must be explicit. */
+  mode?: 'review' | 'automatic'
+  objectives?: readonly ConversationObjective[]
+  daily?: { timeZone: string; hour: number; minute?: number; windowMinutes?: number }
+  maxTurnsPerDay?: number
+}
+
+export interface ConversationDraft {
+  id: string
+  recipient: string
+  text: string
+  reason: ConversationTurn['reason']
+  createdAt: number
+  expiresAt: number
+  approved: boolean
+}
+
+export interface ConversationStatus {
+  paused: boolean
+  stopped: boolean
+  evidence: Record<string, ConversationEvidence>
+  draft?: ConversationDraft
+  /** Operator may close a held attempt without replaying it. */
+  held?: { id: string; at: number }
+  lastDelivery?: { status: ConversationReceipt | 'accepted' | 'uncertain'; id?: number; at: number }
+  dailyArmed: boolean
+  pending: number[]
+  messages: ConversationMessage[]
+  issue?:
+    | 'model'
+    | 'provider'
+    | 'limit'
+    | 'handoff'
+    | 'unsupported'
+    | 'intervention'
+    | 'uncertain'
+    | 'failed'
+    | 'expired'
+    | 'clock'
+    | 'refused'
+}

@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.49.0
+
+### Minor Changes
+
+- Add durable two-way conversation agents to `deepspace/worker` with a ZeroSettle adapter, a DeepSpace tool-loop planner, evidence-based daily checks, and per-message review controls.
+
 ## 0.48.1
 
 ### Patch Changes

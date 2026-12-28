@@ -1,0 +1,749 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import {
+  ConversationAgent,
+  type ConversationChannel,
+  type ConversationEvent,
+  type ConversationMessage,
+  type ConversationOptions,
+  type ConversationPlan,
+  type ConversationTurn,
+  type ConversationSendResult,
+} from '..'
+
+const start = Date.parse('2026-11-01T05:15:00Z')
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.setSystemTime(start)
+})
+afterEach(() => vi.useRealTimers())
+
+// Roll back thrown transactions, clone on both boundaries, and serialize only local I/O.
+function memory() {
+  let value: unknown
+  let alarm: number | null = null
+  let last = Promise.resolve()
+  const storage = {
+    get: async () => structuredClone(value),
+    transaction<T>(fn: (tx: unknown) => Promise<T>) {
+      const run = last.then(async () => {
+        let saved = value,
+          wake = alarm
+        const result = await fn({
+          get: async () => structuredClone(value),
+          put: async (_k: string, data: unknown) => {
+            saved = structuredClone(data)
+          },
+          getAlarm: async () => alarm,
+          setAlarm: async (ms: number) => {
+            wake = ms
+          },
+        })
+        value = saved
+        alarm = wake
+        return result
+      })
+      last = run.then(
+        () => {},
+        () => {},
+      )
+      return run
+    },
+  } as unknown as DurableObjectStorage
+  return { storage, wake: () => alarm }
+}
+
+const advance = (ms: number) => vi.setSystemTime(Date.now() + ms)
+function inbound(id: number, text = 'Hello', service = 'iMessage'): ConversationMessage {
+  return { direction: 'in', id, at: Date.now(), status: 'received', text, service }
+}
+function sent(id: number, text: string): ConversationMessage {
+  return { direction: 'out', id, text, at: Date.now(), status: 'sent' }
+}
+const reply: ConversationPlan = { changes: [], reply: 'What changed?', handoff: false }
+
+function fixture(overrides: Partial<ConversationOptions> = {}) {
+  const { storage, wake } = memory()
+  const rows: ConversationMessage[] = []
+  const send = vi.fn(async (text: string): Promise<ConversationSendResult> => {
+    const id = 100 + rows.length
+    rows.push(sent(id, text))
+    return { status: 'accepted', id }
+  })
+  const channel: ConversationChannel = {
+    identity: 'route',
+    recipient: 'peer',
+    ready: async () => 'ready',
+    send,
+    verify: async (request) => (await request.json()) as ConversationEvent,
+    typing: vi.fn(async () => {}),
+    receipt: async () => 'handoff',
+    history: async (after) => {
+      const messages = rows.filter((r) => r.id > after)
+      return { messages, through: messages.at(-1)?.id ?? after, more: false }
+    },
+  }
+  const plan = vi.fn(async (_turn: ConversationTurn) => reply)
+  const options: ConversationOptions = {
+    name: 'Alex',
+    channel,
+    plan,
+    consent: { since: start - 5000 },
+    objectives: [{ id: 'a', description: 'Parcel arrived' }],
+    mode: 'automatic',
+    ...overrides,
+  }
+  const reboot = () => new ConversationAgent(storage, options)
+  const agent = reboot()
+  const event = async (e: ConversationEvent) => {
+    const response = await agent.webhook(
+      new Request('https://example.org', { method: 'POST', body: JSON.stringify(e) }),
+    )
+    expect(response.status).toBe(204)
+  }
+  const say = (id: number, text?: string, service?: string) =>
+    event({ type: 'message', message: inbound(id, text, service) })
+  let started = false
+  async function tick(after = 0) {
+    if (!started && options.daily && options.consent) {
+      await agent.start()
+      started = true
+    }
+    advance(after)
+    await agent.tick()
+  }
+  return { agent, channel, tick, plan, send, rows, event, say, wake, reboot, options }
+}
+const daily = { timeZone: 'America/New_York', hour: 1, minute: 10 }
+
+it('commits the inbox and wake-up before ACK, batches shuffled rows and survives restart', async () => {
+  const f = fixture()
+  await Promise.all([f.say(3), f.say(1), f.say(2), f.say(2)])
+  expect(f.wake()).toBe(start + 100)
+  await f.tick(7999)
+  expect(f.plan).not.toHaveBeenCalled()
+  advance(1)
+  await Promise.all([f.agent.tick(), f.reboot().tick()])
+  expect(f.plan).toHaveBeenCalledTimes(1)
+  expect(f.plan.mock.calls[0][0].messages.map((m) => m.id)).toEqual([1, 2, 3])
+  await f.say(1)
+  await f.tick(4000)
+  expect(f.send).toHaveBeenCalledTimes(1)
+  await f.tick()
+  expect((await f.agent.status()).lastDelivery?.status).toBe('handoff')
+  f.channel.receipt = async () => 'read'
+  await f.tick()
+  expect((await f.agent.status()).lastDelivery?.status).toBe('read')
+})
+
+it('observes the local window once across a repeated hour, restart and overlapping alarms', async () => {
+  const f = fixture({ daily })
+  await f.agent.start()
+  expect(f.wake()).toBe(start + 1)
+  await Promise.all([f.agent.tick(), f.reboot().tick()])
+  await f.tick(3600000)
+  expect(f.send).toHaveBeenCalledTimes(1)
+  await f.tick(86400000)
+  expect(f.send).toHaveBeenCalledTimes(2)
+})
+
+it('requires exact approval, rechecks history and forgets a superseded draft', async () => {
+  const f = fixture({ daily, mode: undefined })
+  await f.tick()
+  const d = (await f.agent.status()).draft!
+  expect(f.send).not.toHaveBeenCalled()
+  await expect(f.agent.approve(d.id, 'other', d.text)).rejects.toThrow()
+  await expect(f.agent.approve(d.id, d.recipient, 'changed')).rejects.toThrow()
+  await f.agent.approve(d.id, d.recipient, d.text)
+  await expect(f.agent.approve(d.id, d.recipient, d.text)).rejects.toThrow()
+  f.rows.push(inbound(1))
+  await f.tick(1)
+  expect((await f.agent.status()).draft).toBeUndefined()
+  await f.tick(8000)
+  const updated = (await f.agent.status()).draft!
+  expect(updated.approved).toBe(false)
+  await f.agent.approve(updated.id, updated.recipient, updated.text)
+  await f.tick()
+  await f.tick(4000)
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(updated.text)
+})
+
+it('refuses an expired approval or cross-conversation storage reuse', async () => {
+  const f = fixture({ daily, mode: 'review' })
+  await f.tick()
+  const d = (await f.agent.status()).draft!
+  advance(3600000)
+  await expect(f.agent.approve(d.id, d.recipient, d.text)).rejects.toThrow()
+  f.options.channel = { ...f.channel, identity: 'other' }
+  await expect(f.reboot().status()).rejects.toThrow()
+})
+
+it.each(['STOP', 'Please stop. Thanks', 'Wrong number, sorry', 'do not text me', 'opt-out'])(
+  'honors %s even while composing',
+  async (text) => {
+    const f = fixture()
+    await f.say(1)
+    await f.tick(8000)
+    expect(f.channel.typing).toHaveBeenCalledWith(true)
+    await f.say(2, text)
+    expect(f.channel.typing).toHaveBeenLastCalledWith(false)
+    await f.say(3, 'START')
+    await f.tick(12000)
+    await expect(f.agent.resume()).rejects.toThrow()
+    expect((await f.agent.status()).stopped).toBe(true)
+    expect(f.send).not.toHaveBeenCalled()
+  },
+)
+
+it('yields to typing, ignores stale starts, times out a missing stop and keeps a prepared reply', async () => {
+  const f = fixture()
+  await f.say(1)
+  await f.tick(8000)
+  await f.event({ type: 'typing', active: true, at: Date.now() })
+  await f.tick(55000)
+  expect(f.send).not.toHaveBeenCalled()
+  await f.event({ type: 'typing', active: true, at: start })
+  await f.tick(5100)
+  expect(f.send).toHaveBeenCalledTimes(1)
+  expect(f.plan).toHaveBeenCalledTimes(1)
+})
+
+it('never shows iMessage dots on SMS, and a correction during composition wins', async () => {
+  const f = fixture()
+  await f.say(1, 'yes', 'SMS')
+  await f.tick(8000)
+  expect(f.channel.typing).not.toHaveBeenCalled()
+  await f.say(2, 'actually no', 'SMS')
+  await f.tick(4000)
+  expect(f.send).not.toHaveBeenCalled()
+  await f.tick(4000)
+  expect(f.plan.mock.calls.at(-1)![0].messages.at(-1)?.text).toBe('actually no')
+})
+
+it('discards a superseded generation and rejects STOP inside final line check', async () => {
+  const f = fixture()
+  f.plan.mockImplementationOnce(async () => {
+    await f.say(2, 'correction')
+    return reply
+  })
+  await f.say(1)
+  await f.tick(8000)
+  expect((await f.agent.status()).draft).toBeUndefined()
+  await f.tick(8000)
+  let checks = 0
+  f.channel.ready = async () => {
+    if (++checks === 2) await f.event({ type: 'stop' })
+    return 'ready'
+  }
+  await f.tick(4000)
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it('records quoted inbound progress and a later correction, without chasing completed items', async () => {
+  const f = fixture({ daily })
+  f.plan.mockResolvedValueOnce({
+    changes: [{ objective: 'a', quote: 'arrived', messageId: 1, status: 'done' }],
+    reply: null,
+    handoff: false,
+  })
+  await f.say(1, 'it arrived')
+  await f.tick(8000)
+  expect((await f.agent.status()).evidence.a.status).toBe('done')
+  await f.tick(25 * 3600000)
+  expect(f.plan).toHaveBeenCalledTimes(1)
+  f.plan.mockResolvedValueOnce({
+    changes: [{ objective: 'a', quote: 'wrong parcel', messageId: 2, status: 'open' }],
+    reply: null,
+    handoff: false,
+  })
+  await f.say(2, 'wrong parcel')
+  await f.tick(8000)
+  expect((await f.agent.status()).evidence.a.status).toBe('open')
+})
+
+it('never uses an invented quote or unknown task, or sends a fallback after two failures', async () => {
+  const f = fixture()
+  f.plan.mockResolvedValue({
+    changes: [{ objective: 'a', quote: 'arrived', messageId: 1, status: 'done' }],
+    reply: 'Thanks',
+    handoff: false,
+  })
+  await f.say(1)
+  await f.tick(8000)
+  await f.tick(10000)
+  await f.tick(10000)
+  expect(f.plan).toHaveBeenCalledTimes(2)
+  expect((await f.agent.status()).evidence).toEqual({})
+  expect(f.send).not.toHaveBeenCalled()
+  f.plan.mockResolvedValue(reply)
+  await f.say(2)
+  await f.tick(8000)
+  expect(f.plan).toHaveBeenCalledTimes(3)
+})
+
+it('keeps crossed messages when the send has a higher ID and the webhook is missing', async () => {
+  const f = fixture({ daily })
+  f.send.mockImplementationOnce(async (text) => {
+    f.rows.push(inbound(2), sent(3, text))
+    return { status: 'accepted', id: 3 }
+  })
+  await f.tick()
+  await f.tick(10)
+  await f.say(2)
+  await f.tick(8000)
+  expect(f.plan.mock.calls[1][0].pending).toEqual([2])
+  expect(f.plan.mock.calls[1][0].messages.map((m) => m.id)).toEqual([2, 3])
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it('does not replay a timeout after restart and recovers only a matching reserved send', async () => {
+  const f = fixture({ daily })
+  f.send.mockRejectedValueOnce(Error('timeout'))
+  await f.tick()
+  await f.reboot().tick()
+  expect((await f.agent.status()).issue).toBe('uncertain')
+  f.rows.push(sent(9, reply.reply!))
+  await f.tick(1000)
+  expect((await f.agent.status()).lastDelivery).toMatchObject({ id: 9, status: 'handoff' })
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it.each([true, false])(
+  'at most one proven transient reply retry, no fallback replay (proof %s)',
+  async (proof) => {
+    const f = fixture()
+    f.channel.receipt = async () => (proof ? 'failed' : 'handoff')
+    f.send.mockImplementation(async (text) => {
+      const id = 10 + f.rows.length
+      f.rows.push({ ...sent(id, text), status: 'failed', noHandoff: true })
+      return { status: 'failed', id, transient: true }
+    })
+    await f.say(1)
+    await f.tick(8000)
+    await f.tick(4000)
+    await f.tick(2000)
+    await f.tick(2000)
+    expect(f.send).toHaveBeenCalledTimes(proof ? 2 : 1)
+    expect(f.plan).toHaveBeenCalledTimes(1)
+    expect((await f.agent.status()).lastDelivery?.status).toBe('failed')
+  },
+)
+
+it('blocks unconsented, expired and paused sessions, and defers to a human outbound', async () => {
+  for (const consent of [null, { since: start - 5000, until: start }]) {
+    const f = fixture({ daily, consent })
+    await f.say(1)
+    await f.tick(10000)
+    expect(f.plan).not.toHaveBeenCalled()
+  }
+  const f = fixture({ daily })
+  await f.agent.pause()
+  await f.tick()
+  await f.agent.resume()
+  f.rows.push(sent(12, 'I will take it from here'))
+  await f.tick()
+  expect(f.plan).not.toHaveBeenCalled()
+  expect((await f.agent.status()).issue).toBe('intervention')
+})
+
+it('fails closed during a provider outage and resumes from the durable inbox', async () => {
+  const f = fixture()
+  await f.say(1)
+  f.channel.ready = async () => {
+    throw Error('offline')
+  }
+  await f.tick(8000)
+  expect(f.plan).not.toHaveBeenCalled()
+  f.channel.ready = async () => 'ready'
+  await f.tick()
+  expect(f.plan).toHaveBeenCalledTimes(1)
+})
+
+it('cancels a pending daily reminder after a trusted outside update', async () => {
+  const f = fixture({ daily, mode: 'review' })
+  await f.tick()
+  await f.agent.recordEvidence('a', { status: 'done', at: start, quote: 'Confirmed by owner' })
+  await f.tick()
+  expect((await f.agent.status()).draft).toBeUndefined()
+  expect(f.plan).toHaveBeenCalledTimes(1)
+})
+
+it('supports future enrollment after a compact pre-enrollment callback and preserves STOP across configuration changes', async () => {
+  const f = fixture({ consent: null, daily })
+  await f.say(1)
+  f.options.consent = { since: start + 1000 }
+  await f.reboot().start()
+  expect(f.wake()).toBe(start + 1000)
+  f.rows.push(inbound(2, 'STOP'))
+  advance(1000)
+  const enrolled = f.reboot()
+  await enrolled.tick()
+  expect(f.send).toHaveBeenCalledTimes(1)
+  await f.event({ type: 'stop' })
+  f.options.consent = { since: start + 2000 }
+  await expect(f.reboot().start()).rejects.toThrow()
+  expect((await f.agent.status()).stopped).toBe(true)
+})
+it('retains the question through a new owner fact while awaiting approval', async () => {
+  const f = fixture({ mode: 'review' })
+  await f.say(7, 'Where do I go?')
+  await f.tick(8000)
+  const original = (await f.agent.status()).draft!
+  await f.agent.recordEvidence('a', { at: Date.now(), status: 'done', quote: 'Collected.' })
+  await f.tick()
+  expect(f.plan.mock.calls[1][0].pending).toEqual([7])
+  expect((await f.agent.status()).draft?.id).not.toBe(original.id)
+})
+it('preserves original evidence across two planner failures and a later message', async () => {
+  const f = fixture()
+  f.plan.mockRejectedValueOnce(Error()).mockRejectedValueOnce(Error())
+  await f.say(1, 'collected')
+  await f.tick(8000)
+  await f.tick(10000)
+  await f.tick(10000)
+  expect(f.plan).toHaveBeenCalledTimes(2)
+  await f.say(2, 'yesterday')
+  await f.tick(8000)
+  expect(f.plan.mock.calls[2][0].pending).toEqual([1, 2])
+})
+it('keeps overflow behind the history cursor and allows exact human drain', async () => {
+  const f = fixture()
+  for (let i = 1; i <= 41; i++) f.rows.push(inbound(i))
+  await f.tick()
+  const status = await f.agent.status()
+  expect(status.issue).toBe('limit')
+  expect(status.pending.length).toBe(40)
+  await expect(f.agent.acknowledge([1])).rejects.toThrow()
+  await f.agent.acknowledge(status.pending)
+  await f.agent.resume()
+  await f.tick()
+  expect((await f.agent.status()).pending).toEqual([41])
+})
+it('looks for STOP before slicing a full page', async () => {
+  const f = fixture()
+  for (let i = 1; i <= 41; i++) f.rows.push(inbound(i))
+  f.rows.push(inbound(42, 'Stop'))
+  await f.tick()
+  expect((await f.agent.status()).stopped).toBe(true)
+})
+it('closes an unknown reservation only by its ID, without replaying the previous send', async () => {
+  const f = fixture({ daily })
+  f.send.mockRejectedValueOnce(Error('offline'))
+  await f.tick()
+  await f.say(3, 'hello?')
+  await f.tick(8000)
+  const held = (await f.agent.status()).held!
+  await expect(f.agent.closeHeld('wrong')).rejects.toThrow()
+  await f.agent.closeHeld(held.id)
+  await f.tick()
+  expect(f.plan.mock.calls[1][0].pending).toEqual([3])
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+it('accepts a fresh inbound after a refused send and suppresses further unanswered bursts', async () => {
+  const f = fixture({ daily })
+  f.send.mockResolvedValueOnce({ status: 'refused', awaitingReply: true })
+  await f.tick()
+  await f.tick(25 * 3600000)
+  expect(f.plan).toHaveBeenCalledTimes(1)
+  await f.say(1)
+  await f.tick(8000)
+  expect(f.plan).toHaveBeenCalledTimes(2)
+})
+it('excludes failed outbound from the exchange shown to the next plan', async () => {
+  const f = fixture({ daily })
+  await f.tick()
+  f.channel.receipt = async () => 'failed'
+  f.rows.push(inbound(101, 'hi'))
+  await f.tick()
+  await f.tick(8000)
+  expect(f.plan.mock.calls[1][0].messages.map((row) => row.id)).toEqual([101])
+})
+it('expires daily drafts across a spring forward and permits overnight daily windows', async () => {
+  vi.setSystemTime(Date.parse('2027-03-14T06:45:00Z'))
+  const f = fixture({ daily: { ...daily, minute: 45 }, mode: 'review' })
+  await f.tick()
+  const d = (await f.agent.status()).draft!
+  await f.agent.approve(d.id, d.recipient, d.text)
+  await f.tick(30 * 60000)
+  expect(f.send).not.toHaveBeenCalled()
+  vi.setSystemTime(Date.parse('2027-03-15T04:12:00Z'))
+  const g = fixture({ daily: { ...daily, hour: 23, minute: 30 } })
+  await g.tick()
+  expect(g.send).toHaveBeenCalledTimes(1)
+})
+
+it('binds approval to the original route when options are reused', async () => {
+  const f = fixture({ mode: 'review', daily })
+  await f.tick()
+  const d = (await f.agent.status()).draft!
+  const other = vi.fn(async () => ({ status: 'accepted' as const, id: 987 }))
+  f.options.channel = { ...f.channel, recipient: 'other', identity: 'other', send: other }
+  await f.agent.approve(d.id, d.recipient, d.text)
+  await f.tick()
+  expect(other).not.toHaveBeenCalled()
+  expect(f.send).toHaveBeenCalledExactlyOnceWith(d.text)
+})
+it('keeps owner facts across first enrollment and descriptive changes', async () => {
+  const f = fixture({ consent: null, daily })
+  await f.agent.recordEvidence('a', { at: start, status: 'done', quote: 'Confirmed pickup' })
+  f.options.consent = { since: start }
+  f.options.objectives = [{ id: 'a', description: 'Parcel collected' }]
+  const enrolled = f.reboot()
+  await enrolled.start()
+  await enrolled.tick()
+  expect((await enrolled.status()).evidence.a.status).toBe('done')
+  expect(f.send).not.toHaveBeenCalled()
+})
+it('preserves expired unanswered questions for review without generation loops', async () => {
+  const f = fixture({ mode: 'review' })
+  await f.say(1)
+  await f.tick(8000)
+  await f.tick(3600001)
+  await f.tick(10000)
+  expect(await f.agent.status()).toMatchObject({ pending: [1], paused: true, issue: 'expired' })
+  expect(f.plan).toHaveBeenCalledTimes(1)
+  await f.agent.resume()
+  await f.tick()
+  expect(f.plan).toHaveBeenCalledTimes(2)
+})
+it('preserves a sent question even before history catches up, with confirmation time for crossed replies', async () => {
+  const f = fixture({ daily })
+  f.send.mockResolvedValueOnce({ status: 'accepted', id: 2 })
+  await f.tick()
+  advance(10)
+  await f.say(3, 'Yes')
+  f.channel.receipt = async () => ({ status: 'delivered', at: start + 5000 })
+  await f.tick(8000)
+  expect(f.plan.mock.calls[1][0].messages[0]).toMatchObject({
+    id: 2,
+    text: reply.reply,
+    confirmedAt: start + 5000,
+  })
+})
+it('holds even fresh automatic replies for approval while an uncertain dispatch is unresolved', async () => {
+  const f = fixture({ daily })
+  f.send.mockRejectedValueOnce(Error('offline'))
+  await f.tick()
+  await f.say(1, 'Did you get that?')
+  await f.tick(121000)
+  const { draft, held } = await f.agent.status()
+  expect(draft?.approved).toBe(false)
+  await expect(f.agent.approve(draft!.id, 'peer', draft!.text)).rejects.toThrow()
+  await f.agent.closeHeld(held!.id)
+  await f.tick()
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+it('blocks a signed takeover during final history and accepts an own echo during and after dispatch', async () => {
+  const f = fixture({ daily })
+  let count = 0
+  f.channel.history = async () => {
+    if (++count === 2) await f.event({ type: 'outbound', message: sent(10, 'taking over') })
+    return { messages: [], through: 0, more: false }
+  }
+  await f.tick()
+  expect(f.send).not.toHaveBeenCalled()
+  expect((await f.agent.status()).paused).toBe(true)
+  const g = fixture({ daily })
+  g.send.mockImplementationOnce(async (text) => {
+    await g.event({ type: 'outbound', message: sent(12, text) })
+    return { status: 'accepted', id: 12 }
+  })
+  await g.tick()
+  await g.event({ type: 'outbound', message: sent(12, reply.reply!) })
+  expect((await g.agent.status()).paused).toBe(false)
+  expect((await g.agent.status()).messages).toHaveLength(1)
+})
+it('does not add a second daily send when a reply crosses into the local window', async () => {
+  const f = fixture({ daily: { ...daily, minute: 16 } })
+  await f.say(1)
+  await f.tick(59000)
+  await f.tick(4000)
+  await f.tick(2000)
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it('arms daily outreach explicitly and disarms it across consent changes', async () => {
+  const f = fixture({
+    daily,
+    objectives: [
+      { id: 'a', description: 'a' },
+      { id: 'b', description: 'b' },
+    ],
+  })
+  await f.event({ type: 'typing', active: false, at: start })
+  await f.agent.recordEvidence('a', { at: start, status: 'done', quote: 'collected' })
+  advance(1000)
+  await f.agent.tick()
+  expect(f.plan).not.toHaveBeenCalled()
+  await f.agent.start()
+  await f.agent.tick()
+  expect(f.send).toHaveBeenCalledTimes(1)
+  f.options.consent = { since: Date.now() + 100 }
+  advance(25 * 3600000)
+  const renewed = f.reboot()
+  await renewed.tick()
+  expect((await renewed.status()).dailyArmed).toBe(false)
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it('holds stale inbound work after downtime, leaving newer messages available', async () => {
+  const f = fixture()
+  await f.say(1)
+  advance(48 * 3600000)
+  await f.say(2)
+  await f.tick(8000)
+  expect(await f.agent.status()).toMatchObject({ issue: 'expired', paused: true, pending: [1, 2] })
+  expect(f.plan).not.toHaveBeenCalled()
+  await f.agent.acknowledge([1])
+  await f.agent.resume()
+  await f.tick()
+  expect(f.plan.mock.calls[0][0].pending).toEqual([2])
+})
+
+it('quarantines clock-skewed history without losing unseen work', async () => {
+  const f = fixture()
+  f.rows.push({ ...inbound(1), at: Date.now() + 61000 })
+  await f.tick()
+  expect(await f.agent.status()).toMatchObject({ paused: true, issue: 'clock', pending: [1] })
+  await f.tick(75000)
+  expect(f.plan).not.toHaveBeenCalled()
+  await f.agent.resume()
+  await f.tick()
+  expect(f.plan.mock.calls[0][0].pending).toEqual([1])
+})
+
+it('holds an ambiguous send despite a matching failed history row after restart', async () => {
+  const f = fixture({ daily })
+  f.send.mockRejectedValueOnce(Error('timeout'))
+  await f.tick()
+  f.rows.push({ ...sent(10, reply.reply!), status: 'failed', noHandoff: true })
+  await f.reboot().tick()
+  expect((await f.agent.status()).held).toBeDefined()
+  await f.tick(25 * 3600000)
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it('fences an in-flight plan when a lost send is reconciled by a late echo', async () => {
+  const f = fixture({ daily })
+  f.send.mockRejectedValueOnce(Error('timeout'))
+  await f.tick()
+  await f.say(1, 'Are you there?')
+  f.plan.mockImplementationOnce(async () => {
+    await f.event({ type: 'outbound', message: sent(2, reply.reply!) })
+    return reply
+  })
+  await f.tick(121000)
+  expect((await f.agent.status()).draft).toBeUndefined()
+  expect((await f.agent.status()).pending).toEqual([1])
+  await f.tick()
+  expect(f.plan.mock.calls.at(-1)![0].messages.map((m) => m.id)).toEqual([1, 2])
+})
+
+it('does not consume a question on a definite refusal and forces review on recovery', async () => {
+  const f = fixture()
+  f.send.mockResolvedValueOnce({ status: 'refused', awaitingReply: false })
+  await f.say(1)
+  await f.tick(8000)
+  await f.tick(4000)
+  expect(await f.agent.status()).toMatchObject({ pending: [1], paused: true, issue: 'refused' })
+  await f.agent.resume()
+  await f.tick()
+  expect((await f.agent.status()).draft?.approved).toBe(false)
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it('never reuses an exact approval on a proven transient failure', async () => {
+  const f = fixture({ mode: 'review' })
+  f.channel.receipt = async () => 'failed'
+  f.send.mockImplementationOnce(async (text) => {
+    f.rows.push({ ...sent(2, text), status: 'failed', noHandoff: true })
+    return { status: 'failed', id: 2, transient: true }
+  })
+  await f.say(1)
+  await f.tick(8000)
+  const d = (await f.agent.status()).draft!
+  await f.agent.approve(d.id, d.recipient, d.text)
+  await f.tick()
+  await f.tick(4000)
+  await f.tick(2000)
+  const next = (await f.agent.status()).draft!
+  expect(next.approved).toBe(false)
+  expect(next.id).not.toBe(d.id)
+  expect(f.send).toHaveBeenCalledTimes(1)
+  await f.agent.approve(next.id, next.recipient, next.text)
+  await f.tick()
+  expect(f.send).toHaveBeenCalledTimes(2)
+})
+
+it('keeps watching the first text after the next send and retains the earliest delivery time', async () => {
+  const f = fixture({ daily })
+  await f.tick()
+  await f.say(99, 'B')
+  await f.tick(8000)
+  await f.tick(4000)
+  expect(f.send).toHaveBeenCalledTimes(2)
+  const now = Date.now()
+  f.channel.receipts = async (rows) => {
+    expect(rows.map((m) => m.id)).toEqual([100, 101])
+    return new Map<number, import('..').ConversationDelivery>([
+      [100, 'failed'],
+      [101, { status: 'delivered', at: now }],
+    ])
+  }
+  await f.say(102, 'C')
+  await f.tick(8000)
+  const messages = f.plan.mock.calls.at(-1)![0].messages
+  expect(messages.some((m) => m.direction === 'out' && m.id === 100)).toBe(false)
+  await f.event({
+    type: 'outbound',
+    message: { ...sent(101, reply.reply!), delivery: 'read', confirmedAt: Date.now() },
+  })
+  expect(
+    (await f.agent.status()).messages.find((m) => m.direction === 'out' && m.id === 101),
+  ).toMatchObject({ delivery: 'read', confirmedAt: now })
+})
+
+it('imports the morning update before one reviewed check-in, then reviews an evening reply', async () => {
+  vi.setSystemTime(Date.parse('2026-12-30T14:30:00Z'))
+  const f = fixture({
+    mode: 'review',
+    daily: { timeZone: 'America/New_York', hour: 10, windowMinutes: 120 },
+    objectives: [
+      { id: 'a', description: 'First parcel' },
+      { id: 'b', description: 'Second parcel' },
+    ],
+  })
+  await f.agent.start()
+  await f.agent.recordEvidence('a', { at: Date.now(), status: 'done', quote: 'Already collected.' })
+  await f.agent.tick()
+  expect(f.plan).not.toHaveBeenCalled()
+  await f.tick(40 * 60000)
+  expect(f.plan.mock.calls[0][0].evidence.a.status).toBe('done')
+  const draft = (await f.agent.status()).draft!
+  expect(draft.expiresAt).toBe(Date.parse('2026-12-30T17:00:00Z'))
+  expect(f.send).not.toHaveBeenCalled()
+  await f.agent.approve(draft.id, draft.recipient, draft.text)
+  await f.tick()
+  await f.tick(600000)
+  expect(f.send).toHaveBeenCalledTimes(1)
+  advance(8 * 3600000)
+  await f.say(110, 'Second parcel delayed')
+  await f.tick(8000)
+  expect((await f.agent.status()).draft).toMatchObject({ reason: 'reply', approved: false })
+  expect(f.send).toHaveBeenCalledTimes(1)
+})
+
+it('never moves confirmation later on a read or accepts a timestamp before the send', async () => {
+  const f = fixture({ daily })
+  await f.tick()
+  f.channel.receipt = async () => ({ status: 'delivered', at: start - 1 })
+  await f.tick(1000)
+  expect((await f.agent.status()).messages[0].confirmedAt).toBeUndefined()
+  f.channel.receipt = async () => ({ status: 'delivered', at: start + 2000 })
+  await f.tick(1000)
+  f.channel.receipt = async () => ({ status: 'read', at: start + 7000 })
+  await f.tick(5000)
+  expect((await f.agent.status()).messages[0]).toMatchObject({
+    delivery: 'read',
+    confirmedAt: start + 2000,
+  })
+})
