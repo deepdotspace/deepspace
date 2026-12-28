@@ -36,8 +36,6 @@ npm install deepspace
 
 ## Entry points
 
-The package has ten supported import paths:
-
 - **`deepspace`** — the React client SDK (hooks, providers, auth, storage,
   messaging, theme). Runs in the browser.
 - **`deepspace/schema`** — schema builders and shared schema types.
@@ -46,10 +44,12 @@ The package has ten supported import paths:
 - **`deepspace/server`** — app-server helpers for actions, billing, and room
   handlers.
 - **`deepspace/testing`** — Playwright fixtures for multi-user tests.
+- **`deepspace/testing/ai`** — scripted model responses for offline streaming and tool tests.
 - **`deepspace/testing/mcp`** — dependency-free MCP wire client.
 - **`deepspace/build`** — Node-only app build helpers.
 - **`deepspace/expo`** — Expo 57 native auth client with PKCE,
   SecureStore-backed sessions, JWT refresh, and authenticated requests.
+- **`deepspace/native`** — React Native bindings for authentication, records and messaging.
 - **`deepspace/documentation`** — documentation compiler and runtime helpers.
 - **`deepspace/documentation/react`** — documentation React components.
 

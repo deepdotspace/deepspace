@@ -3,8 +3,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Hono } from 'hono'
+import { AgentToolError } from '../../../server/agent-tools'
 import { bindingReadinessResponse, registerBindingReadiness } from '../../../server/rooms/binding-readiness'
 import { asSchema, tool } from 'ai'
+import { createAgentTestProvider } from '../../../testing/ai'
+import { parseSseLine } from '../../../client/ai-stream'
 import type { ToolSet } from 'ai'
 import { importPKCS8, SignJWT } from 'jose'
 import { z } from 'zod/v4'
@@ -80,6 +83,11 @@ let registerAgent: (
     authorize?: (context: { userId: string }) => boolean | Promise<boolean>
   },
 ) => void
+let registerAiChatRoutes: (
+  app: Hono<TestContext>,
+  resolveAccess: () => Promise<{ ok: true; auth: TestVerifyResult }>,
+  buildTools: () => ToolSet,
+) => void
 let buildGeneratedTools: (
   executor: (toolName: string, params: Record<string, unknown>) => Promise<unknown>,
 ) => ToolSet
@@ -109,6 +117,10 @@ beforeAll(async () => {
   const agentRoutes = await import(
     pathToFileURL(join(agentTemplateDir, 'app', 'src', 'ai', 'agent.ts')).href
   )
+  const chatRoutes = await import(
+    pathToFileURL(join(agentTemplateDir, 'app', 'src', 'ai', 'chat-routes.ts')).href
+  )
+  registerAiChatRoutes = chatRoutes.registerAiChatRoutes
   const generatedTools = await import(
     pathToFileURL(join(agentTemplateDir, 'app', 'src', 'ai', 'tools.ts')).href
   )
@@ -225,6 +237,180 @@ function spaAssetLayer(present: Record<string, [body: string, contentType: strin
   } as Fetcher
   return { assets, assetRequests }
 }
+
+describe('generated chat streaming and replay', () => {
+  type Row = { recordId: string; data: Record<string, unknown> }
+  function fixture(steps: Parameters<typeof createAgentTestProvider>[0], inputSchema = z.object({})) {
+    const provider = createAgentTestProvider(steps)
+    const app = new Hono<TestContext>()
+    const rows: Row[] = []
+    const chat = { recordId: 'chat', data: { userId: 'member' } }
+    const save = vi.fn(async () => ({ receipt: 'written-once' }))
+    registerAiChatRoutes(app, async () => ({
+      ok: true, auth: { userId: 'member', claims: {} },
+    }), () => ({ save: tool({ inputSchema, execute: save }) }))
+    const room = {
+      async fetch(request: Request) {
+        const { tool, params } = await request.json() as { tool: string; params: Row }
+        const ok = (data: unknown) => Response.json({ success: true, data })
+        if (tool === 'records.get') return ok({ record: chat })
+        if (tool === 'records.query') return ok({ records: rows })
+        if (tool === 'records.update') return ok({})
+        if (tool !== 'records.create') throw new Error('Unexpected tool')
+        rows.push(params)
+        return ok({ recordId: params.recordId })
+      },
+    }
+    async function turn(content: string) {
+      const res = await app.request('/api/ai/chat', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer synthetic', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chatId: 'chat', userMessageId: 'user-' + rows.length, modelId: provider.modelId, content }),
+      }, {
+        ...provider.env,
+        APP_NAME: 'fixture',
+        DEEPSPACE_APP_ID: 'demo',
+        RECORD_ROOMS: { idFromName: () => 'room', get: () => room } as unknown as DurableObjectNamespace,
+      })
+      expect(res.status).toBe(200)
+      return (await res.text()).split('\n').map(parseSseLine).filter(Boolean)
+    }
+    return { provider, save, rows, turn }
+  }
+
+  it('explains a proxy 402 inside a successful HTTP stream without saving an empty turn', async () => {
+    const { rows, turn } = fixture([{ type: 'insufficient-credits' }])
+    const chunks = await turn('Hello')
+    expect(chunks).toContainEqual({ type: 'error', errorText: expect.stringMatching(/billing.*402/) })
+    expect(JSON.stringify(chunks)).not.toMatch(/available|required|synthetic/)
+    expect(rows).toEqual([])
+  })
+
+  it('keeps partial prose out of the next turn and never forwards provider details', async () => {
+    const { rows, turn } = fixture([{ type: 'stream-error', text: 'Unconfirmed' }])
+    const chunks = await turn('Draft')
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', delta: 'Unconfirmed' }))
+    expect(chunks).toContainEqual({ type: 'error', errorText: 'The assistant could not complete this response.' })
+    expect(JSON.stringify(chunks)).not.toContain('Synthetic provider failure')
+    expect(rows).toEqual([])
+  })
+
+  it('treats an upstream EOF without a provider stop reason as unconfirmed', async () => {
+    const { provider, rows, turn } = fixture([{ type: 'text', text: 'Unconfirmed' }])
+    const normal = provider.env.API_WORKER.fetch
+    vi.spyOn(provider.env.API_WORKER, 'fetch').mockImplementationOnce(async (input, init) => {
+      const res = await normal(input, init)
+      return new Response((await res.text()).split('event: message_delta')[0], { headers: res.headers })
+    })
+    const chunks = await turn('Draft')
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'text-delta', delta: 'Unconfirmed' }))
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'finish', finishReason: 'other' }))
+    expect(rows).toEqual([])
+  })
+
+  it.each(['throws', 'rejects'])('masks a private validation error when a schema %s', async (mode) => {
+    const inputSchema = z.object({}).refine(() => {
+      if (mode === 'throws') throw new Error('private validation detail')
+      return false
+    }, 'private validation detail')
+    const { provider, rows, save, turn } = fixture([
+      { type: 'tool-call', toolName: 'save', input: {} },
+      { type: 'text', text: 'Check the input.' },
+      { type: 'text', text: 'Nothing saved.' },
+    ], inputSchema)
+    const chunks = await turn('Save')
+    await turn('What happened?')
+    expect(save).not.toHaveBeenCalled()
+    expect(JSON.stringify([provider.requests, rows, chunks])).not.toContain('private validation detail')
+    expect(JSON.stringify(provider.requests[1].messages)).toContain('Invalid tool input')
+    expect(JSON.stringify(rows)).toContain('Invalid tool input')
+  })
+
+  it('retains deliberate public tool refusals', async () => {
+    const { save, turn } = fixture([
+      { type: 'tool-call', toolName: 'save', input: {} },
+      { type: 'text', text: 'Save failed.' },
+    ])
+    save.mockRejectedValueOnce(new AgentToolError('conflict', 'Review the newer revision first.'))
+    const chunks = await turn('Save')
+    expect(chunks).toContainEqual(expect.objectContaining({
+      type: 'tool-output-error', errorText: 'Review the newer revision first.',
+    }))
+  })
+
+  it('keeps raw tool exceptions out of the stream, saved receipts and the next turn', async () => {
+    const { provider, rows, save, turn } = fixture([
+      { type: 'tool-call', toolName: 'save', input: {} },
+      { type: 'text', text: 'Save failed.' },
+      { type: 'text', text: 'Still pending.' },
+    ])
+    save.mockRejectedValueOnce(new Error('internal tool detail'))
+    const chunks = await turn('Save')
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'tool-output-error' }))
+    expect(JSON.stringify(chunks)).not.toContain('internal tool detail')
+    expect(JSON.stringify(provider.requests[1].messages)).not.toContain('internal tool detail')
+    expect(JSON.stringify(rows)).not.toContain('internal tool detail')
+    expect(JSON.stringify(rows)).toContain('Tool execution failed')
+    await turn('What happened?')
+    expect(JSON.stringify(provider.requests[2].messages)).not.toContain('internal tool detail')
+    expect(save).toHaveBeenCalledOnce()
+  })
+
+  it('never stores a failed answer even if the provider subsequently reports a normal finish', async () => {
+    const { provider, rows, turn } = fixture([{ type: 'text', text: 'Unconfirmed' }])
+    const normal = provider.env.API_WORKER.fetch
+    vi.spyOn(provider.env.API_WORKER, 'fetch').mockImplementationOnce(async (input, init) => {
+      const res = await normal(input, init)
+      const invalid = 'data: {"type":"content_block_delta","delta":"invalid provider detail"}\n\n'
+      const body = (await res.text()).replace('event: message_delta', invalid + 'event: message_delta')
+      return new Response(body, { headers: res.headers })
+    })
+    const chunks = await turn('Draft')
+    expect(chunks).toContainEqual({ type: 'error', errorText: 'The assistant could not complete this response.' })
+    expect(chunks).toContainEqual(expect.objectContaining({ type: 'finish', finishReason: 'stop' }))
+    expect(JSON.stringify(chunks)).not.toContain('invalid provider detail')
+    expect(rows).toEqual([])
+  })
+
+  it.each([
+    { failure: 'a billing refusal', step: { type: 'insufficient-credits' } as const, message: /billing.*402/ },
+    { failure: 'a stream error', step: { type: 'stream-error', text: 'Unconfirmed' } as const, message: /could not complete/ },
+    { failure: 'an empty continuation', step: { type: 'text', text: 'Unconfirmed' } as const, message: /could not complete/, cut: 'message_start' },
+    { failure: 'an opening event alone', step: { type: 'text', text: 'Unconfirmed' } as const, message: /could not complete/, cut: 'content_block_start' },
+  ])('replays only the completed tool after $failure without executing it again', async ({ step, message, cut }) => {
+    const { provider, rows, save, turn } = fixture([
+      { type: 'tool-call', toolName: 'save', input: {} },
+      step,
+      { type: 'text', text: 'Already saved.' },
+    ])
+    if (cut) {
+      const normal = provider.env.API_WORKER.fetch
+      vi.spyOn(provider.env.API_WORKER, 'fetch')
+        .mockImplementationOnce(normal)
+        .mockImplementationOnce(async (input, init) => {
+          const res = await normal(input, init)
+          return new Response((await res.text()).split('event: ' + cut)[0], { headers: res.headers })
+        })
+    }
+    const failed = await turn('Save')
+    expect(failed).toContainEqual(expect.objectContaining({ type: 'tool-output-available', output: { receipt: 'written-once' } }))
+    expect(failed).toContainEqual({ type: 'error', errorText: expect.stringMatching(message) })
+    expect(rows.map((row) => row.data.role)).toEqual(['user', 'assistant'])
+    expect(await turn('What was saved?')).toContainEqual(expect.objectContaining({ type: 'text-delta', delta: 'Already saved.' }))
+    const replay = provider.requests[2].messages
+    expect(replay).toContainEqual({
+      role: 'assistant',
+      content: expect.arrayContaining([expect.objectContaining({ type: 'tool_use', name: 'save', id: 'call-1' })]),
+    })
+    expect(replay).toContainEqual({
+      role: 'user',
+      content: expect.arrayContaining([expect.objectContaining({ type: 'tool_result', tool_use_id: 'call-1' })]),
+    })
+    expect(JSON.stringify(replay)).toContain('written-once')
+    expect(JSON.stringify(replay)).not.toContain('Unconfirmed')
+    expect(save).toHaveBeenCalledOnce()
+  })
+})
 
 describe('generated worker route owners', () => {
   it('advertises free-form record objects without weakening input validation', async () => {

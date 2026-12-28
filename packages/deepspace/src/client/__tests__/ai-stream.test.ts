@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { parseSseLine, decodeAiStreamChunk, type AiStreamAction } from '../ai-stream'
+import { parseSseLine, readAiStream, decodeAiStreamChunk, type AiStreamAction } from '../ai-stream'
 
 describe('parseSseLine', () => {
   it('strips the `data: ` prefix and JSON-parses the payload', () => {
@@ -233,6 +233,18 @@ describe('decodeAiStreamChunk', () => {
     })
   })
 
+  it.each([{ type: 'error', errorText: '   ' }, { type: 'finish', finishReason: 'error' }])(
+    'detects a failed stream even without usable error text (%j)', (chunk) => {
+      expect(decode(chunk)).toEqual({ type: 'stream-error', errorText: 'Stream error' })
+    },
+  )
+
+  it('treats an unknown provider finish as unconfirmed without assuming why it stopped', () => {
+    expect(decode({ type: 'finish', finishReason: 'other' })).toEqual({
+      type: 'stream-error', errorText: 'The response could not be confirmed.',
+    })
+  })
+
   describe('abort', () => {
     it('emits abort with no other state', () => {
       expect(decode({ type: 'abort' })).toEqual({ type: 'abort' })
@@ -333,6 +345,38 @@ describe('end-to-end: parseSseLine ∘ decodeAiStreamChunk', () => {
       'append-text',
       'upsert-tool-call',
       'finalize-tool-call',
+    ])
+  })
+})
+
+describe('readAiStream', () => {
+  async function actions(lines: string[]) {
+    const bytes = new TextEncoder().encode(lines.join('\r\n\r\n'))
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte))
+        controller.close()
+      },
+    })
+    const result: AiStreamAction[] = []
+    for await (const action of readAiStream(body)) result.push(action)
+    return result
+  }
+
+  it('decodes split UTF-8 and a trailing finish without a newline', async () => {
+    expect(await actions(['data: {"type":"text-delta","delta":"🌙"}', 'data: {"type":"finish"}']))
+      .toEqual([{ type: 'append-text', delta: '🌙' }])
+  })
+
+  it('retains a late receipt after the first error and ignores a duplicate failure', async () => {
+    expect(await actions([
+      'data: {"type":"error","errorText":"Billing unavailable"}',
+      'data: {"type":"tool-output-available","toolCallId":"one","output":"saved"}',
+      'data: {"type":"finish","finishReason":"error"}',
+      'data: [DONE]',
+    ])).toEqual([
+      { type: 'stream-error', errorText: 'Billing unavailable' },
+      { type: 'finalize-tool-call', toolCallId: 'one', result: 'saved' },
     ])
   })
 })

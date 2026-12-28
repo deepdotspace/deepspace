@@ -9,7 +9,7 @@
  * subsequent runs.
  *
  * Cache layout:
- *   ~/.deepspace/playwright-states/<sha256(authScope, appOrigin, email)>.json
+ *   ~/.deepspace/playwright-states/<sha256(authScope, appOrigin, email, userId)>.json
  *
  * Validity: a cached file is reused if Playwright successfully loads it
  * AND the resulting context produces a non-anonymous session on the
@@ -21,7 +21,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { request, type Browser, type BrowserContext } from '@playwright/test'
+import { request, type APIRequestContext, type Browser, type BrowserContext } from '@playwright/test'
+import { writeSecretFileSync } from '../cli/lib/secure-file'
 import { decodeJwtPayload } from '../shared/jwt'
 import { currentTestAccountScope } from './accounts'
 
@@ -43,11 +44,12 @@ interface StorageStateAccount {
   userId?: string
 }
 
-/** Where the cache for `email` against `baseURL`'s origin lives. */
-export function getStatePathForEmail(email: string, baseURL: string): string {
+/** Include the registered user ID when known. Email-only accounts keep the legacy path. */
+export function getStatePathForEmail(email: string, baseURL: string, userId?: string): string {
   // Keyed by auth scope + app origin + email: one email signed into two
   // apps (or two auth environments) must never serve the wrong session.
-  const key = `${currentTestAccountScope()}\n${new URL(baseURL).origin}\n${email.trim().toLowerCase()}`
+  const legacyKey = `${currentTestAccountScope()}\n${new URL(baseURL).origin}\n${email.trim().toLowerCase()}`
+  const key = userId ? `${legacyKey}\n${userId}` : legacyKey
   const hash = createHash('sha256').update(key).digest('hex').slice(0, 24)
   return join(STATES_DIR, `${hash}.json`)
 }
@@ -65,33 +67,31 @@ export function tokenClaimsMatchAccount(
   claims: Record<string, unknown>,
   account: { email: string; userId?: string },
 ): boolean {
-  if (account.userId && claims.sub === account.userId) return true
+  if (account.userId) return claims.sub === account.userId
   return (
     typeof claims.email === 'string' &&
     claims.email.trim().toLowerCase() === account.email.trim().toLowerCase()
   )
 }
 
-/**
- * Live-validate a cached state: load it into a request context and ask the
- * app to mint a token. Only a token for this account counts — a transport
- * failure, an anonymous session, or another user's session all report
- * false, so the caller signs in fresh (where a real outage surfaces as an
- * actionable sign-in error instead of silent reuse of a dead session).
- */
-async function probeStoredSession(
-  path: string,
-  baseURL: string,
-  account: { email: string; userId?: string },
-): Promise<boolean> {
+/** A successful password response alone does not prove the cookie was accepted. */
+async function sessionMatches(ctx: APIRequestContext, account: StorageStateAccount): Promise<boolean> {
+  try {
+    const res = await ctx.post('/api/auth/token', { maxRedirects: 0 })
+    if (!res.ok()) return false
+    const { token } = (await res.json()) as { token?: unknown }
+    return typeof token === 'string' && tokenClaimsMatchAccount(decodeJwtPayload(token), account)
+  } catch {
+    // Playwright transport errors can include the entire Cookie header.
+    return false
+  }
+}
+
+async function probeStoredSession(path: string, baseURL: string, account: StorageStateAccount): Promise<boolean> {
   try {
     const ctx = await request.newContext({ storageState: path, baseURL })
     try {
-      const res = await ctx.post('/api/auth/token')
-      if (!res.ok()) return false
-      const { token } = (await res.json()) as { token?: unknown }
-      if (typeof token !== 'string') return false
-      return tokenClaimsMatchAccount(decodeJwtPayload(token), account)
+      return await sessionMatches(ctx, account)
     } finally {
       await ctx.dispose()
     }
@@ -101,50 +101,41 @@ async function probeStoredSession(
 }
 
 /**
- * Sign `account` in by POSTing `/api/auth/sign-in/email` against
- * `baseURL` and capturing the resulting cookies. Returns the path to the
- * Playwright `storageState` JSON file.
- *
- * The browser-driven approach is intentional: we want the cookies set
- * on the same origin Playwright contexts will load from, otherwise the
- * Set-Cookie domain attribute won't match.
+ * Use Playwright's request cookie jar for both cold and cached sessions.
+ * WebKit can discard Secure cookies set by a page on loopback HTTP even
+ * though it accepts the same cookies via storageState. Keep Secure intact.
  */
 async function signInAndSaveState(
-  browser: Browser,
-  account: { email: string; password: string },
+  account: StorageStateAccount,
   baseURL: string,
   outPath: string,
 ): Promise<string> {
-  ensureStatesDir()
-  const ctx = await browser.newContext({ baseURL })
+  const ctx = await request.newContext({ baseURL })
   try {
-    const page = await ctx.newPage()
-    // Hit the app first so the origin is established (some auth plugins
-    // require a same-origin Origin header on sign-in).
-    await page.goto('/')
-    const result = await page.evaluate(
-      async ({ email, password }: { email: string; password: string }) => {
-        const res = await fetch('/api/auth/sign-in/email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password }),
-        })
-        const body: unknown = await res.json().catch(() => null)
-        const error = body && typeof body === 'object' ? (body as Record<string, unknown>) : null
-        return {
-          ok: res.ok,
-          status: res.status,
-          code: typeof error?.code === 'string' ? error.code : null,
-          message: typeof error?.message === 'string' ? error.message : null,
-        }
-      },
-      { email: account.email, password: account.password },
-    )
-    if (!result.ok) throw new Error(formatSignInFailure(account.email, result))
-    await ctx.storageState({ path: outPath })
+    const res = await ctx.post('/api/auth/sign-in/email', {
+      data: { email: account.email, password: account.password },
+      headers: { Origin: new URL(baseURL).origin },
+      maxRedirects: 0,
+    }).catch(() => {
+      throw new Error('Could not reach the app sign-in endpoint. Check the test server and app origin.')
+    })
+    if (!res.ok()) {
+      const body: unknown = await res.json().catch(() => null)
+      const error = body && typeof body === 'object' ? (body as Record<string, unknown>) : null
+      throw new Error(formatSignInFailure(account.email, {
+        status: res.status(),
+        code: typeof error?.code === 'string' ? error.code : null,
+        message: typeof error?.message === 'string' ? error.message : null,
+      }))
+    }
+    if (!(await sessionMatches(ctx, account))) {
+      throw new Error('Sign-in returned success but the app did not confirm the expected test session. Check the app origin and session cookie.')
+    }
+    ensureStatesDir()
+    writeSecretFileSync(outPath, JSON.stringify(await ctx.storageState()))
     return outPath
   } finally {
-    await ctx.close()
+    await ctx.dispose()
   }
 }
 
@@ -180,24 +171,25 @@ export interface EnsureStorageStateOptions {
  * state triggers one fresh sign-in that overwrites it.
  */
 export async function ensureStorageState(
-  browser: Browser,
+  _browser: Browser,
   account: StorageStateAccount,
   baseURL: string,
   options: EnsureStorageStateOptions = {},
 ): Promise<string> {
-  const path = getStatePathForEmail(account.email, baseURL)
+  const path = getStatePathForEmail(account.email, baseURL, account.userId)
   if (options.force) stateValidations.delete(path)
   let pending = stateValidations.get(path)
   if (!pending) {
-    pending = validateOrSignIn(browser, account, baseURL, path, options.force === true)
+    pending = validateOrSignIn(account, baseURL, path, options.force === true)
     stateValidations.set(path, pending)
-    pending.catch(() => stateValidations.delete(path))
+    pending.catch(() => {
+      if (stateValidations.get(path) === pending) stateValidations.delete(path)
+    })
   }
   return pending
 }
 
 async function validateOrSignIn(
-  browser: Browser,
   account: StorageStateAccount,
   baseURL: string,
   path: string,
@@ -206,7 +198,7 @@ async function validateOrSignIn(
   if (!force && existsSync(path) && (await probeStoredSession(path, baseURL, account))) {
     return path
   }
-  return signInAndSaveState(browser, account, baseURL, path)
+  return signInAndSaveState(account, baseURL, path)
 }
 
 /**

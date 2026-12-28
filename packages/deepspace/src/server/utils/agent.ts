@@ -1,4 +1,4 @@
-import { isStepCount, streamText, type ModelMessage, type PrepareStepFunction, type ToolSet } from 'ai'
+import { isStepCount, streamText, type ModelMessage, type PrepareStepFunction, type StreamTextTransform, type ToolSet } from 'ai'
 import {
   DEEPSPACE_AI_EFFORTS,
   resolveDeepSpaceAgentModel,
@@ -8,9 +8,9 @@ import {
   type ResolvedDeepSpaceAgentModel,
 } from '../../shared/ai-models'
 import type { SandboxScope } from '../../shared/sandbox'
+import { AgentToolError } from '../agent-tools'
 import { createDeepSpaceAI, type DeepSpaceAIEnv } from './ai'
 import { DEFAULT_CONTEXT_CONFIG, capToolResultSize } from './chat-context'
-import { errorChain } from './error-chain'
 
 type StreamTextOptions<TOOLS extends ToolSet> = Parameters<typeof streamText<TOOLS>>[0]
 
@@ -120,10 +120,12 @@ export function streamDeepSpaceAgent<TOOLS extends ToolSet>(
     ...(authToken ? { authToken } : {}),
     ...(sandboxScope ? { sandboxScope } : {}),
   })
-  const { prepareStep, tools, ...remainingStreamOptions } = streamOptions
+  const { prepareStep, tools, experimental_transform: transform, ...remainingStreamOptions } = streamOptions
+  const transforms = Array.isArray(transform) ? transform : transform ? [transform] : []
   const boundedTools = limitToolExecutions(capToolOutputs(tools), maxToolCalls)
   const result = streamText<TOOLS>({
     ...remainingStreamOptions,
+    experimental_transform: [maskInvalidToolInput<TOOLS>(), ...transforms],
     ...(boundedTools ? { tools: boundedTools } : {}),
     model: provider(selection.modelId),
     stopWhen: isStepCount(maxToolCalls + 1),
@@ -132,6 +134,26 @@ export function streamDeepSpaceAgent<TOOLS extends ToolSet>(
   } as StreamTextOptions<TOOLS>)
 
   return { selection, result }
+}
+
+// Validation runs before execute(). The AI SDK sends both the invalid call
+// and its paired error into the stream before constructing model history.
+function maskInvalidToolInput<TOOLS extends ToolSet>(): StreamTextTransform<TOOLS> {
+  return () => {
+    const invalid = new Set<string>()
+    return new TransformStream({
+      transform(part, controller) {
+        if (part.type === 'tool-call' && part.invalid) {
+          invalid.add(part.toolCallId)
+          controller.enqueue({ ...part, error: new Error('Invalid tool input') })
+        } else if (part.type === 'tool-error' && invalid.delete(part.toolCallId)) {
+          controller.enqueue({ ...part, error: new Error('Invalid tool input') })
+        } else {
+          controller.enqueue(part)
+        }
+      },
+    })
+  }
 }
 
 function agentProviderOptions(
@@ -166,18 +188,32 @@ function capToolOutputs<TOOLS extends ToolSet>(tools: TOOLS | undefined): TOOLS 
         {
           ...definition,
           execute: (...args: Parameters<typeof execute>) => {
-            const output: unknown = execute(...args)
-            if (output !== null && typeof output === 'object' && Symbol.asyncIterator in output) {
-              return capFinalYield(output as AsyncIterable<unknown>)
+            try {
+              const output: unknown = execute(...args)
+              if (output !== null && typeof output === 'object' && Symbol.asyncIterator in output) {
+                return capFinalYield(output as AsyncIterable<unknown>)
+              }
+              return Promise.resolve(output)
+                .then((value) => capToolResultSize(
+                  value, DEFAULT_CONTEXT_CONFIG.toolResultCap, definition.outputSchema ? undefined : name,
+                ))
+                .catch(rethrowToolFailure)
+            } catch (error) {
+              rethrowToolFailure(error)
             }
-            return Promise.resolve(output).then((value) =>
-              capToolResultSize(value, DEFAULT_CONTEXT_CONFIG.toolResultCap, definition.outputSchema ? undefined : name),
-            )
           },
         },
       ]
     }),
   ) as TOOLS
+}
+
+// The AI SDK converts an exception's message into model input and history
+// before the UI error callback runs. Only deliberate public refusals pass
+// through. Keep the cause available for bounded server diagnostics.
+function rethrowToolFailure(error: unknown): never {
+  if (error instanceof AgentToolError) throw error
+  throw new Error('Tool execution failed. Check saved changes before retrying.', { cause: error })
 }
 
 /**
@@ -188,10 +224,14 @@ function capToolOutputs<TOOLS extends ToolSet>(tools: TOOLS | undefined): TOOLS 
 async function* capFinalYield(iterable: AsyncIterable<unknown>): AsyncGenerator<unknown> {
   let last: unknown
   let yielded = false
-  for await (const value of iterable) {
-    last = value
-    yielded = true
-    yield value
+  try {
+    for await (const value of iterable) {
+      last = value
+      yielded = true
+      yield value
+    }
+  } catch (error) {
+    rethrowToolFailure(error)
   }
   if (!yielded) return
   const capped = capToolResultSize(last, DEFAULT_CONTEXT_CONFIG.toolResultCap)
@@ -287,123 +327,4 @@ function limitToolExecutions<TOOLS extends ToolSet>(
       ]
     }),
   ) as TOOLS
-}
-
-export interface DeepSpaceAgentDiagnosticContext {
-  profile?: DeepSpaceAgentProfileId
-  provider?: string
-  modelId?: string
-}
-
-/** At most this many entries: the context line plus the error chain. */
-const MAX_ERROR_DETAILS = 8
-
-/** Preserve safe structured provider diagnostics in bounded Worker logs. */
-export function deepSpaceAgentErrorSummary(
-  error: unknown,
-  context: DeepSpaceAgentDiagnosticContext = {},
-): string {
-  const details = [contextSummary(context)].filter((part) => part !== '')
-  for (const current of errorChain(error)) {
-    if (details.length >= MAX_ERROR_DETAILS) break
-    details.push(describeError(current))
-  }
-  return details.join(' <- ') || 'Unknown error'
-}
-
-function contextSummary({ profile, provider, modelId }: DeepSpaceAgentDiagnosticContext): string {
-  return [
-    profile ? `profile=${profile}` : undefined,
-    provider ? `provider=${safeLogToken(provider)}` : undefined,
-    modelId ? `model=${safeLogToken(modelId)}` : undefined,
-  ]
-    .filter(Boolean)
-    .join(' ')
-}
-
-function describeError(current: unknown): string {
-  if (typeof current !== 'object' || current === null) return String(current)
-  const record = current as Record<string, unknown>
-  const name =
-    typeof record.name === 'string' ? record.name : current instanceof Error ? current.name : undefined
-  const parts = [
-    name === undefined ? undefined : `name=${safeLogToken(name)}`,
-    safeErrorMessage(current, record),
-    typeof record.statusCode === 'number' ? `status=${record.statusCode}` : undefined,
-    typeof record.code === 'string' ? `code=${safeLogToken(record.code)}` : undefined,
-    typeof record.requestId === 'string' ? `requestId=${safeLogToken(record.requestId)}` : undefined,
-    ...safeProviderResponseMetadata(record.responseBody),
-  ].filter(Boolean)
-  return parts.join(' ') || Object.prototype.toString.call(current)
-}
-
-function safeErrorMessage(current: object, record: Record<string, unknown>): string | undefined {
-  if (record.responseBody !== undefined) return undefined
-  const message = current instanceof Error ? current.message : record.message
-  if (typeof message !== 'string' || !message.trim()) return undefined
-  return `message=${safeLogText(message)}`
-}
-
-function safeProviderResponseMetadata(responseBody: unknown): string[] {
-  if (typeof responseBody !== 'string') return []
-  try {
-    const parsed = JSON.parse(responseBody) as Record<string, unknown>
-    const error =
-      parsed.error && typeof parsed.error === 'object'
-        ? (parsed.error as Record<string, unknown>)
-        : undefined
-    const code =
-      typeof error?.code === 'string'
-        ? error.code
-        : typeof error?.type === 'string'
-          ? error.type
-          : undefined
-    const requestId = typeof parsed.request_id === 'string' ? parsed.request_id : undefined
-    const message = typeof error?.message === 'string' ? error.message : ''
-    return [
-      code ? `upstreamCode=${safeLogToken(code)}` : undefined,
-      requestId ? `upstreamRequestId=${safeLogToken(requestId)}` : undefined,
-      providerHint(code, message),
-    ].filter((part): part is string => Boolean(part))
-  } catch {
-    return []
-  }
-}
-
-/**
- * Providers answer region and policy blocks with codes that read like auth
- * failures (`forbidden`, `permission_error`). Name the usual cause so a
- * developer checks where the request came from before rotating keys.
- */
-function providerHint(code: string | undefined, message: string): string | undefined {
-  const text = `${code ?? ''} ${message}`.toLowerCase()
-  // The providers' own wording for a location block, not any mention of a
-  // "region" (a model or bucket region in an unrelated error).
-  if (/unsupported_country|unsupported_region|country, region,? or territory|not (available|supported) in your (country|region|location)/.test(text)) {
-    return 'hint=provider_region_blocked (the provider refuses the region the request reached Cloudflare from; callers there see the same, deployed or not)'
-  }
-  if (code === 'forbidden' || code === 'permission_error' || code === 'permission_denied') {
-    return 'hint=provider_refused (often a region or account policy block rather than a bad key; compare with a call from another region)'
-  }
-  return undefined
-}
-
-function safeLogToken(value: string): string {
-  return value.replace(/[^a-zA-Z0-9._:/-]/g, '_').slice(0, 120)
-}
-
-function safeLogText(value: string): string {
-  const withoutControlCharacters = Array.from(value, (character) => {
-    const codePoint = character.codePointAt(0) ?? 0
-    return codePoint <= 31 || codePoint === 127 ? ' ' : character
-  }).join('')
-
-  return withoutControlCharacters
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    .replace(
-      /\b(api[_ -]?key|authorization|password|secret|token)\b\s*[:=]\s*\S+/gi,
-      '$1=[redacted]',
-    )
-    .trim()
-    .slice(0, 300)
 }

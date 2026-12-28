@@ -82,7 +82,12 @@ const DEFAULT_MODELS: ModelOption[] = listDeepSpaceAgentModels('application').ma
   provider: model.providerLabel,
 }))
 
-export function ChatPanel({
+export function ChatPanel(props: ChatPanelProps) {
+  // A different signed-in user must never inherit the previous draft or request.
+  return <ChatSession key={props.userId} {...props} />
+}
+
+function ChatSession({
   chatId,
   userId,
   onChatCreated,
@@ -95,7 +100,7 @@ export function ChatPanel({
 }: ChatPanelProps) {
   const model = useModelSelection(modelOptions ?? DEFAULT_MODELS)
   const { activeChatId, handleChatCreated } = useKeptChatId(chatId, onChatCreated)
-  const { send, stop, retry, isLoading, error, inFlight } = useStreamingChat({
+  const { send, stop, isLoading, error, inFlight, input, setInput } = useStreamingChat({
     chatId: activeChatId,
     modelId: model.modelId,
     onChatCreated: handleChatCreated,
@@ -103,7 +108,6 @@ export function ChatPanel({
   const messages = useChatMessages(activeChatId, userId, inFlight)
   const scrollRef = useStickToBottom(isLoading, messages)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const [input, setInput] = useState('')
 
   function selectPrompt(prompt: string) {
     setInput(prompt)
@@ -133,7 +137,7 @@ export function ChatPanel({
         )}
       </div>
 
-      {error && <ChatError message={error.message} onRetry={retry} padding={horizontalPadding} />}
+      {error && <ChatError message={error.message} padding={horizontalPadding} />}
 
       <ChatComposer
         inputRef={inputRef}
@@ -316,25 +320,18 @@ function useAutosize(inputRef: RefObject<HTMLTextAreaElement | null>, value: str
 
 function ChatError({
   message,
-  onRetry,
   padding,
 }: {
   message: string
-  onRetry: () => void
   padding: string
 }) {
   return (
     <div className={`mx-auto mb-2 w-full max-w-[44rem] ${padding}`} role="alert">
       <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive">
         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-        <div className="flex-1 text-[13px] leading-relaxed">{message}</div>
-        <button
-          type="button"
-          onClick={onRetry}
-          className="rounded-md border border-destructive/30 px-2 py-0.5 text-[12px] font-medium transition-colors hover:bg-destructive/10"
-        >
-          Retry
-        </button>
+        <div className="flex-1 text-[13px] leading-relaxed">
+          {message} Check any saved changes before sending again.
+        </div>
       </div>
     </div>
   )

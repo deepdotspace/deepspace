@@ -6,7 +6,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react'
-import { parseSseLine } from '../../client/ai-stream'
+import { readAiStream } from '../../client/ai-stream'
 import { documentationPublicPath } from '../routing'
 import { documentationSubject } from '../text'
 import { completedDocumentationAssistantTranscript } from './assistant-transcript'
@@ -173,37 +173,24 @@ export function DocumentationAssistant({
         const body = await response.json().catch(() => null) as { error?: string } | null
         throw new Error(body?.error ?? `Assistant unavailable (${response.status})`)
       }
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
       let answer = ''
-      const consumeLine = (line: string): void => {
-        const data = parseSseLine(line)
-        if (!data) return
-        if (data.type === 'text-delta' && typeof data.delta === 'string') {
-          answer += data.delta
+      for await (const action of readAiStream(response.body)) {
+        if (action.type === 'append-text') {
+          answer += action.delta
           setMessages((current) => current.map((message) => message.id === answerId ? { ...message, text: answer, state: 'streaming', status: undefined } : message))
-        } else if (data.type === 'tool-input-available') {
-          const status = data.toolName === 'documentation_read'
+        } else if (action.type === 'upsert-tool-call') {
+          const status = action.toolName === 'documentation_read'
             ? 'Reading the relevant source pages…'
             : 'Searching this documentation…'
           setMessages((current) => current.map((message) => message.id === answerId ? { ...message, status } : message))
-        } else if (data.type === 'tool-output-available') {
+        } else if (action.type === 'finalize-tool-call') {
           setMessages((current) => current.map((message) => message.id === answerId ? { ...message, status: 'Reviewing the source material…' } : message))
-        } else if (data.type === 'error') {
-          throw new Error(typeof data.errorText === 'string' ? data.errorText : 'The assistant stream failed.')
+        } else if (action.type === 'stream-error') {
+          throw new Error(action.errorText)
+        } else if (action.type === 'abort') {
+          throw new Error('The response was interrupted.')
         }
       }
-      while (true) {
-        const chunk = await reader.read()
-        if (chunk.done) break
-        buffer += decoder.decode(chunk.value, { stream: true })
-        const lines = buffer.split(/\r?\n/)
-        buffer = lines.pop() ?? ''
-        for (const line of lines) consumeLine(line)
-      }
-      buffer += decoder.decode()
-      consumeLine(buffer)
       setMessages((current) => current.map((message) => message.id === answerId ? { ...message, text: answer || 'No answer was returned.', state: undefined } : message))
     } catch (error) {
       const message = timedOut

@@ -9,7 +9,7 @@
 
 import { generateText, type ModelMessage } from 'ai'
 import { DEEPSPACE_AI_DEFAULTS } from '../../shared/ai-models'
-import { loggableError } from '../../shared/log-events'
+import { deepSpaceAgentErrorSummary } from './agent-errors'
 import { createDeepSpaceAI, type DeepSpaceAIEnv } from './ai'
 
 export interface ChatTurn {
@@ -393,7 +393,10 @@ export function turnsToCoreMessages(turns: ChatTurn[]): ModelMessage[] {
  * persist on `ai-messages` rows. Reads `c.input` / `c.output` (v5 wire
  * names) and unwraps `output`'s tagged-union via `unwrapToolOutput`.
  */
-export function buildUiParts(responseMessages: ModelMessage[]): unknown[] {
+export function buildUiParts(
+  responseMessages: ModelMessage[],
+  { includeText = true }: { includeText?: boolean } = {},
+): unknown[] {
   const toolResults = new Map<string, unknown>()
   for (const msg of responseMessages) {
     if (msg.role !== 'tool' || !Array.isArray(msg.content)) continue
@@ -407,20 +410,17 @@ export function buildUiParts(responseMessages: ModelMessage[]): unknown[] {
   for (const msg of responseMessages) {
     if (msg.role !== 'assistant') continue
     if (typeof msg.content === 'string') {
-      if (msg.content) parts.push({ type: 'text', text: msg.content })
+      if (includeText && msg.content) parts.push({ type: 'text', text: msg.content })
       continue
     }
     if (!Array.isArray(msg.content)) continue
     for (const c of msg.content) {
-      if (c.type === 'text' && typeof c.text === 'string' && c.text) {
+      if (includeText && c.type === 'text' && typeof c.text === 'string' && c.text) {
         parts.push({ type: 'text', text: c.text })
       } else if (c.type === 'tool-call') {
         const result = toolResults.get(c.toolCallId)
         if (result === undefined) {
-          // onFinish only fires on a successful stream, so every tool-call
-          // should have a paired tool-result. If one is missing (provider
-          // quirk, mid-step failure), drop the half-state invocation —
-          // turnsToCoreMessages would drop it on the next turn anyway.
+          // A failed step may have no result. Only paired calls can be replayed.
           continue
         }
         parts.push({
@@ -529,7 +529,7 @@ export async function prepareMessagesWithCompaction(
       }
     } catch (err) {
       console.error(
-        `prepareMessagesWithCompaction: summarizer failed, falling back to sliding window: ${loggableError(err)}`,
+        `prepareMessagesWithCompaction: summarizer failed, falling back to sliding window: ${deepSpaceAgentErrorSummary(err)}`,
       )
     }
   } else {

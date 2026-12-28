@@ -3,19 +3,16 @@ import {
   useEffect,
   useRef,
   useState,
-  type Dispatch,
-  type SetStateAction,
 } from 'react'
 import {
-  decodeAiStreamChunk,
   getAuthToken,
-  parseSseLine,
+  readAiStream,
   type AiStreamAction,
 } from 'deepspace'
 
 export type ToolInvocation = {
   toolName: string
-  state: 'call' | 'result'
+  state: 'call' | 'result' | 'interrupted'
   args?: unknown
   result?: unknown
 }
@@ -107,11 +104,20 @@ export function reduceStreamMessages(
 
     case 'stream-error':
     case 'abort':
-      // Preserve partial text or a tool row the user has already seen, but do
-      // not leave an empty failed/stopped assistant occupying layout space.
-      return messages.filter(
-        (message) => message.id !== assistantId || message.parts.length > 0,
-      )
+      // A disconnected client cannot know whether an in-progress write
+      // committed. Leave completed results alone and stop pending indicators.
+      return messages.flatMap((message) => {
+        if (message.id !== assistantId) return [message]
+        // A provider error can precede tool events. Keep the empty
+        // assistant until the stream settles so late receipts have a home.
+        if (!message.parts.length) return action.type === 'abort' ? [] : [message]
+        const parts = message.parts.map((part): MessagePart =>
+          part.type === 'tool-invocation' && part.toolInvocation.state === 'call'
+            ? { ...part, toolInvocation: { ...part.toolInvocation, state: 'interrupted' } }
+            : part,
+        )
+        return [{ ...message, parts }]
+      })
 
     default: {
       const exhaustive: never = action
@@ -179,50 +185,60 @@ export function useStreamingChat({
   const [inFlight, setInFlight] = useState<InFlightMessage[]>([])
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<Error | null>(null)
-  const isLoadingRef = useRef(false)
-  const abortRef = useRef<AbortController | null>(null)
-  const assistantIdRef = useRef<string | null>(null)
-  const lastSendRef = useRef<string | null>(null)
+  const active = useRef<{ controller: AbortController; assistantId?: string } | null>(null)
+  const [input, setInput] = useState('')
+  const promotedChat = useRef<string | null>(null)
   const previousChatIdRef = useRef<string | null>(chatId)
 
   useEffect(() => {
     const previousChatId = previousChatIdRef.current
     previousChatIdRef.current = chatId
-    // `null -> id` is the auto-create promotion during the first send. Every
-    // transition away from a real id is a genuine switch and aborts its turn.
-    if (previousChatId !== null && previousChatId !== chatId) {
-      abortRef.current?.abort()
-      setInFlight([])
-    }
+    if (previousChatId === chatId) return
+    // Only the id returned by this send's create request is a promotion.
+    // Selecting an existing chat while creation is pending cancels the send.
+    const promoted = previousChatId === null && chatId === promotedChat.current
+    promotedChat.current = null
+    if (promoted) return
+    active.current?.controller.abort()
+    active.current = null
+    setIsLoading(false)
+    setInFlight([])
+    setError(null)
+    setInput('')
   }, [chatId])
 
-  useEffect(() => () => abortRef.current?.abort(), [])
+  useEffect(() => () => active.current?.controller.abort(), [])
 
   const send = useCallback(
     async (content: string) => {
       // Claim the slot synchronously so two first sends cannot create two chats.
-      if (isLoadingRef.current) return
-      isLoadingRef.current = true
+      if (active.current) return
+      const controller = new AbortController()
+      const request: { controller: AbortController; assistantId?: string } = { controller }
+      active.current = request
       setIsLoading(true)
       setError(null)
-      lastSendRef.current = content
 
-      const controller = new AbortController()
-      abortRef.current = controller
-      let assistantId: string | null = null
+      function reportFailure(error: Error) {
+        setError(error)
+        // Let the user inspect the prompt and completed writes before resending.
+        setInput((draft) => draft || content)
+      }
+
       try {
         let activeChatId = chatId
         if (!activeChatId) {
           activeChatId = await createChat(controller.signal)
           if (controller.signal.aborted) return
+          promotedChat.current = activeChatId
           onChatCreated?.(activeChatId)
         }
 
         const localTimestamp = Date.now()
         const userMessageId =
           `usr-${localTimestamp}-${Math.random().toString(36).slice(2, 8)}`
-        assistantId = `asst-pending-${localTimestamp}`
-        assistantIdRef.current = assistantId
+        const assistantId = `asst-pending-${localTimestamp}`
+        request.assistantId = assistantId
         setInFlight([
           {
             id: userMessageId,
@@ -241,6 +257,7 @@ export function useStreamingChat({
         ])
 
         const token = await getAuthToken()
+        if (controller.signal.aborted) return
         const response = await fetch('/api/ai/chat', {
           method: 'POST',
           headers: authHeaders(token),
@@ -259,6 +276,7 @@ export function useStreamingChat({
           throw new Error(detail || `Request failed: ${response.status}`)
         }
 
+        if (controller.signal.aborted) return
         const serverId = response.headers.get('X-Asst-Id')
         if (serverId) {
           setInFlight((messages) =>
@@ -268,39 +286,45 @@ export function useStreamingChat({
           )
         }
 
-        await consumeStream(response.body, assistantId, setInFlight, setError)
+        let failed = false
+        for await (const action of readAiStream(response.body)) {
+          if (controller.signal.aborted) return
+          setInFlight((messages) => reduceStreamMessages(messages, action, assistantId))
+          if (action.type === 'stream-error') {
+            failed = true
+            reportFailure(new Error(action.errorText))
+          }
+          if (action.type === 'abort') reportFailure(new Error('The response was interrupted.'))
+        }
+        if (failed && !controller.signal.aborted) {
+          setInFlight((messages) => reduceStreamMessages(messages, { type: 'abort' }, assistantId))
+        }
       } catch (cause) {
-        const streamError = toError(cause)
-        // A local abort does not necessarily deliver an SSE `abort` event.
-        // Apply the same overlay rule immediately for stop and transport errors.
+        if (controller.signal.aborted) return
+        const { assistantId } = request
         if (assistantId) {
-          const failedAssistantId = assistantId
           setInFlight((messages) =>
-            reduceStreamMessages(messages, { type: 'abort' }, failedAssistantId),
+            reduceStreamMessages(messages, { type: 'abort' }, assistantId),
           )
         }
-        if (streamError.name !== 'AbortError') {
-          console.error('[chat] STREAM error', {
-            name: streamError.name,
-            message: streamError.message,
-          })
-          setError(streamError)
-        }
+        reportFailure(toError(cause))
       } finally {
-        if (assistantId && assistantIdRef.current === assistantId) {
-          assistantIdRef.current = null
+        // A stopped request may finish after another send has claimed the slot.
+        if (active.current === request) {
+          active.current = null
+          setIsLoading(false)
         }
-        if (abortRef.current === controller) abortRef.current = null
-        isLoadingRef.current = false
-        setIsLoading(false)
       }
     },
     [chatId, modelId, onChatCreated],
   )
 
   const stop = useCallback(() => {
-    abortRef.current?.abort()
-    const assistantId = assistantIdRef.current
+    if (!active.current) return
+    const { controller, assistantId } = active.current
+    controller.abort()
+    active.current = null
+    setIsLoading(false)
     if (assistantId) {
       setInFlight((messages) =>
         reduceStreamMessages(messages, { type: 'abort' }, assistantId),
@@ -308,15 +332,12 @@ export function useStreamingChat({
     }
   }, [])
 
-  const retry = useCallback(() => {
-    if (lastSendRef.current) void send(lastSendRef.current)
-  }, [send])
-
-  return { send, stop, retry, isLoading, error, inFlight }
+  return { send, stop, isLoading, error, inFlight, input, setInput }
 }
 
 async function createChat(signal: AbortSignal): Promise<string> {
   const token = await getAuthToken()
+  signal.throwIfAborted()
   const response = await fetch('/api/ai/chats', {
     method: 'POST',
     headers: authHeaders(token),
@@ -336,60 +357,6 @@ function authHeaders(token: string | null): Record<string, string> {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   }
-}
-
-async function consumeStream(
-  body: ReadableStream<Uint8Array>,
-  assistantId: string,
-  setInFlight: Dispatch<SetStateAction<InFlightMessage[]>>,
-  setError: Dispatch<SetStateAction<Error | null>>,
-) {
-  const reader = body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() ?? ''
-    for (const line of lines) {
-      applySseLine(line, assistantId, setInFlight, setError)
-    }
-  }
-
-  buffer += decoder.decode()
-  applySseLine(buffer, assistantId, setInFlight, setError)
-}
-
-function applySseLine(
-  line: string,
-  assistantId: string,
-  setInFlight: Dispatch<SetStateAction<InFlightMessage[]>>,
-  setError: Dispatch<SetStateAction<Error | null>>,
-) {
-  const chunk = parseSseLine(line)
-  if (!chunk) return
-  const action = decodeAiStreamChunk(chunk)
-  if (!action) return
-
-  if (action.type === 'stream-error') {
-    console.error('[chat] STREAM error', action.errorText)
-    setError(new Error(action.errorText))
-  } else if (action.type === 'fail-tool-input') {
-    console.error('[chat] STREAM tool-input-error', {
-      toolCallId: action.toolCallId,
-      errorText: action.errorText,
-    })
-  } else if (action.type === 'fail-tool-output') {
-    console.error('[chat] STREAM tool-output-error', {
-      toolCallId: action.toolCallId,
-      errorText: action.errorText,
-    })
-  }
-
-  setInFlight((messages) => reduceStreamMessages(messages, action, assistantId))
 }
 
 function toError(cause: unknown): Error {

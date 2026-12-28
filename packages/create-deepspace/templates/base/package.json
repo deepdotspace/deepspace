@@ -22,6 +22,7 @@
     "test:smoke": "deepspace test run smoke",
     "test:api": "deepspace test run api",
     "test:e2e": "deepspace test run e2e",
+    "test:agent": "vitest run --mode offline-agent src/ai/agent.test.ts",
     "test:unit": "vitest run --passWithNoTests",
     "test:watch": "vitest",
     "validate": "tsc --noEmit && vitest run --passWithNoTests",

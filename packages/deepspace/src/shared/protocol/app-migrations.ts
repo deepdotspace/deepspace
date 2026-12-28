@@ -85,6 +85,12 @@ export const LOCAL_DEBUG_ROUTES_MIGRATION_ID = '2026-12-local-debug-routes'
 /** Discovery metadata and worker entry hints live in app-owned scaffold files. */
 export const AGENT_DISCOVERY_MIGRATION_ID = '2026-12-agent-discovery'
 
+/** App-owned chat routes and panels control error disclosure and recovery. */
+export const CHAT_STREAM_RECOVERY_MIGRATION_ID = '2026-12-chat-stream-recovery'
+
+/** Static asset rules and viewport sizing live in each generated app. */
+export const PREVIEW_VIEWPORT_MIGRATION_ID = '2026-12-preview-viewport'
+
 export type AppMigrationIdsValidation =
   | { valid: true; ids: string[] }
   | { valid: false; reason: string }

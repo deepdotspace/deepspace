@@ -172,10 +172,12 @@ export default defineConfig([
     external: [/^node:.*/],
   },
   {
-    // `testing` carries the Playwright fixture; `testing/mcp` is the
-    // dependency-free MCP wire client, a separate entry so importing it
-    // never loads @playwright/test.
-    entry: { testing: 'src/testing/index.ts', 'testing-mcp': 'src/testing/mcp.ts' },
+    // The scripted AI provider and MCP client never load Playwright.
+    entry: {
+      testing: 'src/testing/index.ts',
+      'testing-ai': 'src/testing/ai.ts',
+      'testing-mcp': 'src/testing/mcp.ts',
+    },
     format: ['esm'],
     dts: true,
     sourcemap: true,

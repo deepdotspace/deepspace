@@ -20,6 +20,9 @@ export default defineConfig({
     // the generated app and keep local dev/test startup deterministic.
     cloudflare({
       inspectorPort: false,
+      // Apply the app's public/_headers and _redirects in dev and browser
+      // tests, including the frame policy on client-side routes.
+      experimental: { headersAndRedirectsDevModeSupport: true },
     }),
     // The app id `define`, the preview-secret cleanup, and the client dedupe
     // hint — all shipped by the SDK so a fix to any of them arrives with a

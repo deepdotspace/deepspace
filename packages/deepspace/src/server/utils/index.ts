@@ -35,6 +35,7 @@ export { integrationPath, splitIntegrationEndpoint } from './integration-path'
 export { resolveAppMembership, resolveAppRole, type AppMembership } from './app-role'
 export { createDeepSpaceAI, type DeepSpaceAIEnv, type DeepSpaceAIOptions } from './ai'
 export * from './agent'
+export * from './agent-errors'
 export {
   callableFromSandbox,
   codeExecutionTool,

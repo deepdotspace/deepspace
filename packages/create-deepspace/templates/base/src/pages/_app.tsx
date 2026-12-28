@@ -29,8 +29,8 @@ export default function App() {
         {/* data-testid="app-root" is the canonical "app shell mounted" hook,
             present on every page (static and dynamic). Don't rename without
             updating templates/tests. */}
-        <div data-testid="app-root" className="min-h-screen bg-background text-foreground">
-          <Suspense fallback={<div className="flex items-center justify-center min-h-screen text-muted-foreground">Loading...</div>}>
+        <div data-testid="app-root" className="min-h-dvh bg-background text-foreground">
+          <Suspense fallback={<div className="flex items-center justify-center min-h-dvh text-muted-foreground">Loading...</div>}>
             <Outlet />
           </Suspense>
         </div>
@@ -53,7 +53,7 @@ export function Catch() {
 /** Root fallback shown while Generouted loads the first lazy route module. */
 export function HydrateFallback() {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+    <div className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground">
       Loading...
     </div>
   )

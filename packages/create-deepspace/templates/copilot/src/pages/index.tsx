@@ -30,7 +30,7 @@ export default function Landing() {
       <Seo {...seo} path="/" />
       <div
         data-testid="static-landing"
-        className="flex min-h-screen flex-col items-center justify-center gap-4 px-6 text-center"
+        className="flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center"
       >
         <p className="text-sm uppercase tracking-widest text-muted-foreground">{APP_NAME}</p>
         <h1 className="text-3xl font-semibold tracking-tight text-foreground">Landing page</h1>

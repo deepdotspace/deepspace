@@ -37,13 +37,9 @@ const LANDING_CSS = `@layer base {
     position: relative;
     z-index: 1;
     height: 100dvh;
-    height: 100vh;
     overflow-y: auto;
     overflow-x: hidden;
     scroll-behavior: smooth;
-  }
-  @supports (height: 100dvh) {
-    .scrollable-content-layer { height: 100dvh; }
   }
 }
 @keyframes gradient-shimmer {
@@ -345,7 +341,7 @@ function HeroSection() {
 
   return (
     <section ref={heroRef} className="relative">
-      <div className="min-h-screen flex flex-col items-center justify-center px-6">
+      <div className="min-h-dvh flex flex-col items-center justify-center px-6">
         <div className="relative z-10 max-w-4xl mx-auto text-center">
           <motion.div initial={{ opacity: 0, y: 20, scale: 0.9 }} animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ duration: 0.6, delay: 0.1, ease: [0.25, 0.4, 0.25, 1] }} className="mb-8">
             <span className={cn('inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-medium tracking-wide uppercase', 'bg-foreground/[0.06] backdrop-blur-sm border border-foreground/[0.1]', 'text-muted-foreground')}>
@@ -589,7 +585,7 @@ export default function LandingPage() {
   }, [])
 
   return (
-    <div className="relative h-screen overflow-hidden bg-background">
+    <div className="relative h-dvh overflow-hidden bg-background">
       {LANDING_BG_URL && (
         <div className="fixed-bg-layer">
           <div className="absolute inset-0 bg-cover bg-center bg-no-repeat" style={{ backgroundImage: `url(${LANDING_BG_URL})` }} />

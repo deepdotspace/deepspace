@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest'
-import { assistantFailureMessage } from '../assistant-routes'
+import { deepSpaceAgentErrorMessage } from '../../../server/utils/agent-errors'
 
-describe('assistantFailureMessage', () => {
-  it('tells an asker who is out of credits so, wherever the 402 sits in the error chain', () => {
+describe('documentation assistant failure messages', () => {
+  it('identifies wrapped billing failures without attributing a specific payer', () => {
     const direct = { name: 'AI_APICallError', statusCode: 402 }
     const retried = { name: 'AI_RetryError', lastError: { statusCode: 402 } }
     const wrapped = new Error('stream failed', { cause: { errors: [{ statusCode: 402 }] } })
     for (const error of [direct, retried, wrapped]) {
-      expect(assistantFailureMessage(error)).toMatch(/out of AI credits/)
+      expect(deepSpaceAgentErrorMessage(error, 'documentation')).toMatch(/billing.*402/)
     }
   })
 
   it('keeps the generic message for every other failure', () => {
-    expect(assistantFailureMessage({ statusCode: 503 })).toBe(
+    expect(deepSpaceAgentErrorMessage({ statusCode: 503 }, 'documentation')).toBe(
       'The documentation assistant could not complete this response.',
     )
-    expect(assistantFailureMessage(new Error('boom'))).toBe(
+    expect(deepSpaceAgentErrorMessage(new Error('boom'), 'documentation')).toBe(
       'The documentation assistant could not complete this response.',
     )
   })

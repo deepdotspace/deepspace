@@ -16,7 +16,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-async function buildPages(noindex: boolean) {
+async function buildPages(noindex: boolean, routes = ['/', '/excluded']) {
   const root = mkdtempSync(join(tmpdir(), 'scaffold-seo-'))
   dirs.push(root)
   const client = join(root, 'dist/client')
@@ -29,7 +29,7 @@ async function buildPages(noindex: boolean) {
     mkdirSync(ssrDir, { recursive: true })
     writeFileSync(join(ssrDir, 'entry.mjs'), `
       export const seo = { origin: 'https://example.test', noindex: ${noindex} };
-      export const PRERENDER_ROUTES = ['/', '/excluded'];
+      export const PRERENDER_ROUTES = ${JSON.stringify(routes)};
       export function render(route) {
         return '<title>Public page</title><meta name="description" content="A real page"/>' +
           (route === '/excluded' ? '<meta content="noindex, nofollow" name="robots"/>' : '') +
@@ -50,6 +50,14 @@ async function buildPages(noindex: boolean) {
 }
 
 describe('prerender indexing policy', () => {
+  it('serves the same recoverable shell at the root of a client-only app', async () => {
+    const client = await buildPages(true, [])
+    const shell = readFileSync(join(client, '_spa.html'), 'utf8')
+    expect(shell).toContain('entryFailed')
+    expect(shell).toContain('noindex')
+    expect(readFileSync(join(client, 'index.html'), 'utf8')).toBe(shell)
+  })
+
   it('keeps excluded pages accessible but omits them from the sitemap', async () => {
     const client = await buildPages(false)
     const sitemap = readFileSync(join(client, 'sitemap.xml'), 'utf8')

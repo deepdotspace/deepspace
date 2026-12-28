@@ -11,6 +11,13 @@
 
 import { isPausedResponse, markAppAvailable, markAppPaused } from '../platform/app-availability'
 
+// srcdoc can have a null URL origin even when it inherits its parent's
+// origin. Conversely a sandbox can have a normal URL but an opaque origin.
+// Neither is an app document that should initiate a sign-in or token fetch.
+export function isInlineOrOpaqueDocument(): boolean {
+  return typeof window !== 'undefined' && (window.location?.origin === 'null' || window.origin === 'null')
+}
+
 let cachedToken: string | null = null
 let tokenExpiry = 0
 let sessionGeneration = 0
@@ -38,7 +45,7 @@ function extractExpiry(token: string): number {
  * and refreshed 30s before expiry.
  */
 export async function getAuthToken(): Promise<string | null> {
-  if (typeof window === 'undefined') return null
+  if (typeof window === 'undefined' || isInlineOrOpaqueDocument()) return null
 
   // Return cached token if still valid (30s buffer)
   if (cachedToken && Date.now() < tokenExpiry - 30_000) {

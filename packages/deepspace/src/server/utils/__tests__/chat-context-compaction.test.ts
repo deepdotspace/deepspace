@@ -133,6 +133,7 @@ describe('prepareMessagesWithCompaction', () => {
     const out = await prepareMessagesWithCompaction(msgs, smallConfig, { summarizer })
     expect(summarizer).toHaveBeenCalled()
     expect(errSpy).toHaveBeenCalled()
+    expect(JSON.stringify(errSpy.mock.calls)).not.toContain('summarizer down')
     expect(out.newSummary).toBeUndefined()
     expect(out.messages.length).toBeGreaterThanOrEqual(smallConfig.minKept)
     errSpy.mockRestore()

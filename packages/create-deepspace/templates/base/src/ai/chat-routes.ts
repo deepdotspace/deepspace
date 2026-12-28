@@ -13,8 +13,10 @@
  */
 
 import type { Context, Hono } from 'hono'
-import { createUIMessageStreamResponse, toUIMessageStream, type ModelMessage } from 'ai'
+import { createUIMessageStreamResponse, NoOutputGeneratedError, toUIMessageStream, type ModelMessage } from 'ai'
 import {
+  AgentToolError,
+  deepSpaceAgentErrorMessage,
   deepSpaceAgentErrorSummary,
   prepareMessagesWithCompaction,
   listDeepSpaceAgentModels,
@@ -269,11 +271,14 @@ export function registerAiChatRoutes(
     // which broke for users whose clock was ahead of the server.
     const asstId = `asst-${Date.now()}-${crypto.randomUUID()}`
 
-    // Save the finished turn: every step's messages (tool calls included), not
-    // just the final step's. Called on normal completion and when the request
-    // is aborted after at least one step completed.
-    const persistTurn = async (text: string, responseMessages: ModelMessage[]): Promise<void> => {
-      const parts = buildUiParts(responseMessages)
+    // A stream can fail after a tool has already written. Keep its paired
+    // result for replay, but never save unfinished prose as a completed answer.
+    const persistTurn = async (
+      responseMessages: ModelMessage[],
+      completedText: string | undefined,
+    ): Promise<void> => {
+      const parts = buildUiParts(responseMessages, { includeText: completedText !== undefined })
+      const text = completedText ?? ''
       if (text.trim() === '' && parts.length === 0) {
         console.warn('[ai-chat] FINISH empty turn, skipping persist')
         return
@@ -348,6 +353,16 @@ export function registerAiChatRoutes(
       })
     }
 
+    // A malformed provider event can be followed by a normal stop. Once
+    // this turn has reported a stream error, never replay its prose.
+    let streamFailed = false
+    // An empty continuation raises NoOutputGeneratedError without calling
+    // onEnd or onAbort. Keep completed steps available to that error path.
+    const completedMessages: ModelMessage[] = []
+    let persistence: Promise<void> | undefined
+    function saveOnce(messages: ModelMessage[], text?: string): Promise<void> {
+      return persistence ??= persistTurn(messages, streamFailed ? undefined : text)
+    }
     const { result } = streamDeepSpaceAgent(c.env, {
       profile: 'application',
       modelId: usedModelId,
@@ -358,17 +373,25 @@ export function registerAiChatRoutes(
       // Cancel provider and tool work with the request. `onAbort` then saves
       // any completed steps; a zero-step abort saves nothing.
       abortSignal: c.req.raw.signal,
+      onStepEnd: ({ response }) => {
+        completedMessages.push(...response.messages)
+      },
       onError: ({ error }) => {
+        streamFailed = true
         console.error(
           `[ai-chat] stream error: ${deepSpaceAgentErrorSummary(error, diagnosticContext)}`,
         )
+        if (NoOutputGeneratedError.isInstance(error)) return saveOnce(completedMessages)
       },
-      onEnd: ({ text, responseMessages }) => persistTurn(text, responseMessages as ModelMessage[]),
+      onEnd: ({ text, responseMessages, finishReason }) => {
+        const unconfirmed = finishReason === 'error' || finishReason === 'other'
+        return saveOnce(responseMessages, unconfirmed ? undefined : text)
+      },
       // AI SDK skips `onEnd` on abort; keep the steps that did complete.
       onAbort: ({ steps }) => {
         const last = steps.at(-1)
         if (!last) return
-        return persistTurn(last.text, steps.flatMap((step) => step.response.messages) as ModelMessage[])
+        return saveOnce(steps.flatMap((step) => step.response.messages), last.text)
       },
     })
 
@@ -388,12 +411,8 @@ export function registerAiChatRoutes(
         // the UI gains a "thinking" disclosure block.
         sendReasoning: false,
         onError: (error: unknown): string => {
-          // The return value becomes the user-visible `errorText` for every
-          // `tool-input-error` / `tool-output-error` chunk and stream-level
-          // error. Surface the real message so RBAC denials and validation
-          // failures are debuggable; log full detail server-side.
-          console.error(`[ai-chat] response error: ${loggableError(error)}`)
-          return error instanceof Error ? error.message : String(error)
+          console.error(`[ai-chat] response error: ${deepSpaceAgentErrorSummary(error, diagnosticContext)}`)
+          return error instanceof AgentToolError ? error.message : deepSpaceAgentErrorMessage(error)
         },
       }),
     })

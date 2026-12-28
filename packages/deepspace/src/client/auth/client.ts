@@ -10,24 +10,24 @@
 
 import { createAuthClient } from 'better-auth/react'
 import { organizationClient, twoFactorClient } from 'better-auth/client/plugins'
-import { clearAuthToken } from './token'
+import { clearAuthToken, isInlineOrOpaqueDocument } from './token'
 import { signInSocial, socialSignInClient } from './social-sign-in'
 
-/**
- * Auth base URL — always same-origin.
- * The app's worker.ts proxies /api/auth/* to the auth-worker.
- */
-function getBaseURL(): string {
-  if (typeof window !== 'undefined') {
-    return window.location.origin
-  }
-  return ''
-}
-
-export const authClient = createAuthClient({
-  baseURL: getBaseURL(),
+// Better Auth validates the URL during construction. Keep the client out
+// of inline previews so importing unrelated SDK helpers works there. Never
+// guess an auth origin from a parent, referrer or base element.
+const client = isInlineOrOpaqueDocument() ? null : createAuthClient({
+  baseURL: typeof window === 'undefined' ? '' : window.location.origin,
   plugins: [organizationClient(), twoFactorClient(), socialSignInClient()],
 })
+
+function requireAppOrigin(): never {
+  throw new Error('DeepSpace authentication needs an app origin. Sign in from the parent app.')
+}
+
+// The public client has dynamic plugin methods. Refuse any direct access in
+// an isolated document, without manufacturing a client with a fallback URL.
+export const authClient = client ?? new Proxy({} as NonNullable<typeof client>, { get: requireAppOrigin })
 
 /** `signIn.email` from Better Auth; `signIn.social` navigates through the app's redirect route. */
 export interface DeepSpaceSignIn {
@@ -35,13 +35,10 @@ export interface DeepSpaceSignIn {
   social: typeof signInSocial
 }
 
-export const signIn: DeepSpaceSignIn = authClient.signIn
-
-export const {
-  useSession,
-  useActiveOrganization,
-  useListOrganizations,
-} = authClient
+export const signIn: DeepSpaceSignIn = client?.signIn ?? { email: requireAppOrigin, social: requireAppOrigin }
+export const useSession = client?.useSession ?? requireAppOrigin
+export const useActiveOrganization = client?.useActiveOrganization ?? requireAppOrigin
+export const useListOrganizations = client?.useListOrganizations ?? requireAppOrigin
 
 export async function signOut(
   ...args: Parameters<typeof authClient.signOut>

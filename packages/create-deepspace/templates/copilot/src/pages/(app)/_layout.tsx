@@ -36,7 +36,7 @@ export default function AppLayout() {
           when <Seo> unmounts, so every route without <Seo> sets its own. */}
       <title>{APP_NAME}</title>
       <AuthBoot>
-        <div className="flex h-screen overflow-hidden bg-shell">
+        <div className="flex h-dvh overflow-hidden bg-shell">
           <AppSidebar mobileOpen={mobileNavOpen} onMobileClose={closeMobileNav} />
           <div className="flex min-w-0 flex-1 flex-col">
             <SidebarMobileHeader onOpenMenu={() => setMobileNavOpen(true)} />

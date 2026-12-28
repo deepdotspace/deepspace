@@ -86,7 +86,20 @@ export function prerender(): Plugin {
       ran = true
 
       const templatePath = join(clientDir, 'index.html')
-      const template = readFileSync(templatePath, 'utf8')
+      // Router recovery cannot run when the entry module itself fails.
+      // Attach before deferred modules execute. Preserve any prerendered
+      // content and leave reloading (including the current URL) to the user.
+      const template = readFileSync(templatePath, 'utf8').replace('</head>', `<script>
+        document.querySelector('script[type="module"][src]')?.addEventListener('error', () => {
+          const retry = document.createElement('button')
+          retry.type = 'button'
+          retry.dataset.entryFailed = 'true'
+          retry.textContent = 'App failed to load. Retry'
+          retry.style.cssText = 'position:fixed;top:1rem;left:1rem;z-index:2147483647;padding:1rem;background:white;color:black'
+          retry.onclick = () => location.reload()
+          document.body.prepend(retry)
+        }, { once: true })
+      </script></head>`)
       if (!template.includes(ROOT_PLACEHOLDER)) {
         throw new Error(`[prerender] dist/client/index.html has no '${ROOT_PLACEHOLDER}' to fill — keep the scaffold's empty root container.`)
       }
@@ -118,8 +131,10 @@ export function prerender(): Plugin {
       const entry = (await import(pathToFileURL(join(ssrDir, 'entry.mjs')).href)) as Entry
       const { origin, noindex } = entry.seo
 
-      // 2. The plain shell first, from the untouched template.
-      writeFileSync(join(clientDir, SHELL_FILE), noindex ? withNoindexMeta(template) : template)
+      // Client-only apps also serve this shell directly at the root.
+      const shell = noindex ? withNoindexMeta(template) : template
+      writeFileSync(join(clientDir, SHELL_FILE), shell)
+      if (!entry.PRERENDER_ROUTES.includes('/')) writeFileSync(templatePath, shell)
 
       // 3. Each page, in the order PAGES lists them (the template was read above,
       //    so overwriting index.html here is safe in any order).

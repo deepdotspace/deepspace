@@ -156,6 +156,35 @@ shapes differ: `records.get` gives `data.record`, `records.query` gives
 `deepspace/worker` lists every built-in tool's `returns` shape, and
 `ActionTools` types them for server actions.
 
+**A chat HTTP 200 opens a stream.** Read it to completion. A provider can
+decline billing (HTTP 402) after a tool has already saved changes. Handle
+`stream-error` and `abort` from `readAiStream(response.body)`, retain completed tool
+results and reconcile the saved state before another send. Never replay a
+whole turn automatically. Treat EOF without a terminal marker and an
+`other` finish as unconfirmed. For chat tools, throw `AgentToolError` only
+with a message safe for the user, the model and future history. Ordinary
+exceptions are masked. Tool return values and progress are still visible.
+
+**Test the model loop offline.** Run `npm run test:agent` in a new starter.
+Adapt `src/ai/agent.test.ts` for your tools. With `createAgentTestProvider`
+from `deepspace/testing/ai`, pass `provider.env` and `provider.modelId` to
+`streamDeepSpaceAgent`. Each model request consumes one scripted step.
+Try a `tool-call` followed by `insufficient-credits` to simulate a failure
+after a write. The provider uses an in-memory API binding. Tools still run,
+so use synthetic records and fake any external effects. A passing test
+does not establish a live account's access, credit balance or model quality.
+
+**Cold browser sign-in.** The `users` fixture signs in with Playwright's
+request context and verifies the session before caching cookies. This
+avoids relying on a page accepting Secure cookies over loopback HTTP.
+Keep the returned `ensureStorageState` path private. If deriving it for
+diagnostics, call `getStatePathForEmail(account.email, baseURL, account.userId)`.
+
+**Model access for tests.** Standard test accounts start without AI credits
+and cannot request or receive credit gifts. Keep provider acceptance separate
+from fixture tests. Use only an explicitly funded, authorized QA identity
+with a spending limit. Never fall back to the app owner's credentials.
+
 **Testing tools as a test account.** `deepspace agent invoke` always runs as
 the CLI login. To call a tool as a signed-in Playwright test account, POST to
 `/_deepspace/agent/browser/tools/<name>` with that account's bearer token
@@ -207,6 +236,29 @@ current Worker and object version from this client. Other regions and
 objects may still be rolling out.
 
 ## Testing and local development
+
+**Preview policy.** The starter's Cloudflare Vite plugin reads
+`public/_headers` and `public/_redirects` with
+`experimental: { headersAndRedirectsDevModeSupport: true }`. Older apps can
+enable the same option in `vite.config.ts`. The default frame policy blocks
+embedding another app route, even on the same origin. Keep it intact.
+An inline preview can import client helpers, but sign-in and session access
+belong in the parent. Never give a sandbox the parent's credentials.
+
+**Startup during rollout.** In a fresh Playwright page, use
+`await probePageAssets(page, url)` from `deepspace/testing` on an authorized,
+read-only route. It navigates the page and runs its scripts. Inspect `ok`
+for HTTP and MIME checks and `sameLocation` separately. A null location
+result means missing evidence. Matching Cloudflare locations cannot prove
+a single server handled all requests. Assert visible app behavior too.
+The starter's `prerender.ts` adds a manual retry on entry module load
+failure. A custom CSP may need a hash or nonce for this inline listener.
+
+**Phone layouts.** Resize every full-height wrapper together. Use `100dvh`,
+`h-dvh` or `min-h-dvh` through `html`, `body`, `#root`, `_app.tsx` and
+the route layout. Match the root canvas background to the active theme,
+including the first-paint style in `index.html`. Check short views with
+visible browser controls, then scroll a long page.
 
 **One run per checkout.** Run `deepspace dev stop` here before
 `deepspace test run` (including unit tests) or `deepspace deploy`. Changing ports still shares Vite state and

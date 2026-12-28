@@ -18,5 +18,7 @@
   "2026-12-integration-allowlist",
   "2026-12-scaffold-focus-and-popups",
   "2026-12-local-debug-routes",
-  "2026-12-agent-discovery"
+  "2026-12-agent-discovery",
+  "2026-12-chat-stream-recovery",
+  "2026-12-preview-viewport"
 ]

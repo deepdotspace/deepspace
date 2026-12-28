@@ -36,7 +36,7 @@ describe('documentationAssistantErrorSummary', () => {
       }),
     ).toBe(
       'profile=documentation provider=anthropic model=claude-sonnet-5 <- ' +
-        'name=Error message=stream step failed <- name=AI_APICallError status=400',
+        'name=Error <- name=AI_APICallError status=400',
     )
   })
 

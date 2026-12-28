@@ -153,6 +153,17 @@ describe('streamDeepSpaceAgent tool results', () => {
     return values
   }
 
+  it('hides thrown exception details from model input for all execution modes', async () => {
+    function fail(): never { throw new Error('private tool detail') }
+    async function* stream() {
+      yield { progress: 1 }
+      fail()
+    }
+    expect(() => runTool(fail)).toThrow(/^Tool execution failed/)
+    await expect(runTool(async () => fail())).rejects.toThrow(/^Tool execution failed/)
+    await expect(collect(runTool(() => stream()))).rejects.toThrow(/^Tool execution failed/)
+  })
+
   it("keeps a streaming tool an iterable and passes a small final yield through", async () => {
     async function* stream() {
       yield { step: 1 }

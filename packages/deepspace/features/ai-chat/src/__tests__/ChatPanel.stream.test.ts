@@ -115,6 +115,21 @@ describe('reduceStreamMessages', () => {
     })
   })
 
+  it.each(['stream-error', 'abort'] as const)('ends pending tool indicators on %s and retains receipts', (type) => {
+    const pending = reduceStreamMessages([assistant()], {
+      type: 'upsert-tool-call', toolCallId: 'a', toolName: 'save', input: {},
+    }, 'assistant-1')
+    const finished = reduceStreamMessages(pending, {
+      type: 'finalize-tool-call', toolCallId: 'a', result: { id: 'saved' },
+    }, 'assistant-1')
+    const second = reduceStreamMessages(finished, {
+      type: 'upsert-tool-call', toolCallId: 'b', toolName: 'save', input: {},
+    }, 'assistant-1')
+    const [turn] = reduceStreamMessages(second, { type, errorText: 'Interrupted' }, 'assistant-1')
+    expect(turn.parts[0]).toEqual(finished[0].parts[0])
+    expect(turn.parts[1]).toMatchObject({ toolInvocation: { state: 'interrupted' } })
+  })
+
   it('drops an empty stopped assistant but preserves partial output', () => {
     const empty = reduceStreamMessages(
       [assistant()],
@@ -131,7 +146,7 @@ describe('reduceStreamMessages', () => {
     expect(partial).toHaveLength(1)
   })
 
-  it('drops an empty failed assistant without touching other overlays', () => {
+  it('keeps the assistant available for late receipts until settlement', () => {
     const user: InFlightMessage = {
       id: 'user-1',
       role: 'user',
@@ -145,7 +160,8 @@ describe('reduceStreamMessages', () => {
       'assistant-1',
     )
 
-    expect(result).toEqual([user])
+    expect(result).toEqual([user, assistant()])
+    expect(reduceStreamMessages(result, { type: 'abort' }, 'assistant-1')).toEqual([user])
   })
 
   it('preserves partial assistant output when a later stream error arrives', () => {

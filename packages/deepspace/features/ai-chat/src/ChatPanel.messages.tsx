@@ -142,7 +142,7 @@ function isToolInvocation(value: unknown): value is ToolInvocation {
   const candidate = value as Record<string, unknown>
   return (
     typeof candidate.toolName === 'string' &&
-    (candidate.state === 'call' || candidate.state === 'result')
+    (candidate.state === 'call' || candidate.state === 'result' || candidate.state === 'interrupted')
   )
 }
 
@@ -192,7 +192,8 @@ function LiveIndicator() {
 }
 
 function ToolRow({ invocation }: { invocation: ToolInvocation }) {
-  const done = invocation.state === 'result'
+  const interrupted = invocation.state === 'interrupted'
+  const done = invocation.state !== 'call'
   const failed = done && isFailedResult(invocation.result)
   const { label, path } = describeTool(invocation.toolName, invocation.args)
 
@@ -201,7 +202,7 @@ function ToolRow({ invocation }: { invocation: ToolInvocation }) {
       <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
         {!done
           ? <Spinner />
-          : failed
+          : failed || interrupted
             ? <FailDot />
             : <Check className="h-3 w-3 shrink-0 text-foreground/60" aria-hidden="true" />}
       </span>
@@ -210,6 +211,7 @@ function ToolRow({ invocation }: { invocation: ToolInvocation }) {
         <code className="truncate font-mono text-[12.5px] text-foreground/70">{path}</code>
       )}
       {failed && <span className="text-destructive">Failed</span>}
+      {interrupted && <span className="text-muted-foreground">Result unknown</span>}
       {!done && <EllipsisDots />}
     </div>
   )

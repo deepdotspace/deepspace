@@ -156,9 +156,16 @@ export function decodeAiStreamChunk(
     }
 
     case 'error': {
-      const errorText = typeof chunk.errorText === 'string' ? chunk.errorText : 'Stream error'
+      const errorText = (typeof chunk.errorText === 'string' && chunk.errorText.trim()) || 'Stream error'
       return { type: 'stream-error', errorText }
     }
+
+    case 'finish':
+      // The provider adapter also emits "other" on EOF without a stop reason.
+      if (chunk.finishReason === 'other') {
+        return { type: 'stream-error', errorText: 'The response could not be confirmed.' }
+      }
+      return chunk.finishReason === 'error' ? { type: 'stream-error', errorText: 'Stream error' } : null
 
     case 'abort':
       return { type: 'abort' }
@@ -168,5 +175,48 @@ export function decodeAiStreamChunk(
     // reasoning-*, source-*, message-metadata.
     default:
       return null
+  }
+}
+
+/**
+ * Read the AI SDK's single-line SSE events. Report a refusal immediately,
+ * then keep reading for tool receipts. The first failure takes precedence
+ * over a generic error finish or a subsequent connection failure.
+ */
+export async function* readAiStream(body: ReadableStream<Uint8Array>): AsyncGenerator<AiStreamAction> {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finished = false
+  let failed = false
+  let done = false
+  try {
+    while (!done) {
+      const result = await reader.read()
+      done = result.done
+      buffer += decoder.decode(result.value, { stream: !done })
+      const lines = buffer.split('\n')
+      buffer = done ? '' : lines.pop() ?? ''
+      for (const line of lines) {
+        if (/^data: ?\[DONE\]\r?$/.test(line)) return
+        const chunk = parseSseLine(line)
+        if (!chunk) continue
+        if (chunk.type === 'finish') finished = true
+        const action = decodeAiStreamChunk(chunk)
+        if (!action) continue
+        if (action.type === 'abort' || action.type === 'stream-error') {
+          if (failed) continue
+          failed = true
+        }
+        yield action
+        if (action.type === 'abort') return
+      }
+    }
+    if (!finished && !failed) throw new Error('The response was interrupted.')
+  } catch (error) {
+    if (!failed) throw error
+  } finally {
+    if (!done) void reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }

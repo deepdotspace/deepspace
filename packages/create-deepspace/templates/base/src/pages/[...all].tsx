@@ -3,7 +3,7 @@ import { APP_NAME } from '../constants'
 
 export default function NotFound() {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center text-center px-4">
+    <div className="flex min-h-dvh flex-col items-center justify-center text-center px-4">
       <title>{`Not found · ${APP_NAME}`}</title>
       <meta name="robots" content="noindex" />
       <h1 className="text-4xl font-bold text-foreground mb-2">404</h1>

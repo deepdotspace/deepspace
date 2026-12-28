@@ -2,8 +2,8 @@ import type { Context, Hono } from 'hono'
 import { createUIMessageStreamResponse, toUIMessageStream } from 'ai'
 import { resolveDeepSpaceAgentModel } from '../../shared/ai-models'
 import type { DeepSpaceAIEnv } from '../../server/utils/ai'
-import { deepSpaceAgentErrorSummary, streamDeepSpaceAgent } from '../../server/utils/agent'
-import { errorChain } from '../../server/utils/error-chain'
+import { streamDeepSpaceAgent } from '../../server/utils/agent'
+import { deepSpaceAgentErrorMessage, deepSpaceAgentErrorSummary } from '../../server/utils/agent-errors'
 import { canonicalNativeDocumentationRequestPath } from '../resource-path'
 import {
   buildDocumentationAssistantPrompt,
@@ -166,26 +166,11 @@ export function registerDocumentationAssistantRoutes<Env extends DocumentationAs
           console.error(
             `[documentation-assistant] response error: ${deepSpaceAgentErrorSummary(error, diagnosticContext)}`,
           )
-          return assistantFailureMessage(error)
+          return deepSpaceAgentErrorMessage(error, 'documentation')
         },
       }),
     })
   })
-}
-
-/**
- * What the reader shows when an answer fails. A 402 from the AI proxy means
- * the asking member (who pays under `access: "authenticated"`) is out of
- * credits — said plainly, because the generic sentence read as an outage and
- * nobody could tell the two apart.
- */
-export function assistantFailureMessage(error: unknown): string {
-  for (const current of errorChain(error)) {
-    if ((current as { statusCode?: unknown }).statusCode === 402) {
-      return 'You are out of AI credits, so the documentation assistant cannot answer right now. Add credits to your DeepSpace account, then ask again.'
-    }
-  }
-  return 'The documentation assistant could not complete this response.'
 }
 
 /** Preserve useful provider diagnostics in Workers-for-Platforms string logs. */

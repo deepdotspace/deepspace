@@ -16,6 +16,23 @@ describe('base scaffold static headers', () => {
     )
     expect(headers).toContain('Referrer-Policy: strict-origin-when-cross-origin')
     expect(headers).toContain('X-Content-Type-Options: nosniff')
+    expect(headers).toContain('X-Frame-Options: DENY')
+    const config = readFileSync(fileURLToPath(new URL('../../templates/base/vite.config.ts', import.meta.url)), 'utf8')
+    expect(config).toMatch(/headersAndRedirectsDevModeSupport:\s*true/)
+  })
+
+  it('keeps every full-height wrapper on the visible viewport', () => {
+    const read = (path: string) => readFileSync(fileURLToPath(new URL('../../templates/' + path, import.meta.url)), 'utf8')
+    expect(read('base/src/styles.css')).toMatch(/html, body, #root\s*\{\s*min-height: 100dvh;/)
+    for (const path of ['base/src/pages/_app.tsx', 'base/src/pages/[...all].tsx', 'starter/src/pages/index.tsx', 'copilot/src/pages/index.tsx']) {
+      expect(read(path)).toContain('min-h-dvh')
+      expect(read(path)).not.toContain('h-screen')
+    }
+    const landing = read('../../deepspace/features/landing/src/LandingPage.tsx')
+    expect(landing).not.toMatch(/h-screen|100vh/)
+    for (const template of ['starter', 'copilot', 'public-board']) {
+      expect(read(template + '/src/pages/(app)/_layout.tsx')).toContain('h-dvh')
+    }
   })
 })
 

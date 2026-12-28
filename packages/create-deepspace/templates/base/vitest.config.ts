@@ -17,10 +17,11 @@ const appDir = fileURLToPath(new URL('.', import.meta.url))
 //
 // Unit tests live next to their source. The Node-only prerender test stays at
 // the root so it does not enter the browser/Worker TypeScript project in src/.
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   // Same app id the bundle is built with, from the same wrangler config —
   // so a unit test importing src/constants.ts sees what the browser will.
-  define: appIdDefine({ appDir }),
+  // The isolated agent test never imports app constants and runs before registration.
+  ...(mode === 'offline-agent' ? {} : { define: appIdDefine({ appDir }) }),
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -31,4 +32,4 @@ export default defineConfig({
     include: ['prerender.test.ts', 'src/**/*.{test,spec}.{ts,tsx}'],
     environment: 'node',
   },
-})
+}))

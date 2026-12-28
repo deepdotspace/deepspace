@@ -9,12 +9,14 @@ import {
   AGENT_TOOL_CONTEXT_MIGRATION_ID,
   AI_SDK_7_MIGRATION_ID,
   BUILD_INJECTED_APP_ID_MIGRATION_ID,
+  CHAT_STREAM_RECOVERY_MIGRATION_ID,
   COMPOSIO_USER_BILLING_MIGRATION_ID,
   FILES_SESSION_COOKIE_READS_MIGRATION_ID,
   INTEGRATION_ALLOWLIST_MIGRATION_ID,
   INTEGRATIONS_SIGN_IN_MIGRATION_ID,
   JOB_VISIBILITY_MIGRATION_ID,
   LOCAL_DEBUG_ROUTES_MIGRATION_ID,
+  PREVIEW_VIEWPORT_MIGRATION_ID,
   PUBLIC_PAGE_SEO_MIGRATION_ID,
   ROUTE_PARAM_LOOKUPS_MIGRATION_ID,
   SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,
@@ -166,6 +168,20 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     files: ['src/ai/agent.ts', 'worker.ts', 'vite.config.ts'],
     guidance:
       "Keep a single registerAgent call. In src/ai/agent.ts pass inApp: options.inApp !== false to registerAgentToolRoutes. On a missing membership row return membershipRequired: true alongside status: 403. Use false for a policy denial. If you use custom Durable Objects, see PITFALLS.md for opt-in readiness. For browser workers add './src/**/*.worker.ts' and '!./src/server/**/*.worker.ts' to optimizeDeps.entries, adjusting the paths to your client code.",
+  },
+  {
+    id: PREVIEW_VIEWPORT_MIGRATION_ID,
+    description: 'Optional: test static headers and redirects locally and size full-screen layouts to the visible viewport',
+    files: ['package.json', 'vite.config.ts', 'prerender.ts', 'src/styles.css', 'src/pages/_app.tsx', 'src/pages/(app)/_layout.tsx', 'src/pages/index.tsx', 'src/pages/[...all].tsx', 'src/pages/landing.tsx if installed'],
+    guidance:
+      "The starter's @cloudflare/vite-plugin ^1.33.0 already supports this option. In the cloudflare plugin options set experimental: { headersAndRedirectsDevModeSupport: true } so dev and test read public/_headers and _redirects. Review any custom redirect rules before enabling. Keep sign-in in the app document. Replace 100vh, min-h-screen and h-screen with 100dvh, min-h-dvh and h-dvh across full-viewport wrappers and fallbacks. Keep the root canvas background aligned with the page theme. Check a short phone viewport and a normal desktop page. Compare the latest prerender.ts for a manual retry when the entry module fails. Use probePageAssets from deepspace/testing on an authorized read-only page to check delivery.",
+  },
+  {
+    id: CHAT_STREAM_RECOVERY_MIGRATION_ID,
+    description: 'Optional: restore drafts after chat failures and avoid replaying completed tools',
+    files: ['src/ai/chat-routes.ts', 'src/components/chat/ChatPanel* or src/components/ChatPanel*'],
+    guidance:
+      "For apps with chat, use `deepSpaceAgentErrorMessage(error)` from `deepspace/worker` in toUIMessageStream.onError. Log bounded diagnostics with deepSpaceAgentErrorSummary. Track any stream onError even if a normal finish follows. On that failure or a finishReason of 'error' or 'other', store empty text and call buildUiParts(responseMessages, { includeText: false }) to retain completed tool pairs. An empty continuation can skip onEnd and onAbort. Follow the starter chat route to collect completed steps in onStepEnd and save them once on NoOutputGeneratedError. Skip empty turns. Use readAiStream(response.body) to handle remote aborts, failed finishes and interrupted streams. Compare your ChatPanel files with the current ai-chat feature. Scope failed prompts to the same user and chat, preserve newer drafts, and let the user review saved changes before resending. For offline tests see `deepspace/testing/ai` in PITFALLS.md.",
   },
   {
     id: SCAFFOLD_FOCUS_AND_POPUPS_MIGRATION_ID,

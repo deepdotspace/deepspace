@@ -1,5 +1,15 @@
 # deepspace
 
+## 0.53.0
+
+### Minor Changes
+
+- Test streaming tool calls offline with `createAgentTestProvider` from `deepspace/testing/ai`. New apps include a runnable unit test. Chat now explains in-stream billing failures and returns failed prompts for review without resending them across chats. Existing apps can adopt the changes through the optional `2026-12-chat-stream-recovery` migration.
+
+  New apps use dynamic viewport heights and apply static header and redirect rules in local development and browser tests. See migration `2026-12-preview-viewport`. Inline and opaque documents can import SDK helpers without initiating authentication. Keep sign-in in the app document.
+
+  Use `probePageAssets` from `deepspace/testing` to check startup responses and edge locations in Playwright. New starter builds offer a manual retry when the entry module fails to load. Test fixtures verify sessions before caching them, including on cold WebKit loopback origins. Registered accounts sign in once to populate an ID-specific cache. For diagnostics pass `account.userId` as the third argument to `getStatePathForEmail` or use the path returned by `ensureStorageState`.
+
 ## 0.52.0
 
 ### Minor Changes
