@@ -4,6 +4,7 @@ import {
   type ConversationDelivery,
   type ConversationMessage,
   type ConversationOptions,
+  type AddedObjective,
   type ConversationPlan,
   type ConversationStatus,
   type ConversationTurn,
@@ -345,8 +346,99 @@ export function retainUnsent(s: ConversationState, issue: 'failed' | 'refused') 
   } else s.issue = issue
 }
 
+export function objectives(s: ConversationState, o: ConversationOptions) {
+  return [...(o.objectives ?? []), ...(s.additions ?? [])]
+}
+
 export function openObjectives(s: ConversationState, o: ConversationOptions) {
-  return o.objectives?.some((task) => s.evidence[task.id]?.status !== 'done')
+  return objectives(s, o).some((task) => s.evidence[task.id]?.status !== 'done')
+}
+
+export function intakeFor(
+  s: ConversationState,
+  o: ConversationOptions,
+): ConversationTurn['intake'] {
+  const scope = o.intake
+  if (!scope || s.sending || s.stopped || s.paused) return
+  const messageIds = s.messages
+    .filter(
+      (m) =>
+        m.direction === 'in' &&
+        s.pending.includes(m.id) &&
+        !m.unsupported &&
+        !s.disputed?.includes(m.id) &&
+        !s.additions?.some((a) => a.messageId === m.id) &&
+        (scope === 'recipient'
+          ? !m.speaker && !o.channel.speakers
+          : !!m.speaker && scope.editors.includes(m.speaker)),
+    )
+    .map((m) => m.id)
+  if (!messageIds.length) return
+  return {
+    messageIds,
+    assignees: scope === 'recipient' ? [] : [...scope.assignees],
+    capacity: Math.min(8, 32 - objectives(s, o).length),
+  }
+}
+
+function validateAdditions(
+  s: ConversationState,
+  o: ConversationOptions,
+  turn: ConversationTurn,
+  plan: ConversationPlan,
+) {
+  if (!plan.additions?.length) return
+  const scope = intakeFor(s, o)
+  if (
+    turn.reason !== 'reply' ||
+    !scope ||
+    !plan.reply ||
+    plan.handoff ||
+    plan.additions.length > scope.capacity
+  )
+    throw Error('Objective intake unavailable')
+  const active = objectives(s, o)
+  const normalize = (value: string) =>
+    value
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\s\p{P}]+/gu, ' ')
+      .trim()
+  const added: AddedObjective[] = []
+  for (const { messageId, quote, description, speaker } of plan.additions) {
+    const m = s.messages.find((row) => row.id === messageId)
+    if (
+      !m ||
+      !scope.messageIds.includes(messageId) ||
+      !m.text.includes(quote) ||
+      (scope.assignees.length
+        ? !speaker || !scope.assignees.includes(speaker)
+        : speaker !== undefined)
+    )
+      throw Error('Invalid objective request')
+    const title = normalize(description)
+    if (!title || /\p{Cc}/u.test(description)) throw Error('Invalid objective description')
+    if (
+      active.some(
+        (a) =>
+          normalize(a.description) === title &&
+          (speaker ? a.speakers?.includes(speaker) : !a.speakers),
+      )
+    )
+      continue
+    const id = 'task_' + messageId + '_' + added.length
+    if (active.some((a) => a.id === id)) throw Error('Objective ID collision')
+    const task: AddedObjective = {
+      id,
+      description,
+      messageId,
+      at: m.at,
+      ...(speaker ? { speakers: [speaker], requestedBy: m.speaker } : {}),
+    }
+    added.push(task)
+    active.push(task)
+  }
+  return added
 }
 
 export function applyPlan(
@@ -357,9 +449,12 @@ export function applyPlan(
   now: number,
 ) {
   const plan = planSchema.parse(raw)
+  const added = validateAdditions(s, o, turn, plan)
+  const existing = objectives(s, o)
   const updated = new Set<string>()
   for (const change of plan.changes) {
-    const task = o.objectives?.find((t) => t.id === change.objective)
+    const task = existing.find((t) => t.id === change.objective)
+    const addedAt = s.additions?.find((t) => t.id === change.objective)?.at
     const m = s.messages.find((row) => row.id === change.messageId)
     if (
       !m ||
@@ -368,6 +463,7 @@ export function applyPlan(
       !m.text.includes(change.quote) ||
       /^(?:yes|y|ok(?:ay)?|yep|yeah|sure|no|nope|👍)[.!\s]*$/i.test(m.text.trim()) ||
       !task ||
+      (addedAt !== undefined && m.at < addedAt) ||
       (task.speakers && (!m.speaker || !task.speakers.includes(m.speaker))) ||
       updated.has(change.objective)
     )
@@ -389,6 +485,7 @@ export function applyPlan(
   }
   const { windowDay, due, remaining } = clock(o, now)
   if (turn.reason === 'daily' && (!due || windowDay !== clock(o, turn.now).windowDay)) return
+  if (added?.length) s.additions = [...(s.additions ?? []), ...added]
   if (turn.reason === 'daily' || (due && !o.channel.speakers)) s.checked = windowDay
   if (!plan.reply && !plan.handoff) s.pending = []
   s.attempts = 0

@@ -24,6 +24,7 @@ export type {
   ConversationMessage,
   ConversationEvent,
   ConversationObjective,
+  AddedObjective,
   ConversationEvidence,
   ConversationPlan,
   ConversationTurn,

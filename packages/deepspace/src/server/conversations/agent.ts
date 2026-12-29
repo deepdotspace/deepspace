@@ -14,10 +14,12 @@ import {
   clock,
   eligible,
   initial,
+  intakeFor,
   isConversationStop,
   invalidate,
   mergeHistory,
   openObjectives,
+  objectives,
   pause,
   receive,
   reconcile,
@@ -64,6 +66,15 @@ export class ConversationAgent {
       throw Error('Unknown objective speaker')
     if (new Set(objectives.map((t) => t.id)).size !== objectives.length)
       throw Error('Duplicate objective')
+    const intake = options.intake
+    if (intake === 'recipient') {
+      if (channel.speakers) throw Error('Direct intake requires one contact')
+    } else if (intake !== undefined) {
+      const ids = z.array(objectiveId).min(1).max(31)
+      z.object({ editors: ids, assignees: ids }).strict().parse(intake)
+      if ([...intake.editors, ...intake.assignees].some((id) => !channel.speakers?.includes(id)))
+        throw Error('Unknown intake participant')
+    }
     if (
       consent &&
       date.parse(consent.since) >=
@@ -86,9 +97,16 @@ export class ConversationAgent {
       objectives: structuredClone(objectives),
       daily: structuredClone(daily),
       consent: structuredClone(consent),
+      intake: structuredClone(intake),
     }
     this.binding = JSON.stringify([channel.identity, channel.recipient])
-    this.definition = JSON.stringify([name, objectives, mode ?? 'review', daily])
+    this.definition = JSON.stringify([
+      name,
+      objectives,
+      mode ?? 'review',
+      daily,
+      ...(intake ? [intake] : []),
+    ])
   }
 
   private state(saved?: ConversationState, access: 'write' | 'status' | 'stop' = 'write') {
@@ -112,6 +130,9 @@ export class ConversationAgent {
       throw Error('Stale conversation enrollment')
     }
     const state = saved ?? initial(this.binding)
+    // A renewal clears conversational tasks. Disabling future additions does
+    // not silently discard work from the current enrollment.
+    if (state.enrolled !== activeSince) state.additions = undefined
     if (
       state.enrolled === activeSince &&
       state.revision !== undefined &&
@@ -126,7 +147,9 @@ export class ConversationAgent {
       state.revision = this.options.revision
       invalidate(state)
       state.definition = this.definition
-      const active = this.options.objectives ?? []
+      const active = objectives(state, this.options)
+      if (active.length > 32 || new Set(active.map((t) => t.id)).size !== active.length)
+        throw Error('Conflicting objectives')
       state.evidence = Object.fromEntries(
         Object.entries(state.evidence).filter(([key, evidence]) => {
           const task = active.find((o) => o.id === key)
@@ -209,6 +232,7 @@ export class ConversationAgent {
 
   async status(): Promise<ConversationStatus> {
     const {
+      additions,
       dailyArmed,
       paused,
       stopped,
@@ -221,6 +245,7 @@ export class ConversationAgent {
       sending,
     } = this.state(await this.storage.get<ConversationState>(key), 'status')
     return {
+      ...(additions?.length ? { additions } : {}),
       paused,
       dailyArmed,
       stopped,
@@ -232,6 +257,36 @@ export class ConversationAgent {
       issue,
       held: sending ? { id: sending.id, at: sending.at } : undefined,
     }
+  }
+
+  /** Owner-only diagnostic. Evaluate the exact paused handoff on a snapshot,
+   * including the real evidence and addition checks, without reserving a send. */
+  async previewHandoff(ids: readonly number[]) {
+    const read = async () => {
+      const snapshot = this.state(await this.storage.get<ConversationState>(key), 'status')
+      if (
+        !ids.length ||
+        !snapshot.paused ||
+        snapshot.stopped ||
+        snapshot.sending ||
+        snapshot.draft ||
+        snapshot.issue !== 'handoff' ||
+        JSON.stringify(snapshot.pending) !== JSON.stringify(ids)
+      )
+        throw Error('Review current handoff')
+      snapshot.paused = false
+      if (!eligible(snapshot, this.options)) throw Error('Expired handoff')
+      return snapshot
+    }
+    const snapshot = await read()
+    const turn = this.claim(snapshot)
+    if (!turn || turn.reason !== 'reply') throw Error('Handoff not ready')
+    const signal = AbortSignal.timeout(40000)
+    const plan = await this.options.plan(structuredClone(turn), signal)
+    if (signal.aborted || (await read()).version !== snapshot.version)
+      throw Error('Handoff changed')
+    applyPlan(snapshot, this.options, turn, plan, Date.now())
+    return plan
   }
 
   async webhook(request: Request) {
@@ -329,9 +384,12 @@ export class ConversationAgent {
         quote: z.string().trim().min(1).max(500),
       })
       .parse(evidence)
-    if (!this.options.objectives?.some((o) => o.id === objective) || fact.at > Date.now())
-      throw Error('Invalid evidence')
+    if (fact.at > Date.now()) throw Error('Invalid evidence')
     await this.change((s) => {
+      if (!objectives(s, this.options).some((o) => o.id === objective))
+        throw Error('Invalid evidence')
+      const addedAt = s.additions?.find((t) => t.id === objective)?.at
+      if (addedAt !== undefined && fact.at < addedAt) return
       if ((s.evidence[objective]?.at ?? 0) >= fact.at) return
       if (s.draft?.reason === 'daily') s.checked = undefined
       invalidate(s)
@@ -726,7 +784,8 @@ export class ConversationAgent {
       name: o.name,
       reason,
       now,
-      objectives: o.objectives ?? [],
+      objectives: objectives(s, o),
+      ...(o.intake && reason === 'reply' ? { intake: intakeFor(s, o) } : {}),
       evidence: s.evidence,
       messages: s.messages.filter(
         (m) => !s.disputed?.includes(m.id) && m.delivery !== 'failed' && m.delivery !== 'junk',

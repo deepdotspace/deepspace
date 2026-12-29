@@ -61,7 +61,7 @@ function sent(id: number, text: string): ConversationMessage {
 }
 const reply: ConversationPlan = { changes: [], reply: 'What changed?', handoff: false }
 
-function fixture(overrides: Partial<ConversationOptions> = {}) {
+function fixture(overrides: Partial<ConversationOptions> = {}, speakers?: string[]) {
   const { storage, wake } = memory()
   const rows: ConversationMessage[] = []
   const send = vi.fn(async (text: string): Promise<ConversationSendResult> => {
@@ -72,6 +72,7 @@ function fixture(overrides: Partial<ConversationOptions> = {}) {
   const channel: ConversationChannel = {
     identity: 'route',
     recipient: 'peer',
+    speakers,
     ready: async () => 'ready',
     send,
     verify: async (request) => (await request.json()) as ConversationEvent,
@@ -114,6 +115,166 @@ function fixture(overrides: Partial<ConversationOptions> = {}) {
   return { agent, channel, tick, plan, send, rows, event, say, wake, reboot, options }
 }
 const daily = { timeZone: 'America/New_York', hour: 1, minute: 10 }
+
+const editors = { editors: ['lead'], assignees: ['reader', 'driver'] }
+const roster = ['lead', 'reader', 'driver']
+const request = 'Add the library card and the library book for the reader'
+const additions = ['library card', 'library book'].map((description) => ({
+  messageId: 9,
+  quote: description,
+  description,
+  speaker: 'reader',
+}))
+const createPlan = { ...reply, additions, reply: 'Added both.' }
+const groupMessage = (speaker = 'lead', id = 9, text = request) =>
+  ({ type: 'message', message: { ...inbound(id, text), speaker } }) as const
+
+it('previews the same handoff without consuming the batch, creating a draft, or persisting additions', async () => {
+  const f = fixture({ intake: editors }, roster)
+  await f.event(groupMessage())
+  await expect(f.agent.previewHandoff([9])).rejects.toThrow()
+  f.plan.mockResolvedValueOnce({ reply: null, handoff: true, changes: [] })
+  await f.tick(8000)
+  const before = await f.agent.status()
+  await expect(f.agent.previewHandoff([8])).rejects.toThrow()
+  f.plan.mockResolvedValueOnce(createPlan)
+  await expect(f.agent.previewHandoff([9])).resolves.toEqual(createPlan)
+  expect(await f.reboot().status()).toEqual(before)
+  f.plan.mockImplementationOnce(async () => {
+    await f.event(groupMessage('driver', 10, 'Wait'))
+    return createPlan
+  })
+  await expect(f.agent.previewHandoff([9])).rejects.toThrow()
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it('persists two tasks and one draft together, survives reboot, and tracks each separately', async () => {
+  const f = fixture({ intake: editors, daily }, roster)
+  await f.agent.recordEvidence('a', { at: start, status: 'done', quote: 'confirmed' })
+  f.plan.mockResolvedValueOnce(createPlan)
+  const event = groupMessage()
+  await f.event(event)
+  await f.event(event)
+  await f.tick(8000)
+  const after = await f.reboot().status()
+  expect(f.plan.mock.calls[0][0].intake).toEqual({
+    messageIds: [9],
+    assignees: ['reader', 'driver'],
+    capacity: 8,
+  })
+  expect(after.additions?.map((t) => [t.description, t.speakers, t.requestedBy])).toEqual([
+    ['library card', ['reader'], 'lead'],
+    ['library book', ['reader'], 'lead'],
+  ])
+  expect(after.draft?.text).toBe('Added both.')
+  await f.event(event)
+  await f.tick(14000)
+  expect(f.send).toHaveBeenCalledExactlyOnceWith('Added both.')
+  const [card, book] = after.additions!
+  await f.event(groupMessage('reader', 110, 'Collected card'))
+  f.plan.mockResolvedValueOnce({
+    reply: null,
+    handoff: false,
+    changes: [{ objective: card.id, status: 'done', messageId: 110, quote: 'Collected card' }],
+  })
+  await f.tick(8000)
+  expect((await f.agent.status()).evidence[card.id]?.speaker).toBe('reader')
+  expect(f.plan.mock.calls.at(-1)![0].intake).toBeUndefined()
+  // Local 01:15 the day after the fall-back transition is 25 hours later.
+  await f.tick(25 * 3600000)
+  expect(f.plan.mock.calls.at(-1)![0].reason).toBe('daily')
+  expect(f.plan.mock.calls.at(-1)![0].objectives).toContainEqual(book)
+  await f.reboot().recordEvidence(book.id, { at: Date.now(), status: 'done', quote: 'recorded' })
+  await f.tick(86400000)
+  expect(f.plan).toHaveBeenCalledTimes(3)
+})
+
+it.each([
+  'disabled',
+  'wrong editor',
+  'wrong assignee',
+  'wrong message',
+  'invented quote',
+  'handoff',
+  'unconfirmed',
+  'capacity',
+])('rejects %s atomically', async (reason) => {
+  const f = fixture(
+    {
+      intake: reason === 'disabled' ? undefined : editors,
+      ...(reason === 'capacity'
+        ? {
+            objectives: Array.from({ length: 31 }, (_, i) => ({
+              id: 'o' + i,
+              description: 'existing ' + i,
+            })),
+          }
+        : {}),
+    },
+    roster,
+  )
+  await f.event(groupMessage(reason === 'wrong editor' ? 'reader' : 'lead'))
+  const proposal = structuredClone(createPlan)
+  if (reason === 'wrong assignee') proposal.additions[1].speaker = 'lead'
+  if (reason === 'wrong message') proposal.additions[1].messageId = 111
+  if (reason === 'invented quote') proposal.additions[1].quote = 'invented'
+  if (reason === 'handoff') proposal.handoff = true
+  f.plan.mockResolvedValue({ ...proposal, reply: reason === 'unconfirmed' ? null : proposal.reply })
+  await f.tick(8000)
+  await f.tick(14000)
+  const status = await f.agent.status()
+  expect(status.additions).toBeUndefined()
+  expect(status.pending).toEqual([9])
+  expect(status.issue).toBe('model')
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it('only offers direct intake to an opted-in single contact and resets on renewal', async () => {
+  expect(() => fixture({ intake: 'recipient' }, roster)).toThrow()
+  expect(() => fixture({ intake: editors })).toThrow()
+  const f = fixture({ intake: 'recipient', mode: 'review' })
+  await f.say(9, request)
+  f.plan.mockResolvedValueOnce({
+    ...createPlan,
+    additions: [{ messageId: 9, quote: 'library book', description: 'Library book' }],
+  })
+  await f.tick(8000)
+  const first = await f.agent.status()
+  expect(first.additions).toHaveLength(1)
+  expect(first.draft?.approved).toBe(false)
+  f.options.intake = undefined
+  expect((await f.reboot().status()).additions).toEqual(first.additions)
+  f.options.consent = { since: Date.now() }
+  expect((await f.reboot().status()).additions).toBeUndefined()
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it('ignores stale plans after a pause and does not repropose an accepted message during composition', async () => {
+  const f = fixture({ intake: editors }, roster)
+  f.plan.mockImplementationOnce(async () => {
+    await f.agent.pause()
+    return createPlan
+  })
+  await f.event(groupMessage())
+  await f.tick(8000)
+  expect((await f.agent.status()).additions).toBeUndefined()
+  await f.agent.resume()
+  f.plan.mockResolvedValueOnce(createPlan)
+  await f.tick()
+  await f.event(groupMessage('lead', 10, 'Also add the library book'))
+  f.plan.mockResolvedValueOnce({
+    ...reply,
+    additions: [
+      { messageId: 10, speaker: 'reader', quote: 'library book', description: 'Library Book!' },
+    ],
+  })
+  await f.tick(8000)
+  expect(f.plan.mock.calls.at(-1)![0].intake?.messageIds).toEqual([10])
+  expect((await f.agent.status()).additions).toHaveLength(2)
+  await f.event({ type: 'stop' })
+  await f.tick(15000)
+  expect(f.send).not.toHaveBeenCalled()
+})
 
 it('commits the inbox and wake-up before ACK, batches shuffled rows and survives restart', async () => {
   const f = fixture()

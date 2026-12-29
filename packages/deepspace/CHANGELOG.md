@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.55.0
+
+### Minor Changes
+
+- Conversation agents can now accept new objectives from explicitly authorized contacts or verified group editors. Assignments persist with the original message, work with daily reminders and evidence, and require no change to delivery permissions. Existing conversations keep their fixed task lists unless configured to accept additions.
+
 ## 0.54.0
 
 ### Minor Changes

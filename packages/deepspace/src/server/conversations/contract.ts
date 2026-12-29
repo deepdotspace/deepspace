@@ -81,10 +81,25 @@ export const evidenceSchema = z.object({
   messageId: z.number().int().positive(),
   quote: z.string().trim().min(1).max(500),
 })
-export const planSchema = z.object({
+export const fixedPlanSchema = z.object({
   changes: z.array(evidenceSchema).max(32),
   reply: z.string().trim().min(1).max(1600).nullable(),
   handoff: z.boolean(),
+})
+export const planSchema = fixedPlanSchema.extend({
+  additions: z
+    .array(
+      z
+        .object({
+          description: z.string().trim().min(1).max(180),
+          speaker: z.string().min(1).max(80).optional(),
+          messageId: z.number().int().positive(),
+          quote: z.string().trim().min(1).max(500),
+        })
+        .strict(),
+    )
+    .max(8)
+    .optional(),
 })
 export type ConversationPlan = z.infer<typeof planSchema>
 export interface ConversationObjective {
@@ -92,6 +107,12 @@ export interface ConversationObjective {
   description: string
   /** Restrict inbound evidence to these verified speakers. Owner evidence is separate. */
   speakers?: readonly string[]
+}
+export interface AddedObjective extends ConversationObjective {
+  /** Verified source of the request, independent of the assigned speaker. */
+  messageId: number
+  requestedBy?: string
+  at: number
 }
 export type ConversationEvidence = {
   status: 'open' | 'in_progress' | 'done'
@@ -110,6 +131,8 @@ export interface ConversationTurn {
   messages: readonly ConversationMessage[]
   /** Only these new inbound records can change objective state. */
   pending: readonly number[]
+  /** Only present on turns with authorized new requests. Empty assignees means a direct contact. */
+  intake?: { messageIds: number[]; assignees: string[]; capacity: number }
 }
 export type ConversationPlanner = (
   turn: ConversationTurn,
@@ -127,6 +150,8 @@ export interface ConversationOptions {
   /** Defaults to exact, one-use owner approval. Automatic mode must be explicit. */
   mode?: 'review' | 'automatic'
   objectives?: readonly ConversationObjective[]
+  /** Opt in to creating open objectives from explicit requests. Never grants routing or send authority. */
+  intake?: 'recipient' | { editors: readonly string[]; assignees: readonly string[] }
   daily?: { timeZone: string; hour: number; minute?: number; windowMinutes?: number }
   maxTurnsPerDay?: number
 }
@@ -142,6 +167,7 @@ export interface ConversationDraft {
 }
 
 export interface ConversationStatus {
+  additions?: readonly AddedObjective[]
   paused: boolean
   stopped: boolean
   evidence: Record<string, ConversationEvidence>
