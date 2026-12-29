@@ -32,6 +32,7 @@ import {
   ensureSpaceRemote,
   runGitRemote,
   SPACE_REMOTE,
+  appSourceRemote,
   spaceTrackingRef,
 } from '../lib/vc-remote'
 import { repoApi } from '../lib/repo-api'
@@ -73,6 +74,7 @@ function targetedVcCommand(command: 'push' | 'pull', appId: string, branch: stri
 export function workspaceBranchPullRefusal(
   branch: string | null,
   trunkBranch: string | null,
+  sourceRemote = SPACE_REMOTE,
 ): { code: 'workspace_branch'; trunk: string; error: string } | null {
   const id = workspaceIdFromBranch(branch)
   if (!id) return null
@@ -80,7 +82,7 @@ export function workspaceBranchPullRefusal(
   // Git allows branch names with shell metacharacters ($(), ;, &, spaces); quote
   // the interpolated ref so an agent copy-pasting this "run this" line can't
   // shell-expand a collaborator-controlled name. Never a machine contract.
-  const merge = `git merge ${spaceTrackingRef(shQuote(trunk))}`
+  const merge = `git merge ${spaceTrackingRef(shQuote(trunk), sourceRemote)}`
   return {
     code: 'workspace_branch',
     trunk,
@@ -120,14 +122,14 @@ export function worktreeHoldingBranch(
  * worktree, merge there; only an unowned branch needs a checkout first. Pure +
  * exported for tests.
  */
-export function divergedMergeAdvice(branch: string, hasSelectedCheckout: boolean): string {
+export function divergedMergeAdvice(branch: string, hasSelectedCheckout: boolean, sourceRemote = SPACE_REMOTE): string {
   // Shell-quote the interpolated branch — Git permits $(), ;, &, and spaces in
   // branch names, so an unquoted "run this" line could mis-parse or expand a
   // collaborator-controlled name. Human rendering only, never a machine contract.
   const b = shQuote(branch)
   return hasSelectedCheckout
-    ? `git merge ${spaceTrackingRef(b)}`
-    : `git checkout ${b} && git merge ${spaceTrackingRef(b)}`
+    ? `git merge ${spaceTrackingRef(b, sourceRemote)}`
+    : `git checkout ${b} && git merge ${spaceTrackingRef(b, sourceRemote)}`
 }
 
 export default defineDeepspaceCommand({
@@ -159,7 +161,8 @@ export default defineDeepspaceCommand({
       wranglerEnv: args.env,
       deployUrl: deployBaseUrl(),
     })
-    const pull: PullContext = { appDir, appId, token, branch, refName: `refs/heads/${branch}`, spinner }
+    const sourceRemote = appSourceRemote(appDir, appId)
+    const pull: PullContext = { sourceRemote, appDir, appId, token, branch, refName: `refs/heads/${branch}`, spinner }
 
     // JSON refs first: "no repo" and "no such branch" get actionable messages
     // instead of git's couldn't-find-remote-ref stderr — and a GitHub-source
@@ -177,13 +180,13 @@ export default defineDeepspaceCommand({
     // with no global git identity dies on `unable to auto-detect email
     // address`. `ensureSpaceRemote` is the identity seam. After the empty-repo
     // decision above: a refusal must not mutate the checkout it refuses.
-    ensureSpaceRemote(appDir, appId, undefined, token)
+    ensureSpaceRemote(appDir, appId, sourceRemote, token)
 
     // A workspace branch can't be pulled like an ordinary branch — refuse
     // BEFORE the branch-existence check (its visible ref usually doesn't even
     // exist on the cloud repo). Exit 2 with the one manual merge to run instead.
     const trunkBranch = remote.head?.startsWith('refs/heads/') ? remote.head.slice('refs/heads/'.length) : null
-    const wsRefusal = workspaceBranchPullRefusal(branch, trunkBranch)
+    const wsRefusal = workspaceBranchPullRefusal(branch, trunkBranch, sourceRemote)
     if (wsRefusal) throw workspaceBranchRefusal(pull, wsRefusal)
     if (!remote.refs.some((r) => r.name === pull.refName)) throw branchNotFound(pull, remote.refs)
 
@@ -193,10 +196,10 @@ export default defineDeepspaceCommand({
     const checkout = selectedBranchCheckout(pull)
     const integration = integrate(pull, remoteOid, checkout)
     const outcome = describeIntegration(pull, integration, { remoteOid, checkout })
-    spinner.stop(outcome.code ? `Fetched ${SPACE_REMOTE}/${branch}.` : outcome.line)
+    spinner.stop(outcome.code ? `Fetched ${sourceRemote}/${branch}.` : outcome.line)
     // Completeness: appId and the fetched remote oid are --json facts the
     // summary line doesn't always carry — say them in the text too.
-    if (!args.json) p.log.info(`App: ${appId} · ${SPACE_REMOTE}/${branch} at ${remoteOid.slice(0, 10)}`)
+    if (!args.json) p.log.info(`App: ${appId} · ${sourceRemote}/${branch} at ${remoteOid.slice(0, 10)}`)
     if (outcome.code) {
       // Every blocked integration is ok:false. Only one with an executable
       // continuation adds actionRequired and exits 2; judgment states exit 1.
@@ -220,6 +223,7 @@ export default defineDeepspaceCommand({
 
 /** One pull: the checkout, the app and the branch being pulled. */
 interface PullContext {
+  sourceRemote: string
   appDir: string
   appId: string
   token: string
@@ -268,9 +272,9 @@ function workspaceBranchRefusal(
   pull: PullContext,
   wsRefusal: NonNullable<ReturnType<typeof workspaceBranchPullRefusal>>,
 ): Refusal {
-  const { appDir, appId, token, branch, spinner } = pull
-  const trunkTrackingRef = spaceTrackingRef(wsRefusal.trunk)
-  runGitRemote(appDir, token, ['fetch', '--quiet', SPACE_REMOTE, `+refs/heads/${wsRefusal.trunk}:${trunkTrackingRef}`])
+  const { appDir, appId, token, branch, spinner, sourceRemote } = pull
+  const trunkTrackingRef = spaceTrackingRef(wsRefusal.trunk, sourceRemote)
+  runGitRemote(appDir, token, ['fetch', '--quiet', sourceRemote, `+refs/heads/${wsRefusal.trunk}:${trunkTrackingRef}`])
   spinner.stop('Workspace branch.')
   const { path: branchWorktreePath } = selectedBranchCheckout(pull)
   const workspaceId = workspaceIdFromBranch(branch)
@@ -306,10 +310,10 @@ function workspaceBranchRefusal(
  * Real git does the transfer; `+` force-updates the tracking ref (a
  * remote-tracking ref always mirrors the remote, rewrites included).
  */
-function fetchBranch({ appDir, token, branch, refName, spinner }: PullContext): string {
+function fetchBranch({ appDir, token, branch, refName, spinner, sourceRemote }: PullContext): string {
   spinner.message(`Fetching ${branch} from the cloud repo…`)
-  const trackingRef = spaceTrackingRef(branch)
-  runGitRemote(appDir, token, ['fetch', '--quiet', SPACE_REMOTE, `+${refName}:${trackingRef}`])
+  const trackingRef = spaceTrackingRef(branch, sourceRemote)
+  runGitRemote(appDir, token, ['fetch', '--quiet', sourceRemote, `+${refName}:${trackingRef}`])
   const remoteOid = resolveCommit(appDir, trackingRef)
   if (remoteOid) return remoteOid
   spinner.stop('Fetch failed.')
@@ -375,7 +379,7 @@ function describeIntegration(
   integration: Integration,
   fetched: { remoteOid: string; checkout: BranchCheckout },
 ): IntegrationOutcome {
-  const { appDir, appId, branch } = pull
+  const { appDir, appId, branch, sourceRemote } = pull
   const { remoteOid } = fetched
   const qBranch = shQuote(branch)
   switch (integration) {
@@ -386,7 +390,7 @@ function describeIntegration(
       // one deterministic continuation.
       return {
         line:
-          `${branch} already contains ${SPACE_REMOTE}/${branch} at ${remoteOid.slice(0, 10)} — ` +
+          `${branch} already contains ${sourceRemote}/${branch} at ${remoteOid.slice(0, 10)} — ` +
           `nothing to pull. Local work is not on the cloud repo yet: run \`${targetedVcCommand('push', appId, branch)}\`.`,
         successAction: targetedVcAction('push', appDir, appId, branch),
       }
@@ -401,8 +405,8 @@ function describeIntegration(
       return {
         code: 'dirty_worktree',
         line:
-          `Fetched ${SPACE_REMOTE}/${branch}, but the worktree is dirty. Either stash → \`git merge --ff-only ${spaceTrackingRef(qBranch)}\` → ` +
-          `\`git stash pop\`, or commit first → \`git merge ${spaceTrackingRef(qBranch)}\` (or \`git rebase\`).`,
+          `Fetched ${sourceRemote}/${branch}, but the worktree is dirty. Either stash → \`git merge --ff-only ${spaceTrackingRef(qBranch, sourceRemote)}\` → ` +
+          `\`git stash pop\`, or commit first → \`git merge ${spaceTrackingRef(qBranch, sourceRemote)}\` (or \`git rebase\`).`,
       }
     case 'fetched_only_unborn':
       // The branch was CREATED at the remote tip before this prints, so the
@@ -413,7 +417,7 @@ function describeIntegration(
       return {
         code: 'dirty_worktree',
         line:
-          `Fetched ${SPACE_REMOTE}/${branch} and created ${branch} at the remote tip. The uncommitted ` +
+          `Fetched ${sourceRemote}/${branch} and created ${branch} at the remote tip. The uncommitted ` +
           `files here are likely the SAME content — run \`git reset --mixed ${branch}\` and check ` +
           `\`git status\`; commit or stash only what still shows as changed. Do not blindly commit ` +
           `everything first (that authors a redundant duplicate commit), and do not run reset --hard ` +
@@ -429,16 +433,16 @@ function describeIntegration(
 }
 
 function divergedOutcome(pull: PullContext, { path }: BranchCheckout): IntegrationOutcome {
-  const { appDir, appId, branch } = pull
+  const { appDir, appId, branch, sourceRemote } = pull
   const pullCommand = targetedVcCommand('pull', appId, branch)
-  const fetched = `Fetched ${SPACE_REMOTE}/${branch}. ${branch} and the cloud repo diverged`
+  const fetched = `Fetched ${sourceRemote}/${branch}. ${branch} and the cloud repo diverged`
   if (path && isWorkTreeClean(path)) {
     return {
       code: 'diverged',
       line:
-        `${fetched} — run \`${divergedMergeAdvice(branch, true)}\` in ${path} (no network needed), then ` +
+        `${fetched} — run \`${divergedMergeAdvice(branch, true, sourceRemote)}\` in ${path} (no network needed), then ` +
         `\`${targetedVcCommand('push', appId, branch)}\`.`,
-      recoveryAction: { cwd: path, argv: ['git', 'merge', spaceTrackingRef(branch)] },
+      recoveryAction: { cwd: path, argv: ['git', 'merge', spaceTrackingRef(branch, sourceRemote)] },
     }
   }
   if (path) {
@@ -462,13 +466,13 @@ function divergedOutcome(pull: PullContext, { path }: BranchCheckout): Integrati
   }
 }
 
-function worktreeOutcome({ appId, branch }: PullContext, { path }: BranchCheckout): IntegrationOutcome {
+function worktreeOutcome({ appId, branch, sourceRemote }: PullContext, { path }: BranchCheckout): IntegrationOutcome {
   const pullCommand = targetedVcCommand('pull', appId, branch)
   if (path && isWorkTreeClean(path)) {
     return {
       code: 'branch_in_worktree',
       line:
-        `Fetched ${SPACE_REMOTE}/${branch}, but ${branch} is checked out in another worktree ` +
+        `Fetched ${sourceRemote}/${branch}, but ${branch} is checked out in another worktree ` +
         `(${path}) — its ref was left untouched to keep that worktree in sync. Run \`${pullCommand}\` from there.`,
       recoveryAction: targetedVcAction('pull', path, appId, branch),
     }
@@ -476,7 +480,7 @@ function worktreeOutcome({ appId, branch }: PullContext, { path }: BranchCheckou
   return {
     code: 'branch_in_worktree',
     line:
-      `Fetched ${SPACE_REMOTE}/${branch}, but its checkout (${path ?? 'a linked worktree'}) is dirty, so the ref and worktree were ` +
+      `Fetched ${sourceRemote}/${branch}, but its checkout (${path ?? 'a linked worktree'}) is dirty, so the ref and worktree were ` +
       `left untouched. Commit or stash there, then run \`${pullCommand}\` from that checkout.`,
   }
 }

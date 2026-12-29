@@ -20,6 +20,7 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import * as Y from 'yjs'
+import { expireAgentUpload, handleAgentUpload, isAgentUploadRoom } from './agent-upload'
 import { BaseRoom, type UserAttachment } from './base-room'
 import { loggableError } from '../../shared/log-events'
 import type { ConnectionAttachment } from '../../shared/protocol/types'
@@ -148,7 +149,13 @@ export class RecordRoom<E = Record<string, unknown>> extends BaseRoom<E> {
   // HTTP Entry Point (overrides BaseRoom.fetch)
   // ============================================================================
 
+  override async alarm(): Promise<void> {
+    if (isAgentUploadRoom(this.state.id.name)) return expireAgentUpload(this.state.storage)
+    return super.alarm()
+  }
+
   async fetch(request: Request): Promise<Response> {
+    if (isAgentUploadRoom(this.state.id.name)) return handleAgentUpload(this.state.storage, request)
     const url = new URL(request.url)
 
     // Internal control-plane endpoints (e.g. POST /internal/disconnect-sockets)

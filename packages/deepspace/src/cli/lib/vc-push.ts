@@ -209,7 +209,7 @@ export function classifyPushTransportFailure(
     return {
       code: 'forbidden',
       error:
-        'The cloud repo refused this push: you do not have write access to that app, or its id belongs to another account (`deepspace app init --new-id` mints your own). Nothing was applied.',
+        'The cloud repo refused this push: you do not have write access to that app, or its id belongs to another account. Check the selected account and app. Nothing was applied.',
     }
   }
   // Gated on NO status having survived: git prints "unexpected disconnect" for
@@ -257,7 +257,7 @@ export function pushToSpace(
   cwd: string,
   token: string,
   refspec: string,
-  opts: { force?: boolean; remote?: string } = {},
+  opts: { expectedTip?: string | null; remote?: string } = {},
 ): PushRefResult {
   const result = runGitRemote(
     cwd,
@@ -265,7 +265,9 @@ export function pushToSpace(
     [
       'push',
       '--porcelain',
-      ...(opts.force ? ['--force'] : []),
+      // Fail if a peer moved the branch after the force guard checked it.
+      ...(opts.expectedTip === undefined ? [] :
+        [`--force-with-lease=${refspec.split(':')[1]}:${opts.expectedTip ?? ''}`]),
       opts.remote ?? SPACE_REMOTE,
       refspec,
     ],

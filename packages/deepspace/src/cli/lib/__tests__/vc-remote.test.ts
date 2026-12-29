@@ -9,6 +9,7 @@ import { shQuote } from '../cli-format'
 import { runGit } from '../git/process'
 import { initRepo } from '../git/repository'
 import {
+  appSourceRemote,
   credentialHelperCommand,
   ensureSpaceRemote,
   removeSpaceRemote,
@@ -163,11 +164,11 @@ describe('ensureSpaceRemote against a real repository', () => {
     rmSync(configDir, { recursive: true, force: true })
   })
 
-  it('creates and re-aims the remote while installing a host-scoped helper', () => {
+  it('creates the remote while installing a host-scoped helper', () => {
+    process.env.DEEPSPACE_DEPLOY_URL = 'https://other.test'
     const firstUrl = ensureSpaceRemote(repo, 'app_01TEST')
     expect(git(['remote', 'get-url', SPACE_REMOTE])).toBe(firstUrl)
 
-    process.env.DEEPSPACE_DEPLOY_URL = 'https://other.test'
     const secondUrl = ensureSpaceRemote(repo, 'app_01TEST')
     expect(git(['remote', 'get-url', SPACE_REMOTE])).toBe(secondUrl)
 
@@ -319,18 +320,33 @@ describe('ensureSpaceRemote against a real repository', () => {
     }
   })
 
-  it('keeps remote re-aiming quiet in JSON mode', () => {
+  it('refuses to redirect a shared remote even in JSON mode', () => {
     ensureSpaceRemote(repo, 'app_01FIRST')
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
     process.argv.push('--json')
     try {
-      ensureSpaceRemote(repo, 'app_01SECOND')
-      expect(git(['remote', 'get-url', SPACE_REMOTE])).toContain('app_01SECOND')
+      expect(() => ensureSpaceRemote(repo, 'app_01SECOND')).toThrowError(/different or additional/)
+      expect(git(['remote', 'get-url', SPACE_REMOTE])).toContain('app_01FIRST')
       expect(stderr).not.toHaveBeenCalled()
     } finally {
       process.argv.splice(process.argv.lastIndexOf('--json'), 1)
       stderr.mockRestore()
     }
+  })
+
+  it.each(['pushurl', 'url'])('refuses an extra %s without leaking or changing the destination', (key) => {
+    const id = 'app_01FIRST'
+    const original = ensureSpaceRemote(repo, id)
+    const other = 'https://private-value@example.test/other'
+    git(['config', '--add', `remote.${SPACE_REMOTE}.${key}`, other])
+    const before = git(['config', '--local', '--list'])
+    for (const call of [() => ensureSpaceRemote(repo, id), () => removeSpaceRemote(repo, id, SPACE_REMOTE)]) {
+      expect(call).toThrowError(expect.objectContaining({
+        code: 'remote_destination_conflict', message: expect.not.stringContaining('private-value'),
+      }))
+    }
+    expect(git(['remote', 'get-url', SPACE_REMOTE])).toBe(original)
+    expect(git(['config', '--local', '--list'])).toBe(before)
   })
 
   it('lets real Git apply the scoped header only to platform repo URLs', () => {
@@ -372,7 +388,10 @@ describe('a checkout owns every app id it declares', () => {
           'DEEPSPACE_APP_ID = "app_01BX5ZZKBKACTAV9WEVGEMMVRY"',
         ].join('\n'),
       )
-      expect(() => ensureSpaceRemote(repo, 'app_01BX5ZZKBKACTAV9WEVGEMMVRY')).not.toThrow()
+      const id = 'app_01BX5ZZKBKACTAV9WEVGEMMVRY'
+      const named = appSourceRemote(repo, id)
+      expect(named).toBe(`${SPACE_REMOTE}-${id}`)
+      expect(() => ensureSpaceRemote(repo, id, named)).not.toThrow()
       expect(() => ensureSpaceRemote(repo, 'app_01ARZ3NDEKTSV4RRFFQ69G5FAV')).not.toThrow()
       // …and a genuinely foreign app is still refused.
       expect(() => ensureSpaceRemote(repo, 'app_01CCCCCCCCCCCCCCCCCCCCCCCC')).toThrowError(
@@ -637,17 +656,14 @@ describe('the mismatch guard is scoped to RE-AIMING, not to ownership', () => {
     }
   })
 
-  it('repairs the URL when the remote serves the target on another base', () => {
-    // Same app, different deploy service (a staging override left behind).
-    // Nothing is re-aimed — the app is unchanged — so the URL is repaired
-    // rather than refused.
-    const repo = repoDeclaring(A)
+  it('leaves an existing remote on another base untouched', () => {
+    const repo = repoDeclaring(B)
     try {
       runGit(repo, ['remote', 'add', SPACE_REMOTE, repoUrl(B, 'https://old.example')])
-      expect(() => ensureSpaceRemote(repo, B)).not.toThrow()
+      expect(() => ensureSpaceRemote(repo, B)).toThrowError(/different or additional/)
       expect(
         runGit(repo, ['remote', 'get-url', SPACE_REMOTE]).stdout.toString('utf-8').trim(),
-      ).toBe(repoUrl(B))
+      ).toBe(repoUrl(B, 'https://old.example'))
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
@@ -701,9 +717,9 @@ describe('removeSpaceRemote against a real repository', () => {
   })
 
   it('distinguishes an absent remote from one it removed', () => {
-    expect(removeSpaceRemote(repo)).toBe(false)
-    execFileSync('git', ['remote', 'add', SPACE_REMOTE, 'https://example.test/repo'], { cwd: repo })
-    expect(removeSpaceRemote(repo)).toBe(true)
-    expect(removeSpaceRemote(repo)).toBe(false)
+    expect(removeSpaceRemote(repo, 'app_01TEST', SPACE_REMOTE)).toBe(false)
+    execFileSync('git', ['remote', 'add', SPACE_REMOTE, repoUrl('app_01TEST')], { cwd: repo })
+    expect(removeSpaceRemote(repo, 'app_01TEST', SPACE_REMOTE)).toBe(true)
+    expect(removeSpaceRemote(repo, 'app_01TEST', SPACE_REMOTE)).toBe(false)
   })
 })

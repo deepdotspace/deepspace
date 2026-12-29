@@ -4,8 +4,8 @@
  * The collaborator on-ramp with no GitHub in the loop: resolve the app (id
  * or subdomain name), then let REAL git clone the platform's smart-HTTP
  * remote — full history, all branches, default branch checked out. The
- * remote comes out named `space` and the credential helper is configured,
- * so plain `git push space` / `git fetch space` work from here on. The
+ * remote follows the app slot declared in the cloned config. The
+ * credential helper is configured for subsequent Git commands. The
  * clone is deploy-ready because identity travels in the repo itself
  * (wrangler.toml carries DEEPSPACE_APP_ID); secrets come separately via
  * `deepspace dev start` (which refreshes `.dev.vars` itself).
@@ -19,8 +19,10 @@ import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { resolve, basename, join } from 'node:path'
 import { prepareAppTarget } from '../lib/app-target'
 import { authenticateTarget } from '../lib/command-target'
+import { runGit } from '../lib/git/process'
 import { currentBranch, resolveCommit } from '../lib/git/repository'
 import {
+  appSourceRemote,
   deployBaseUrl,
   ensureSpaceRemote,
   repoUrl,
@@ -158,7 +160,11 @@ export default defineDeepspaceCommand({
     // helper so bare git works in this clone from now on, and gives the fresh
     // checkout an identity so its first commit or merge isn't blocked on
     // global git config the machine may not have.
-    ensureSpaceRemote(dir, appId, undefined, token)
+    // Only this fresh clone owns the remote. Git rename also moves the
+    // tracking refs and the checked-out branch's upstream.
+    const sourceRemote = appSourceRemote(dir, appId)
+    if (sourceRemote !== SPACE_REMOTE) runGit(dir, ['remote', 'rename', SPACE_REMOTE, sourceRemote])
+    ensureSpaceRemote(dir, appId, sourceRemote, token)
 
     const head = resolveCommit(dir, 'HEAD')
     const branch = currentBranch(dir)

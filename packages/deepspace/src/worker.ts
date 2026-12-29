@@ -32,6 +32,7 @@ export {
 } from './documentation/worker/routes'
 export * from './server/auth'
 export { SYSTEM_COLLECTIONS } from './server/handlers/yjs'
+export { AGENT_HTTP_LIMITS, AGENT_FILE_LIMITS } from './shared/agent-tool-protocol'
 export {
   registerAgentToolRoutes,
   registerAgentToolTransports,

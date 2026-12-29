@@ -11,6 +11,7 @@ import {
   type AgentToolAccessResult,
   type AgentToolRouteEnv,
 } from '../agent-tools'
+import { AGENT_HTTP_LIMITS, AGENT_FILE_LIMITS } from '../../shared/agent-tool-protocol'
 import { DEFAULT_CONTEXT_CONFIG } from '../utils/chat-context'
 
 const access: AgentToolAccessResult = {
@@ -436,7 +437,7 @@ describe('agent tool routes', () => {
   it('trims an oversized page for the agent and says where the next page starts', async () => {
     const records = Array.from({ length: 400 }, (_, index) => ({
       recordId: `r${index}`,
-      data: { note: 'x'.repeat(200) },
+      data: { note: 'x'.repeat(3000) },
     }))
     const { env } = makeEnv(async () =>
       Response.json({ success: true, data: { records, count: 400, offset: 100, nextOffset: 500 } }),
@@ -459,7 +460,7 @@ describe('agent tool routes', () => {
     expect(response.status).toBe(200)
     const text = await response.text()
     expect(new TextEncoder().encode(text).byteLength).toBeLessThan(
-      DEFAULT_CONTEXT_CONFIG.toolResultCap + 100,
+      AGENT_HTTP_LIMITS.resultBytes + 100,
     )
     const { result } = JSON.parse(text) as {
       result: {
@@ -513,7 +514,7 @@ describe('agent tool routes', () => {
       buildTools: () => ({
         big: tool({
           inputSchema: z.object({}),
-          execute: async () => ({ data: 'x'.repeat(DEFAULT_CONTEXT_CONFIG.toolResultCap) }),
+          execute: async () => ({ data: 'x'.repeat(AGENT_HTTP_LIMITS.resultBytes) }),
         }),
       }),
     })
@@ -525,8 +526,8 @@ describe('agent tool routes', () => {
     const body = (await json(response)) as { code: string; error: string }
     expect(response.status).toBe(500)
     expect(body.code).toBe('tool_result_too_large')
-    expect(body.error).toContain(`It was ${DEFAULT_CONTEXT_CONFIG.toolResultCap + 11} bytes`)
-    expect(body.error).toContain(`at most ${DEFAULT_CONTEXT_CONFIG.toolResultCap}`)
+    expect(body.error).toContain(`It was ${AGENT_HTTP_LIMITS.resultBytes + 11} bytes`)
+    expect(body.error).toContain(`at most ${AGENT_HTTP_LIMITS.resultBytes}`)
   })
 
   it('forwards the route abort signal into a DO tool request', async () => {
@@ -625,12 +626,12 @@ describe('agent tool routes', () => {
       ['cyclic', () => cyclic, 'invalid_tool_result'],
       [
         'oversized',
-        () => ({ data: 'x'.repeat(DEFAULT_CONTEXT_CONFIG.toolResultCap + 1) }),
+        () => ({ data: 'x'.repeat(AGENT_HTTP_LIMITS.resultBytes + 1) }),
         'tool_result_too_large',
       ],
       [
         'utf8 oversized',
-        () => ({ data: '🍃'.repeat(DEFAULT_CONTEXT_CONFIG.toolResultCap / 2) }),
+        () => ({ data: '🍃'.repeat(AGENT_HTTP_LIMITS.resultBytes / 2) }),
         'tool_result_too_large',
       ],
     ]
@@ -710,7 +711,7 @@ describe('agent tool routes', () => {
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(encoder.encode('{"input":"'))
-        controller.enqueue(encoder.encode('x'.repeat(AGENT_TOOL_REQUEST_BODY_CAP)))
+        controller.enqueue(encoder.encode('x'.repeat(AGENT_HTTP_LIMITS.requestBytes)))
         controller.enqueue(encoder.encode('"}'))
         controller.close()
       },
@@ -787,13 +788,14 @@ describe('shared agent transports', () => {
     }
     expect(mcp.result.tools).toEqual(http.tools)
     const limits = { requestBytes: AGENT_TOOL_REQUEST_BODY_CAP, resultBytes: DEFAULT_CONTEXT_CONFIG.toolResultCap }
-    expect(http).toMatchObject({ limits, transports: { http: true, mcp: true, browser: false } })
+    expect(http).toMatchObject({ limits: AGENT_HTTP_LIMITS, files: AGENT_FILE_LIMITS, transports: { http: true, mcp: true, browser: false } })
     expect(mcp.result).toMatchObject({ _meta: { 'deep.space/discovery': { limits } } })
     const md = await app.request(base + '/tools.md', {}, env)
     expect(md.headers.get('Cache-Control')).toBe('no-store')
     const markdown = await md.text()
     expect(markdown).toContain(JSON.stringify(http.tools[0].inputSchema))
-    expect(markdown).toContain(`${limits.requestBytes} bytes per complete request, ${limits.resultBytes} bytes per tool result`)
+    expect(markdown).toContain(`${AGENT_HTTP_LIMITS.requestBytes} bytes per complete request, ${AGENT_HTTP_LIMITS.resultBytes} bytes per tool result`)
+    expect(markdown).toContain(`MCP: ${limits.requestBytes} request bytes, ${limits.resultBytes} result bytes.`)
     const init = await (
       await app.request(base + '/mcp', rpc('initialize', { protocolVersion: '2025-06-18' }), env)
     ).json()
@@ -989,7 +991,7 @@ describe('shared agent transports', () => {
     })
     const res = await app.request(
       base + '/tools/' + name,
-      { method: 'POST', body: JSON.stringify({ input: { recordId: '星'.repeat(10_000) } }) },
+      { method: 'POST', body: JSON.stringify({ input: { recordId: 'x'.repeat(AGENT_HTTP_LIMITS.requestBytes - 25) } }) },
       env,
     )
     expect(await res.json()).toMatchObject({ ok: false, code: 'invalid_tool_input' })
@@ -999,7 +1001,7 @@ describe('shared agent transports', () => {
   it.each(['records_create', 'records_update'])('returns the saved ID when %s readback is too large', async (name) => {
     const { env } = makeEnv()
     const recordId = 'generated-1'
-    const record = { recordId, data: { text: '星'.repeat(11_000) } }
+    const record = { recordId, data: { text: '星'.repeat(350_000) } }
     const write = vi.fn(async () => ({ success: true, data: { recordId, record } }))
     const app = makeApp(env, {
       buildTools: () => ({ [name]: tool({ inputSchema: z.object({}), execute: write }) }),

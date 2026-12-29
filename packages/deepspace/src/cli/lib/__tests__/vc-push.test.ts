@@ -142,12 +142,17 @@ describe('pushToSpace against real repositories', () => {
   it('reports committed, up-to-date, and non-fast-forward outcomes', () => {
     expect(pushToSpace(repo, 'tok', 'refs/heads/main:refs/heads/main').status).toBe('committed')
     expect(pushToSpace(repo, 'tok', 'refs/heads/main:refs/heads/main').status).toBe('up_to_date')
+    const expectedTip = runGit(repo, ['rev-parse', 'HEAD']).stdout.toString().trim()
     runGit(repo, ['commit', '-q', '--amend', '-m', 'rewritten'])
     expect(pushToSpace(repo, 'tok', 'refs/heads/main:refs/heads/main').status).toBe(
       'non_fast_forward',
     )
     expect(
-      pushToSpace(repo, 'tok', 'refs/heads/main:refs/heads/main', { force: true }).status,
+      pushToSpace(repo, 'tok', 'refs/heads/main:refs/heads/main', { expectedTip: null }).status,
+    ).not.toBe('committed')
+    expect(runGit(bare, ['rev-parse', 'main']).stdout.toString().trim()).toBe(expectedTip)
+    expect(
+      pushToSpace(repo, 'tok', 'refs/heads/main:refs/heads/main', { expectedTip }).status,
     ).toBe('committed')
   })
 

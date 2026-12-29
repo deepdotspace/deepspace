@@ -59,7 +59,7 @@ import {
 } from './deploy/request'
 // Re-exported so the rename wording keeps one import site for tests and callers.
 export { renamePromptMessage, renameRefusalMessage }
-import { preflightDeployRepository, syncDeployRepository } from './deploy/repository'
+import { deploymentTarget, preflightDeployRepository, syncDeployRepository } from './deploy/repository'
 import { getAppSource } from '../lib/source-api'
 import { resolveSecretsConfigName } from '../lib/secrets'
 import { loadDeploySecrets } from './deploy/secrets'
@@ -206,14 +206,16 @@ async function runLockedDeploy(
   progress.info(envName ? `App: ${appName}  (env: ${envName})` : `App: ${appName}`)
   const { token, ownerId } = await authenticate(appDir, output)
   const appId = await deployableAppId(output, appDir, envName, token, declaredAppId)
-  progress.info(`Id: ${appId}`)
+  const target = deploymentTarget(appDir, appName, appId, envName)
+  progress.info(`Id: ${appId} · platform ${target.platform} · ${target.host} · secrets ${target.secretsConfig} · DeepSpace remote ${target.spaceRemote}`)
+  for (const difference of target.configDifferences) progress.warn(`Compared with the root app: ${difference}.`)
   const sourceState = await registeredSourceState(output, appId, envName, token)
   const capabilities = await requireDeployCapabilities(DEPLOY_URL, null, output)
   const { configName: secretsConfig } = await loadDeploySecrets({ deployUrl: DEPLOY_URL, appDir, appId, envName, ownerId, token, output })
   announceOwnership(output, sourceState, envName)
   const rename = await settleRename(args, output, sourceState, appName, envName)
 
-  const repositoryPreflight = preflightDeployRepository({ appDir, push: args.push !== false, source: sourceState.source })
+  const repositoryPreflight = preflightDeployRepository({ appDir, appId, push: args.push !== false, source: sourceState.source })
   if ('error' in repositoryPreflight) return output.die(repositoryPreflight.error, repositoryPreflight.code)
 
   // Build and size-check BEFORE the push. The push is the irreversible step
@@ -269,7 +271,7 @@ async function runLockedDeploy(
     output,
     spinner,
   })
-  await reportRelease({ probeBindings, output, spinner, appDir, appId, appName, bundle, repository, body, renamedFromHost: rename.fromHost })
+  await reportRelease({ target, probeBindings, output, spinner, appDir, appId, appName, bundle, repository, body, renamedFromHost: rename.fromHost })
 }
 
 /** The app's name for this env, refused unless wrangler.toml already spells it canonically. */
@@ -389,6 +391,7 @@ async function settleRename(
  * platform) can't be checked from here and says so.
  */
 async function reportRelease(release: {
+  target: ReturnType<typeof deploymentTarget>
   probeBindings: string[]
   output: DeployOutput
   spinner: ReturnType<typeof createSpinner>
@@ -422,7 +425,11 @@ async function reportRelease(release: {
   } finally {
     clearInterval(timer)
   }
+  const readinessElapsedMs = Date.now() - started
   const { serving, dataPlane } = readiness
+  const liveCommit = serving === 'confirmed' && repository.dirty === false && repository.recoverable
+    ? repository.commitOid : null
+  if (liveCommit) progress.info(`Confirmed release ${label} at commit ${liveCommit} in ${readinessElapsedMs}ms.`)
   if (serving === 'confirmed') {
     spinner.stop(`Deployed! (edge${dataPlane === 'confirmed' ? ' + app record room' : ''} confirmed in ${Math.round((Date.now() - started) / 1000)}s)`)
     // Verified from here; other regions may still be rolling over (lib/edge-propagation.ts).
@@ -469,6 +476,10 @@ async function reportRelease(release: {
     ok: true,
     appId,
     appName: release.appName,
+    target: release.target,
+    commitOid: repository.commitOid,
+    liveCommit,
+    readinessElapsedMs,
     url: body.url ?? null,
     // Always present, so a caller branches on one field instead of inferring
     // success from an absent one. The data plane is its own field: the edge

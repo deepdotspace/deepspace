@@ -35,7 +35,7 @@ import {
   type RemoteWorkspaceView,
 } from '../lib/repo-api'
 import { errorCode, isNetworkFailure } from '../lib/cli-errors'
-import { externalGitSource, observedGitHubRepository } from './deploy/repository'
+import { deploymentTarget, externalGitSource, observedGitHubRepository } from './deploy/repository'
 import { installState } from '../lib/install-status'
 import { installCommand } from '../lib/package-manager'
 import { createSpinner } from '../lib/spinner'
@@ -345,6 +345,12 @@ function reportApp(
   report.json.appId = appId
   if (appIdError) report.json.appIdError = appIdError
   if (wranglerEnv) report.json.wranglerEnv = wranglerEnv
+  if (appId) {
+    const target = deploymentTarget(appDir, appName, appId, wranglerEnv)
+    report.json.target = target
+    report.row('Target', `${target.host ?? 'unknown host'} · secrets ${target.secretsConfig} · DeepSpace remote ${target.spaceRemote}`)
+    for (const difference of target.configDifferences) report.row('Config', difference)
+  }
 
   const deps = installState(appDir)
   report.row(

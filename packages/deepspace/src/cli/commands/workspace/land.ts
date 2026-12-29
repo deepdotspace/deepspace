@@ -20,7 +20,6 @@ import {
 import {
   ensureSpaceRemote,
   runGitRemote,
-  SPACE_REMOTE,
   spaceTrackingRef,
 } from '../../lib/vc-remote'
 import { resolveValidationCommand, runValidationCommand } from '../../lib/validation'
@@ -175,8 +174,8 @@ export const landWorkspaceCommand = defineDeepspaceCommand({
     spinner.message(`Landing ${id}…`)
     const { view, intoBranch } = await publishWorkspaceLine(land, headBefore)
     const intoRef = `refs/heads/${intoBranch}`
-    const remoteRef = spaceTrackingRef(intoBranch)
-    runGitRemote(appDir, land.token, ['fetch', '--quiet', SPACE_REMOTE, `+${intoRef}:${remoteRef}`], {
+    const remoteRef = spaceTrackingRef(intoBranch, land.remote)
+    runGitRemote(appDir, land.token, ['fetch', '--quiet', land.remote, `+${intoRef}:${remoteRef}`], {
       allowFail: true,
     })
     const remoteTip = resolveCommit(appDir, remoteRef)
@@ -285,7 +284,7 @@ async function publishWorkspaceLine(land: LandContext, headBefore: string) {
     spinner.stop('Workspace finished.')
     throw workspaceNotActiveRefusal(id, view.workspace.status, land.dropAction)
   }
-  ensureSpaceRemote(appDir, appId, undefined, token)
+  ensureSpaceRemote(appDir, appId, land.remote, token)
   // A conflict retry keeps the pure workspace line immutable: HEAD's first parent is its tip.
   const isResumedMerge =
     resolveCommit(appDir, 'HEAD^2') !== null &&
@@ -307,7 +306,7 @@ function landIntoBranch(land: LandContext, head: string | null | undefined): str
   if (intoBranch) return intoBranch
   land.spinner.stop('No trunk.')
   throw new Refusal(
-    'The cloud repo has no default branch yet — push trunk first (`deepspace push`), then land.',
+    `The cloud repo has no default branch yet. From the trunk checkout, run \`deepspace push --app ${land.appId}\`, then land.`,
     'no_default_branch',
   )
 }
@@ -417,12 +416,13 @@ function pushToTrunk(land: LandContext, trunk: Trunk, remoteTip: string | null, 
     // covers exactly the commits the merge carries onto trunk — the same
     // range the server scans.
     base: remoteTip,
+    remote: land.remote,
   })
   if (trunkSecret) {
     spinner.stop('Secret in history.')
     throw new Refusal(trunkSecret.message, trunkSecret.code, { extra: { workspaceId: id } })
   }
-  const push = pushToSpace(appDir, token, `${landedOid}:${trunk.ref}`)
+  const push = pushToSpace(appDir, token, `${landedOid}:${trunk.ref}`, { remote: land.remote })
   if (push.status === 'ref_conflict' || push.status === 'non_fast_forward') {
     spinner.stop('Trunk moved.')
     const reason = push.reason ?? push.summary
@@ -464,7 +464,7 @@ async function recordLand(land: LandContext, trunk: Trunk, landedOid: string): P
       // cleaning up the leftover checkout is the one deterministic step that
       // remains — drop's trunk-tip proof accepts a branch the merge contains.
       throw new Refusal(
-        `${trunk.branch} took the land push (${landedOid.slice(0, 10)}), and the workspace is already ${finished} — a concurrent land or drop finished first, so there is nothing left to record. This checkout is a leftover; \`deepspace workspace drop ${id}\` cleans it up.`,
+        `${trunk.branch} took the land push (${landedOid.slice(0, 10)}), and the workspace is already ${finished} — a concurrent land or drop finished first, so there is nothing left to record. This checkout is a leftover; \`deepspace workspace drop ${id} --app ${land.appId}\` cleans it up.`,
         'workspace_not_active',
         {
           actionRequired: true,
@@ -514,7 +514,7 @@ function finishLand(
   // time — too late.
   const action = trunkCheckoutDir ? staleTrunkPullAction(trunkCheckoutDir, intoBranch, land.appId) : null
   const keepWorktree = Boolean(options['keep-worktree'])
-  const cleanup = keepWorktree ? null : cleanupWorkspaceLocal(appDir, id, intoBranch, { expectedBranchOid: landedOid })
+  const cleanup = keepWorktree ? null : cleanupWorkspaceLocal(appDir, id, intoBranch, { expectedBranchOid: landedOid, remote: land.remote })
   const inOwnWorktree = !cleanup && inOwnLinkedWorktree(appDir, id)
   const retainedWorktree = cleanup?.worktreeRetained ?? (keepWorktree || inOwnWorktree ? appDir : null)
   const data = {
@@ -526,17 +526,19 @@ function finishLand(
     ...(retainedWorktree ? { worktree: retainedWorktree } : {}),
     ...(cleanup ? { cleanup: cleanupJson(cleanup) } : {}),
   }
-  if (!options.json) reportLandHuman({ cleanup, retainedWorktree, intoBranch, trunkCheckoutDir })
+  if (!options.json) reportLandHuman({ appId: land.appId, cleanup, retainedWorktree, intoBranch, trunkCheckoutDir })
   if (cleanup?.error) throw cleanupIncompleteRefusal({ ...cleanup, error: cleanup.error }, data)
   return { data, ...(action ? { action } : {}) }
 }
 
 function reportLandHuman({
+  appId,
   cleanup,
   retainedWorktree,
   intoBranch,
   trunkCheckoutDir,
 }: {
+  appId: string
   cleanup: ReturnType<typeof cleanupWorkspaceLocal> | null
   retainedWorktree: string | null
   intoBranch: string
@@ -546,7 +548,7 @@ function reportLandHuman({
   else if (retainedWorktree) p.log.info(`Retained checkout: ${retainedWorktree}`)
   if (trunkCheckoutDir) {
     p.log.info(
-      `Local ${intoBranch} in ${trunkCheckoutDir} is behind the landed merge — run \`deepspace pull\` there to catch up.`,
+      `Local ${intoBranch} in ${trunkCheckoutDir} is behind the landed merge — run \`${humanCommand(['deepspace', 'pull', '-b', intoBranch, '-a', appId])}\` there to catch up.`,
     )
   }
 }

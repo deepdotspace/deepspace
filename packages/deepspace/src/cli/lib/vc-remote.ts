@@ -11,7 +11,7 @@ import { DEEPSPACE_ENV, PLATFORM_URLS, type DeepSpaceEnvironment } from '../env'
 import { decodeJwtPayload } from '../../shared/jwt'
 import { shQuote } from './cli-format'
 import { gitLine, runGit } from './git/process'
-import { declaredAppIds } from './app-identity'
+import { declaredAppIds, readAppId } from './app-identity'
 import { InputError } from './cli-errors'
 
 /** Resolve the source remote without allowing staging to re-aim production state. */
@@ -23,6 +23,24 @@ export function spaceRemoteName(environment: DeepSpaceEnvironment = DEEPSPACE_EN
 
 /** The source remote for this CLI process. */
 export const SPACE_REMOTE = spaceRemoteName()
+
+/** A named Wrangler slot is a separate app even on the same platform.
+ * Explicit --app recovery commands must select the same remote as --env. */
+export function appSourceRemote(cwd: string, appId: string): string {
+  return declaredAppIds(cwd).has(appId) && readAppId(cwd) !== appId
+    ? `${SPACE_REMOTE}-${appId}`
+    : SPACE_REMOTE
+}
+
+export function sourcePrivateRef(path: string, remote: string): string {
+  return spacePrivateRef(remote === SPACE_REMOTE ? path : `apps/${remote}/${path}`)
+}
+
+// The root remote name is reusable across app forks. A legacy unscoped
+// push record cannot prove that this checkout published to this app.
+export function pushedRef(branch: string, appId: string): string {
+  return spacePrivateRef(`apps/${appId}/pushed/${branch}`)
+}
 
 /** The environment-private tracking ref corresponding to a cloud branch. */
 export function spaceTrackingRef(branch: string, remote = SPACE_REMOTE): string {
@@ -217,57 +235,52 @@ export function ensureSpaceRemote(
   token?: string,
 ): string {
   const url = repoUrl(appId)
-  const current = runGit(cwd, ['remote', 'get-url', remote], { allowFail: true })
-  const existing = current.status === 0 ? current.stdout.toString('utf-8').trim() : null
-  // The invariant is RE-AIMING: never point an existing remote at a different
-  // app than it already serves, or a later plain `git push` publishes this
-  // app's source into another's repo, exit 0. So the checkout's declared ids
-  // are consulted only when the remote is actually moving — a clone whose
-  // committed wrangler.toml still names the app it was forked from is ordinary,
-  // and a checkout declaring nothing proves nothing.
-  if (appIdFromRepoUrl(existing ?? '') !== appId) {
-    const owned = declaredAppIds(cwd)
-    if (owned.size > 0 && !owned.has(appId)) {
-      throw new InputError(
-        `This checkout declares ${[...owned].join(', ')}, but this command targets ${appId}. ` +
-          `Pointing its \`${remote}\` remote at another app would send every later plain ` +
-          `\`git push ${remote}\` to the wrong repo. Work on ${appId} from its own checkout ` +
-          `(\`deepspace clone ${appId}\` into a new directory), or fork THIS checkout into a ` +
-          `brand-new app of your own with \`deepspace app init --new-id\`.`,
-        'app_checkout_mismatch',
-      )
-    }
-  }
-  // After the guard: a refused command must not have written to the user's
-  // `.git/config` on its way out.
-  if (token) ensureGitIdentity(cwd, token)
-  if (existing === null) {
+  const exists = checkSpaceRemote(cwd, appId, remote)
+  if (!exists) {
     runGit(cwd, ['remote', 'add', remote, url])
-  } else if (existing !== url) {
-    const priorApp = appIdFromRepoUrl(existing)
-    if (priorApp && priorApp !== appId && !process.argv.includes('--json')) {
-      process.stderr.write(
-        `warning: remote '${remote}' was pointed at app ${priorApp}; re-aiming it at ${appId}.\n`,
-      )
-    }
-    runGit(cwd, ['remote', 'set-url', remote, url])
+    checkSpaceRemote(cwd, appId, remote)
   }
+  if (token) ensureGitIdentity(cwd, token)
   installCredentialHelper(cwd, url)
   return url
 }
 
-/**
- * Drop the platform source remote if the checkout has one — `ensureSpaceRemote`'s
- * counterpart, for when source authority LEAVES DeepSpace. A remote written
- * while DeepSpace owned source survives the flip, and a plain `git push space`
- * through it walks around `deepspace push`'s preflight straight into the deploy
- * worker's bodiless 422. Returns whether a remote was actually removed.
- */
-export function removeSpaceRemote(cwd: string, remote = SPACE_REMOTE): boolean {
-  const current = runGit(cwd, ['remote', 'get-url', remote], { allowFail: true })
-  if (current.status !== 0) return false
-  // Once presence is established, a failed removal is a failed source
-  // reconciliation — never collapse it into the successful "absent" state.
+// Git config and tracking refs are shared across linked worktrees. Never
+// rewrite an existing destination, including silent pushurl overrides.
+// Do not include remote URLs in errors: they can contain credentials.
+export function checkSpaceRemote(cwd: string, appId: string, remote: string): boolean {
+  const url = repoUrl(appId)
+  const current = runGit(cwd, ['remote', 'get-url', '--all', remote], { allowFail: true })
+  const existing = current.status === 0 ? current.stdout.toString().trimEnd() : null
+  if (existing !== url) {
+    const owned = declaredAppIds(cwd)
+    if (owned.size > 0 && !owned.has(appId)) {
+      throw new InputError(
+        `This checkout declares ${[...owned].join(', ')}, but this command targets ${appId}. ` +
+          `Work on ${appId} from its own checkout (\`deepspace clone ${appId}\` into a new directory), ` +
+          'or fork this checkout with `deepspace app init --new-id`.',
+        'app_checkout_mismatch',
+      )
+    }
+    if (existing === null) {
+      if (remote === SPACE_REMOTE && appSourceRemote(cwd, appId) !== remote)
+        throw new InputError('This command requires a dedicated checkout for a named app.', 'app_checkout_mismatch')
+      return false
+    }
+  }
+  const push = runGit(cwd, ['remote', 'get-url', '--push', '--all', remote], { allowFail: true })
+  if (existing !== url || push.status !== 0 || push.stdout.toString().trimEnd() !== url)
+    throw new InputError(
+      `Git remote '${remote}' has a different or additional destination. It is shared by linked worktrees. ` +
+        `Inspect its fetch and push URLs and explicitly rename the existing remote before targeting ${appId}. No push was attempted.`,
+      'remote_destination_conflict',
+    )
+  return true
+}
+
+/** Remove only this exact app's now-obsolete cloud remote. */
+export function removeSpaceRemote(cwd: string, appId: string, remote: string): boolean {
+  if (!checkSpaceRemote(cwd, appId, remote)) return false
   runGit(cwd, ['remote', 'remove', remote])
   return true
 }
@@ -333,10 +346,4 @@ export function ensureGitIdentity(cwd: string, token: string): void {
   } catch {
     // Undecodable token, unreadable config, or a non-repo cwd — leave Git as it is.
   }
-}
-
-/** Extract the app id from a DeepSpace repository URL. */
-function appIdFromRepoUrl(url: string): string | null {
-  const match = /\/api\/repo\/([^/]+)\/?$/.exec(url)
-  return match ? decodeURIComponent(match[1]) : null
 }

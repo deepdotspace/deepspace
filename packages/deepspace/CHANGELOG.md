@@ -1,5 +1,15 @@
 # deepspace
 
+## 0.56.0
+
+### Minor Changes
+
+- Raise native agent HTTP requests and responses to 1 MiB. Transfer up to 4 MiB through existing tools with resumable file input, UTF-8 fields and verified output to a new file. Keep model-facing limits and never automatically repeat tool execution.
+
+### Patch Changes
+
+- Isolate named app Git remotes and refuse conflicting destinations before pushing. Add --env to push and activity, show target and configuration differences in status and deploy, and report the confirmed live commit and readiness duration.
+
 ## 0.55.0
 
 ### Minor Changes

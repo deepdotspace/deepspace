@@ -1,10 +1,10 @@
 import * as p from '@clack/prompts'
 import { diffNameOnly, isAncestor, mergeBase, resolveCommit } from '../../lib/git/repository'
 import type { RemoteRefsResult, RemoteWorkspaceView, RepoApi } from '../../lib/repo-api'
-import { runGitRemote, SPACE_REMOTE, spacePrivateRef, spaceTrackingRef } from '../../lib/vc-remote'
+import { runGitRemote, SPACE_REMOTE, sourcePrivateRef, spaceTrackingRef } from '../../lib/vc-remote'
 
 const MAX_OVERLAP_PATHS = 20
-const PEER_REF_PREFIX = `${spacePrivateRef('peers')}/`
+const peerPrefix = (remote: string) => `${sourcePrivateRef('peers', remote)}/`
 
 /** How a checkout stands against the workspace's published tip. */
 export type WorkspaceSyncRelation = 'in_sync' | 'ahead' | 'behind' | 'diverged' | 'unknown'
@@ -31,8 +31,8 @@ export function workspaceSyncRelation(
   return 'diverged'
 }
 
-export function peerWorkspaceRef(workspaceId: string): string {
-  return `${PEER_REF_PREFIX}${workspaceId}`
+export function peerWorkspaceRef(workspaceId: string, remote = SPACE_REMOTE): string {
+  return `${peerPrefix(remote)}${workspaceId}`
 }
 
 export interface WorkspaceOverlap {
@@ -51,31 +51,32 @@ export function fetchTrunk(
   appDir: string,
   token: string,
   head: string | null,
+  remote = SPACE_REMOTE,
 ): { branch: string; ref: string; oid: string } | null {
   if (!head?.startsWith('refs/heads/')) return null
   const branch = head.slice('refs/heads/'.length)
-  const remoteRef = spaceTrackingRef(branch)
-  runGitRemote(appDir, token, ['fetch', '--quiet', SPACE_REMOTE, `+${head}:${remoteRef}`])
+  const remoteRef = spaceTrackingRef(branch, remote)
+  runGitRemote(appDir, token, ['fetch', '--quiet', remote, `+${head}:${remoteRef}`])
   const oid = resolveCommit(appDir, remoteRef)
   return oid ? { branch, ref: remoteRef, oid } : null
 }
 
-export function localTrunkOid(appDir: string, refs: RemoteRefsResult | null): string | null {
+export function localTrunkOid(appDir: string, refs: RemoteRefsResult | null, remote = SPACE_REMOTE): string | null {
   const head = refs?.head
   if (!head?.startsWith('refs/heads/')) return null
   const advertised = refs?.refs.find((ref) => ref.name === head)?.oid ?? null
   if (advertised && resolveCommit(appDir, advertised)) return advertised
-  return resolveCommit(appDir, spaceTrackingRef(head.slice('refs/heads/'.length)))
+  return resolveCommit(appDir, spaceTrackingRef(head.slice('refs/heads/'.length), remote))
 }
 
-function fetchPeerWorkspaceRefs(appDir: string, token: string): void {
+function fetchPeerWorkspaceRefs(appDir: string, token: string, remote: string): void {
   try {
     runGitRemote(appDir, token, [
       'fetch',
       '--quiet',
       '--prune',
-      SPACE_REMOTE,
-      `+refs/deepspace/ws/*:${PEER_REF_PREFIX}*`,
+      remote,
+      `+refs/deepspace/ws/*:${peerPrefix(remote)}*`,
     ])
   } catch {
     // Overlap reporting is advisory and can use already-fetched refs offline.
@@ -115,12 +116,13 @@ function changedPathsByWorkspace(
   appDir: string,
   views: RemoteWorkspaceView[],
   trunkOid: string | null,
+  remote: string,
 ): Map<string, { task: string; paths: string[] }> {
   const lines = new Map<string, { task: string; paths: string[] }>()
   for (const view of views) {
     const workspace = view.workspace
     if (workspace.status !== 'active') continue
-    const tip = resolveCommit(appDir, peerWorkspaceRef(workspace.id)) ?? view.tipOid
+    const tip = resolveCommit(appDir, peerWorkspaceRef(workspace.id, remote)) ?? view.tipOid
     if (!tip) continue
     const line = lineChangedPaths(appDir, workspace.baseOid, tip, trunkOid)
     if (line?.paths.length) lines.set(workspace.id, { task: workspace.task, paths: line.paths })
@@ -154,11 +156,12 @@ export async function loadWorkspaceLines(
   token: string,
   api: RepoApi,
   trunkOid: string | null,
+  remote = SPACE_REMOTE,
 ): Promise<Map<string, { task: string; paths: string[] }>> {
   try {
     const { views } = await api.listWorkspaces()
-    fetchPeerWorkspaceRefs(appDir, token)
-    return changedPathsByWorkspace(appDir, views, trunkOid)
+    fetchPeerWorkspaceRefs(appDir, token, remote)
+    return changedPathsByWorkspace(appDir, views, trunkOid, remote)
   } catch {
     return new Map()
   }

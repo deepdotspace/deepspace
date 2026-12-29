@@ -21,13 +21,14 @@ import {
 } from '../../lib/workspace-id'
 import { classifyRejection, pushFailureMessage, pushToSpace } from '../../lib/vc-push'
 import { humanCommand } from '../../lib/cli-format'
-import { deployBaseUrl, repoUrl } from '../../lib/vc-remote'
+import { appSourceRemote, deployBaseUrl, repoUrl } from '../../lib/vc-remote'
 import { repoApi, type RepoApi } from '../../lib/repo-api'
 import { appDirInWorktree } from './local'
 
 export { APP_ARG } from '../../lib/command-target'
 
 export interface Target {
+  remote: string
   appDir: string
   appId: string
   token: string
@@ -44,7 +45,8 @@ export async function resolveTarget(appArg: string | undefined): Promise<Target>
   }
   const target = prepareAppTarget(appArg, { appDir })
   assertSyncableRepo(appDir)
-  return { appDir, ...(await workspaceApi(target)) }
+  const resolved = await workspaceApi(target)
+  return { appDir, ...resolved, remote: appSourceRemote(appDir, resolved.appId) }
 }
 
 export async function resolveApiOnly(appArg: string | undefined) {
@@ -198,7 +200,7 @@ export function workspacePullArgv(appId: string, ref: string): string[] {
  *  `publishedTip` (the server's recorded tip, when the caller holds it) lets
  *  the refusal say which situation the checkout is actually in. */
 export function pushWorkspaceRef(
-  { appDir, appId, token }: Pick<Target, 'appDir' | 'appId' | 'token'>,
+  { appDir, appId, token, remote }: Pick<Target, 'appDir' | 'appId' | 'token' | 'remote'>,
   ref: string,
   headOid: string,
   publishedTip?: string | null,
@@ -209,10 +211,11 @@ export function pushWorkspaceRef(
     // What the cloud already has for this ref, so the scan covers every commit
     // this publish would upload — which is what the server scans.
     base: publishedTip ?? null,
+    remote,
   })
   if (secret) throw new Refusal(secret.message, secret.code)
 
-  const push = pushToSpace(appDir, token, `${headOid}:${ref}`)
+  const push = pushToSpace(appDir, token, `${headOid}:${ref}`, { remote })
   if (push.status === 'committed' || push.status === 'up_to_date') return
   if (push.status === 'ref_conflict' || push.status === 'non_fast_forward') {
     // The recovery below is `git pull`, which git refuses outright while the

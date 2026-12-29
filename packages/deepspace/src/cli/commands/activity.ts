@@ -23,7 +23,7 @@ import * as p from '@clack/prompts'
 import { displayText } from '../lib/cli-format'
 import { ensureToken } from '../auth'
 import { prepareAppTarget } from '../lib/app-target'
-import { authenticateTarget, APP_ARG } from '../lib/command-target'
+import { authenticateTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import { deployBaseUrl } from '../lib/vc-remote'
 import { releaseSourceLabel, repoApi, type RemoteActivityEvent } from '../lib/repo-api'
 import { actorLabels } from '../lib/actor-labels'
@@ -151,10 +151,11 @@ export default defineDeepspaceCommand({
       default: false,
     },
     app: APP_ARG,
+    env: ENV_ARG,
   },
   async run({ args }) {
     const query = activityQuery(args.since, args.limit)
-    const target = prepareAppTarget(args.app)
+    const target = prepareAppTarget(args.app, { wranglerEnv: args.env })
     const follow = Boolean(args.follow)
     const json = Boolean(args.json)
     const spinner = createSpinner({ quiet: json })

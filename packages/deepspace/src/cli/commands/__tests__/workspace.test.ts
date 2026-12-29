@@ -1167,7 +1167,7 @@ describe('pushWorkspaceRef — a behind checkout is not a divergence', () => {
 
     const refusal = await import('../workspace/runtime').then((m) => {
       try {
-        m.pushWorkspaceRef({ appDir: repo, appId: APP_ID, token: 'token' }, 'refs/deepspace/ws/x', headOid, publishedTip)
+        m.pushWorkspaceRef({ appDir: repo, appId: APP_ID, token: 'token', remote: 'space-' + APP_ID }, 'refs/deepspace/ws/x', headOid, publishedTip)
         return null
       } catch (err) {
         return err as { message: string; code: string }
@@ -1175,6 +1175,7 @@ describe('pushWorkspaceRef — a behind checkout is not a divergence', () => {
     })
 
     expect(refusal?.code).toBe('non_fast_forward')
+    expect(vcPushModule.pushToSpace).toHaveBeenCalledWith(repo, 'token', expect.any(String), { remote: 'space-' + APP_ID })
     expect(refusal?.message).toContain('nothing of yours is')
     expect(refusal?.message).toContain('just behind')
     expect(refusal?.message).toContain('/api/repo/' + APP_ID)

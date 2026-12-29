@@ -6,7 +6,7 @@ import { isAncestor, isWorkTreeClean, resolveCommit } from '../../lib/git/reposi
 import { unmergedIndexRefusal } from '../../lib/git/safety'
 import type { CliAction } from '../../lib/output'
 import { humanCommand } from '../../lib/cli-format'
-import { ensureSpaceRemote, runGitRemote, SPACE_REMOTE } from '../../lib/vc-remote'
+import { appSourceRemote, ensureSpaceRemote, runGitRemote } from '../../lib/vc-remote'
 import { workspaceSyncRelation } from './analysis'
 import type { RemoteWorkspace, RemoteWorkspaceView, RepoApi } from '../../lib/repo-api'
 import { createSpinner, type Spinner } from '../../lib/spinner'
@@ -250,9 +250,10 @@ async function refuseUnseenTip(drop: DropContext, before: RemoteWorkspaceView): 
   if (appDir) {
     // The recovery is a `git pull` IN this checkout, so the token goes in: it
     // needs the remote configured and an identity to write the merge commit.
-    ensureSpaceRemote(appDir, appId, undefined, token)
+    const remote = appSourceRemote(appDir, appId)
+    ensureSpaceRemote(appDir, appId, remote, token)
     if (resolveCommit(appDir, before.tipOid) === null) {
-      runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', SPACE_REMOTE, before.workspace.ref], {
+      runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', remote, before.workspace.ref], {
         allowFail: true,
       })
     }
@@ -334,11 +335,12 @@ function publishedOids({ workspace, tipOid }: RemoteWorkspaceView): string[] {
  */
 async function publishedOnTrunk({ appDir, appId, token, api }: DropContext, branchOid: string): Promise<boolean> {
   if (!appDir) return false
-  ensureSpaceRemote(appDir, appId)
+  const remote = appSourceRemote(appDir, appId)
+  ensureSpaceRemote(appDir, appId, remote)
   const refs = await api.getRefs()
   const trunkRef = refs?.head?.startsWith('refs/heads/') ? refs.head : null
   if (!trunkRef) return false
-  runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', SPACE_REMOTE, trunkRef], { allowFail: true })
+  runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', remote, trunkRef], { allowFail: true })
   const trunkTip = resolveCommit(appDir, 'FETCH_HEAD')
   return trunkTip !== null && isWorkspaceTipPublished(appDir, branchOid, [trunkTip])
 }

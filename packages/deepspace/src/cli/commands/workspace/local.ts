@@ -250,6 +250,7 @@ export interface CleanupOutcome {
 }
 
 export interface CleanupWorkspaceOptions {
+  remote?: string
   /** The only branch tip cleanup is authorized to delete. */
   expectedBranchOid?: string
   /** Preserve all local state when preflight found an externally owned checkout. */
@@ -304,12 +305,12 @@ function deleteWsBranch(
   }
 }
 
-function switchOffWsBranch(mainDir: string, trunkBranch: string | null): boolean {
+function switchOffWsBranch(mainDir: string, trunkBranch: string | null, sourceRemote?: string): boolean {
   if (trunkBranch) {
     if (resolveCommit(mainDir, `refs/heads/${trunkBranch}`)) {
       return runGit(mainDir, ['switch', '--quiet', trunkBranch], { allowFail: true }).status === 0
     }
-    const remote = resolveCommit(mainDir, spaceTrackingRef(trunkBranch))
+    const remote = resolveCommit(mainDir, spaceTrackingRef(trunkBranch, sourceRemote))
     if (remote) {
       return (
         runGit(mainDir, ['switch', '--quiet', '-c', trunkBranch, remote], { allowFail: true })
@@ -346,7 +347,7 @@ export function cleanupWorkspaceLocal(
     const linked = worktrees.find((worktree, index) => index > 0 && worktree.branch === branch)
     const cleanup: BranchCleanup = { mainDir, branch, expectedBranchOid, out }
     if (linked) removeLinkedWorkspace(cleanup, { appDir, id, path: linked.path })
-    else removeUnlinkedBranch(cleanup, trunkBranch)
+    else removeUnlinkedBranch(cleanup, trunkBranch, options.remote)
     return out
   } catch (err) {
     out.error = err instanceof Error ? err.message : String(err)
@@ -448,10 +449,10 @@ function afterFailedRemoval(cleanup: BranchCleanup, path: string, reason: string
  * holding a branch that no longer exists. Best-effort like every other repair
  * on this path.
  */
-function removeUnlinkedBranch(cleanup: BranchCleanup, trunkBranch: string | null): void {
+function removeUnlinkedBranch(cleanup: BranchCleanup, trunkBranch: string | null, remote?: string): void {
   const { mainDir, branch, out } = cleanup
   runGit(mainDir, ['worktree', 'prune'], { allowFail: true })
-  if (currentBranch(mainDir) === branch && !switchOffWsBranch(mainDir, trunkBranch)) {
+  if (currentBranch(mainDir) === branch && !switchOffWsBranch(mainDir, trunkBranch, remote)) {
     out.error = `could not switch off ${branch} to delete it`
     return
   }

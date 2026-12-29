@@ -63,7 +63,7 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
     }
     const spinner = createSpinner({ quiet: Boolean(args.json) })
     spinner.start('Preparing workspace…')
-    const { appDir, appId, token, api } = await resolveTarget(
+    const { appDir, appId, token, api, remote } = await resolveTarget(
       typeof args.app === 'string' ? args.app : undefined,
     )
     spinner.message('Creating workspace…')
@@ -75,8 +75,8 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
     const refs = await api.getRefs()
     // The new worktree exists to be committed in ("Then: commit as usual"),
     // so the token goes in: ensureSpaceRemote gives it an identity too.
-    ensureSpaceRemote(appDir, appId, undefined, token)
-    const baseOid = workspaceBase({ appDir, token }, { baseArg, refs }, spinner)
+    ensureSpaceRemote(appDir, appId, remote, token)
+    const baseOid = workspaceBase({ appDir, token, remote }, { baseArg, refs }, spinner)
 
     const id = `ws_${mintUlid()}`
     const branch = workspaceBranchName(id)
@@ -100,7 +100,7 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
       spinner.stop('Worktree failed.')
       const reason = error instanceof Error ? error.message : String(error)
       throw new Refusal(
-        `Workspace ${id} was created in the cloud, but the local worktree could not be set up: ${reason} — attach it with \`deepspace workspace attach ${id} <dir>\` (or drop it: \`deepspace workspace drop ${id}\`).`,
+        `Workspace ${id} was created in the cloud, but the local worktree could not be set up: ${reason} — attach it with \`deepspace workspace attach ${id} <dir> --app ${appId}\` (or drop it: \`deepspace workspace drop ${id} --app ${appId}\`).`,
         'worktree_setup_failed',
         { extra: { workspaceId: id, ref: view.workspace.ref, baseOid } },
       )
@@ -110,7 +110,7 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
     if (!args.json) {
       p.log.info(`Work in: cd ${dir}`)
       p.log.info(
-        `Then: commit as usual, \`deepspace workspace sync\` to publish, \`deepspace workspace land\` when done.`,
+        `Then: commit as usual, \`deepspace workspace sync --app ${appId}\` to publish, \`deepspace workspace land --app ${appId}\` when done.`,
       )
     }
     const action: CliAction = { cwd: dir, argv: [detectPackageManager(dir), 'install'] }
@@ -134,7 +134,7 @@ export const newWorkspaceCommand = defineDeepspaceCommand({
  * (fetched when it isn't local), then local HEAD for an empty cloud repo.
  */
 function workspaceBase(
-  { appDir, token }: { appDir: string; token: string },
+  { appDir, token, remote }: { appDir: string; token: string; remote: string },
   { baseArg, refs }: { baseArg: string; refs: Awaited<ReturnType<RepoApi['getRefs']>> },
   spinner: Spinner,
 ): string {
@@ -146,7 +146,7 @@ function workspaceBase(
   }
   const trunk = refs?.head ? refs.refs.find((ref) => ref.name === refs.head) : undefined
   if (trunk) {
-    if (!resolveCommit(appDir, trunk.oid)) fetchTrunk(appDir, token, refs!.head)
+    if (!resolveCommit(appDir, trunk.oid)) fetchTrunk(appDir, token, refs!.head, remote)
     if (resolveCommit(appDir, trunk.oid)) return trunk.oid
     spinner.stop('Base not fetchable.')
     throw new Refusal(

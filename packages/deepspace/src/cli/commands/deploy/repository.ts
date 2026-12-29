@@ -1,4 +1,7 @@
 import { appInitCommand, humanCommand } from '../../lib/cli-format'
+import { DEEPSPACE_ENV, appDomainForEnv } from '../../env'
+import { defaultConfigNameForEnv } from '../../lib/secrets'
+import { namedEnvironmentDifferences, readWranglerConfig } from '../../lib/wrangler-env'
 import { progress } from '../../lib/progress'
 import {
   assertNoOperationInProgress,
@@ -21,12 +24,27 @@ import {
   pushToSpace,
   type PushRefResult,
 } from '../../lib/vc-push'
-import { ensureSpaceRemote, removeSpaceRemote, runGitRemote, spaceRemoteName } from '../../lib/vc-remote'
+import { ensureSpaceRemote, removeSpaceRemote, runGitRemote, appSourceRemote, checkSpaceRemote } from '../../lib/vc-remote'
 import { workspaceIdFromBranch } from '../../lib/workspace-id'
 import { CliExit, errorCode } from '../../lib/cli-errors'
 import { listGitHubRemotes, selectGitHubRemote } from '../../lib/source-control'
 import { getAppSource, type AppSource, type AppSourceState } from '../../lib/source-api'
 import type { DeployOutput } from './output'
+
+/** Shared, read-only deployment facts for status and deploy. The remote is
+ * the intended DeepSpace destination, independent of who owns source. */
+export function deploymentTarget(appDir: string, appName: string, appId: string, envName?: string) {
+  const domain = appDomainForEnv(DEEPSPACE_ENV)
+  return {
+    platform: DEEPSPACE_ENV,
+    wranglerEnv: envName ?? null,
+    appId,
+    host: domain && appName !== '(unnamed)' ? `${appName}.${domain}` : null,
+    secretsConfig: defaultConfigNameForEnv(envName),
+    spaceRemote: appSourceRemote(appDir, appId),
+    configDifferences: envName ? namedEnvironmentDifferences(readWranglerConfig(appDir), envName) : [],
+  }
+}
 
 export interface DeployRepositoryState {
   commitOid: string | null
@@ -98,6 +116,7 @@ export function observedGitHubRepository(appDir: string): string | null {
 export function preflightDeployRepository(options: {
   appDir: string
   push: boolean
+  appId?: string
   source: AppSource | null
 }): { snapshot: DeploySourceSnapshot } | { code: string; error: string } {
   const { appDir, push, source } = options
@@ -107,11 +126,12 @@ export function preflightDeployRepository(options: {
     if (sync) {
       assertSyncableRepo(appDir)
       assertNoOperationInProgress(appDir)
+      if (options.appId) checkSpaceRemote(appDir, options.appId, appSourceRemote(appDir, options.appId))
     }
     const branch = currentBranch(appDir)
     const tip = resolveCommit(appDir, 'HEAD')
     const dirty = !isWorkTreeClean(appDir)
-    if (sync && dirty) return dirtyWorktreeRefusal(branch, appDir)
+    if (sync && dirty) return dirtyWorktreeRefusal(branch, appDir, options.appId)
     if (sync && !branch) return detachedHeadRefusal()
     if (sync && !tip) return { code: 'no_commits', error: 'Commit the app before deploying, or pass --no-push.' }
     return { snapshot: { branch, tip, dirty, observedRepository } }
@@ -140,7 +160,7 @@ export async function syncDeployRepository(options: {
   const deployKey = mintIdempotencyKey()
   let source = sourceState.source
   let sourceRevision = sourceState.revision
-  const checked = preflightDeployRepository({ appDir, push, source })
+  const checked = preflightDeployRepository({ appDir, push, source, appId })
   if ('error' in checked) return output.die(checked.error, checked.code)
   const { branch, dirty, tip, observedRepository } = options.snapshot
   const after = checked.snapshot
@@ -169,8 +189,9 @@ export async function syncDeployRepository(options: {
     // push through it claims DeepSpace source), so it is left alone.
     if (sourceState.source?.provider === 'github') {
       try {
-        if (removeSpaceRemote(appDir)) {
-          progress.info(`Removed the stale \`space\` git remote — GitHub owns this app's source.`)
+        const remote = appSourceRemote(appDir, appId)
+        if (removeSpaceRemote(appDir, appId, remote)) {
+          progress.info(`Removed the stale \`${remote}\` git remote — GitHub owns this app's source.`)
         }
       } catch {
         // Local git-config cleanup must never fail a deploy.
@@ -222,7 +243,7 @@ export async function syncDeployRepository(options: {
 
   try {
     if (!branch || !tip) return output.die('Cannot sync a branch without a commit.', 'no_commits')
-    const sourceRemote = spaceRemoteName()
+    const sourceRemote = appSourceRemote(appDir, appId)
     const branchArgs = ['--app', appId, '--branch', branch]
     const pull = ['deepspace', 'pull', ...branchArgs]
     ensureSpaceRemote(appDir, appId, sourceRemote)
@@ -266,6 +287,7 @@ export async function syncDeployRepository(options: {
       // path above never send the pack, so the sentence would be false
       // there). stderr: the fact must reach --json callers too.
       const wasUnclaimed = sourceState.source === null
+      progress.info(`Syncing ${branch} at ${tip.slice(0, 10)} to ${sourceRemote}…`)
       const pushResult = await pushWithTransientRetry(() =>
         pushToSpace(appDir, token, `${tip}:refs/heads/${branch}`, {
           remote: sourceRemote,
@@ -341,6 +363,10 @@ export async function syncDeployRepository(options: {
     // CliExit — let it pass rather than re-wrapping it as vc_sync_failed.
     if (error instanceof CliExit) throw error
     const failure = deployRepositoryFailure(error, appDir)
+    if (recoverable && tip) {
+      output.die(`${failure.error} The cloud repo already contains ${tip}. Verify source before retrying.`,
+        failure.code, { extra: { branch, commitOid: tip, recoverable: true } })
+    }
     output.die(failure.error, failure.code)
   }
 
@@ -437,12 +463,13 @@ export function dirtyWorktreeRefusal(
    *  refusal's advice ("WIP commits are fine") would otherwise commit the
    *  `<<<<<<<` markers AND ship them, since deploy publishes what it records. */
   cwd?: string,
+  appId?: string,
 ): {
   code: string
   error: string
 } {
   const conflicted = cwd
-    ? unmergedIndexRefusal(cwd, { ours: 'A merge', resume: 'deepspace deploy' })
+    ? unmergedIndexRefusal(cwd, { ours: 'A merge', resume: 'the same deploy command' })
     : null
   if (conflicted) {
     return {
@@ -457,7 +484,7 @@ export function dirtyWorktreeRefusal(
       'The worktree has uncommitted changes, and a deploy records the commit it ships. ' +
       (workspaceId
         ? `Commit them to this workspace branch (${branch}) — WIP commits are fine — then redeploy. `
-        : 'Commit them (to a workspace branch if this is work in progress: `deepspace workspace new -t "…"`), then redeploy. ') +
+        : `Commit them, then redeploy. For work in progress use \`deepspace workspace new${appId ? ` --app ${appId}` : ''} -t "…"\`. `) +
       'Or pass --no-push to deploy without version-control sync — the release then records no source lineage.',
   }
 }

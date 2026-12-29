@@ -35,6 +35,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
+import { isDeepStrictEqual } from 'node:util'
 import { resolveAppName } from '../../server/rooms/app-name'
 import { APP_ID_RE } from '../../server/utils/registry-client'
 
@@ -261,6 +262,36 @@ function flattenWranglerEnvConfig(config: TomlRecord, envName: string): TomlReco
     flattened.vars = { ...envVars, APP_NAME: envBlock.name }
   }
   return flattened
+}
+
+/** Compare the effective config used by the build. Only describe structural
+ * differences, never emit variables, secrets, paths or resource identifiers. */
+export function namedEnvironmentDifferences(config: WranglerConfig, envName: string): string[] {
+  const root = config as TomlRecord
+  const effective = flattenWranglerEnvConfig(root, envName)
+  const bindings = (section: TomlRecord) => {
+    const entries = asTomlRecord(section.durable_objects)?.bindings
+    const classes = new Map<string, unknown>()
+    for (const item of Array.isArray(entries) ? entries : []) {
+      const binding = asTomlRecord(item)
+      if (typeof binding?.name === 'string') classes.set(binding.name, binding.class_name)
+    }
+    return classes
+  }
+  const differences = []
+  const selected = bindings(effective)
+  const defaults = bindings(root)
+  for (const name of selected.keys())
+    if (!defaults.has(name)) differences.push(`Additional Durable Object binding ${name}`)
+  for (const [name, className] of defaults) {
+    if (!selected.has(name)) differences.push(`Missing Durable Object binding ${name}`)
+    else if (selected.get(name) !== className) differences.push(`Different class for binding ${name}`)
+  }
+  if (!isDeepStrictEqual(root.migrations, effective.migrations))
+    differences.push('Migration history differs')
+  if (!isDeepStrictEqual(root.assets, effective.assets))
+    differences.push('Asset configuration differs')
+  return differences
 }
 
 function asTomlRecord(value: unknown): TomlRecord | undefined {

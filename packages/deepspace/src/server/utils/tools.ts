@@ -135,14 +135,14 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       'Query records from a collection with optional filtering, ordering, and pagination. ' +
       `Returns at most \`limit\` records (default ${DEFAULT_QUERY_LIMIT}) starting at \`offset\`, ` +
       'plus `nextOffset` when more match: pass it as `offset` with the same filter and order for the next page. ' +
-      'A page is capped at ~30KB: an oversized page is truncated to the leading records that fit, flagged with ' +
+      'For paginated reads, a page over the transport budget can be trimmed to leading records, flagged with ' +
       '`{ truncated, returned, total }`, and its `nextOffset` continues after the last record returned.',
     params: {
       collection: { type: 'string', description: 'Collection name to query', required: true },
       where: { type: 'object', description: 'Filter object with field=value equality conditions; every key must be recordId, createdBy, or a schema column (an unknown key is refused, not ignored)', required: false },
       orderBy: { type: 'string', description: 'Field to order by: a schema column, "createdAt", or "updatedAt" (default: createdAt; an unknown field is refused)', required: false },
       orderDir: { type: 'string', description: 'Order direction: "asc" or "desc" (default: "desc")', required: false },
-      limit: { type: 'number', description: `Maximum number of records to return, at least 1 (default: ${DEFAULT_QUERY_LIMIT}). Oversized pages are still capped at ~30KB and truncated with returned/total flags.`, required: false },
+      limit: { type: 'number', description: `Maximum number of records to return, at least 1 (default: ${DEFAULT_QUERY_LIMIT}). Page sizes also depend on the transport byte limit. Check returned/total flags.`, required: false },
       offset: { type: 'number', description: 'Matching records to skip, in this order (default: 0). Use the previous page\'s nextOffset.', required: false },
     },
     returns: `{ records: Array<${RECORD_SHAPE}>, count, offset, nextOffset? } (to the model, an oversized page also carries truncated, returned, total)`,

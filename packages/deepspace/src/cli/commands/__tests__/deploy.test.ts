@@ -2373,12 +2373,36 @@ describe('dirtyWorktreeRefusal (DeepSpace source deploy is commit-first)', () =>
   })
 
   it('off a workspace branch, suggests creating one for work in progress', () => {
-    expect(dirtyWorktreeRefusal('main').error).toContain('deepspace workspace new')
+    expect(dirtyWorktreeRefusal('main', undefined, 'app_preview').error).toContain('deepspace workspace new --app app_preview')
     expect(dirtyWorktreeRefusal(null).error).toContain('deepspace workspace new')
   })
 })
 
 describe('preflightDeployRepository', () => {
+  it('reports effective slot drift without exposing private configuration', async () => {
+    const { namedEnvironmentDifferences } = await import('../../lib/wrangler-env')
+    const root = {
+      vars: { TOKEN: 'private-value' },
+      durable_objects: { bindings: [{ name: 'TASKS', class_name: 'A' }, { name: 'ROOM', class_name: 'B' }] },
+      migrations: [{ tag: 'v1' }], assets: { directory: 'dist' },
+      env: { preview: { name: 'preview' }, other: {
+        assets: { directory: 'other' }, migrations: [],
+        durable_objects: { bindings: [{ name: 'ROOM', class_name: 'C' }] },
+      } },
+    }
+    expect(namedEnvironmentDifferences(root, 'preview')).toEqual([])
+    expect(namedEnvironmentDifferences({
+      ...root, assets: { directory: 'dist', binding: 'ASSETS' },
+      env: { preview: { assets: { binding: 'ASSETS', directory: 'dist' },
+        durable_objects: { bindings: [...root.durable_objects.bindings, { name: 'MORE', class_name: 'More' }] },
+      } },
+    }, 'preview')).toEqual(['Additional Durable Object binding MORE'])
+    expect(namedEnvironmentDifferences(root, 'other')).toEqual([
+      'Missing Durable Object binding TASKS', 'Different class for binding ROOM',
+      'Migration history differs', 'Asset configuration differs',
+    ])
+  })
+
   it('detects a dirty DeepSpace-source checkout before build work begins', () => {
     const repo = mkdtempSync(join(tmpdir(), 'ds-deploy-preflight-'))
     try {

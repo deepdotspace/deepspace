@@ -21,10 +21,9 @@ import * as p from '@clack/prompts'
 import { ApiError } from '../lib/api'
 import { getAppSource, githubSourceRefusal } from '../lib/source-api'
 import { findAppDir } from '../lib/app-context'
-import { readAppId } from '../lib/app-identity'
-import { hasWranglerConfig, noWranglerConfigMessage } from '../lib/wrangler-env'
-import { warnIfPhantomApp } from '../lib/app-target'
-import { commandTarget, APP_ARG } from '../lib/command-target'
+import { noWranglerConfigMessage } from '../lib/wrangler-env'
+import { prepareAppTarget, warnIfPhantomApp, type AppTarget } from '../lib/app-target'
+import { authenticateTarget, APP_ARG, ENV_ARG } from '../lib/command-target'
 import {
   currentBranch,
   isAncestor,
@@ -40,7 +39,7 @@ import {
   statusFiles,
 } from '../lib/git/safety'
 import { workspaceIdFromBranch } from '../lib/workspace-id'
-import { shQuote } from '../lib/cli-format'
+import { appInitCommand, shQuote, wranglerEnvArgs } from '../lib/cli-format'
 import {
   classifyPushTransportFailure,
   classifyRejection,
@@ -54,8 +53,8 @@ import {
   deployBaseUrl,
   ensureSpaceRemote,
   runGitRemote,
-  SPACE_REMOTE,
-  spacePrivateRef,
+  appSourceRemote,
+  pushedRef,
 } from '../lib/vc-remote'
 import { createSpinner } from '../lib/spinner'
 import { defineDeepspaceCommand, Refusal } from '../lib/command'
@@ -102,13 +101,13 @@ export function forcePushOrphansWork(
  * guard's baseline). Null when unverifiable — every caller fails toward the
  * generic pull advice rather than a wrong specific one.
  */
-function fetchRemoteTip(appDir: string, token: string, branch: string): string | null {
+function fetchRemoteTip(appDir: string, token: string, branch: string, remote: string): string | null {
   try {
     runGitRemote(appDir, token, [
       'fetch',
       '--quiet',
       '--refmap=',
-      SPACE_REMOTE,
+      remote,
       `refs/heads/${branch}`,
     ])
     return resolveCommit(appDir, 'FETCH_HEAD')
@@ -157,6 +156,7 @@ export default defineDeepspaceCommand({
       required: false,
     },
     app: APP_ARG,
+    env: ENV_ARG,
     force: {
       type: 'boolean',
       description:
@@ -171,7 +171,8 @@ export default defineDeepspaceCommand({
       if (!appDir) throw new Refusal(noWranglerConfigMessage(process.cwd()), 'not_in_app_repo')
       return await runPush(appDir, {
         branchArg: args.branch === undefined ? undefined : String(args.branch),
-        appArg: typeof args.app === 'string' ? args.app : undefined,
+        env: args.env,
+        appArg: args.app,
         force: args.force === true,
         json: Boolean(args.json),
       })
@@ -190,37 +191,42 @@ export default defineDeepspaceCommand({
 })
 
 interface PushOptions {
+  env: unknown
   branchArg: string | undefined
-  appArg: string | undefined
+  appArg: unknown
   force: boolean
   json: boolean
 }
 
-async function runPush(appDir: string, { branchArg, appArg, force, json }: PushOptions) {
+async function runPush(appDir: string, { branchArg, appArg, env, force, json }: PushOptions) {
   const branch = syncBranch(appDir, branchArg, 'push')
-  const tipOid = requireTipCommit(appDir, branch, appArg)
-
+  const refusedWorkspace = workspaceBranchPushRefusal(branch)
+  const prepared = prepareAppTarget(appArg, { appDir, wranglerEnv: env, register: !refusedWorkspace })
+  const tipOid = requireTipCommit(appDir, branch, prepared)
   const spinner = createSpinner({ quiet: json })
   spinner.start(`Checking ${branch} before push…`)
-  // A workspace branch must go through `workspace sync`, not a plain push.
-  // Resolve the target before emitting the continuation so a name or local
-  // default cannot drift to another app when an agent executes it later.
-  const wsRefusal = workspaceBranchPushRefusal(branch)
-  if (wsRefusal) {
-    const { appId } = await resolvePushTarget(appDir, appArg)
+  // A new app has no history. Check the full range before spending an app
+  // slot. For known local targets, scan their own refs before authentication.
+  if ('registerIn' in prepared) refuseSecretsInRange(appDir, branch, tipOid, null)
+  if (!refusedWorkspace && 'appId' in prepared)
+    refuseSecretsInRange(appDir, branch, tipOid, prepared.appId)
+  const deployUrl = deployBaseUrl()
+  const { token, appId } = await authenticateTarget(prepared, deployUrl)
+  if (refusedWorkspace) {
     spinner.stop('Workspace branch.')
-    throw workspaceBranchRefusal(appDir, branch, appId, wsRefusal)
+    throw workspaceBranchRefusal(appDir, branch, appId, refusedWorkspace)
   }
-  refuseSecretsInRange(appDir, branch, tipOid)
-
-  const { token, appId } = await resolvePushTarget(appDir, appArg)
-  const wasUnclaimed = await requirePushableSource(token, appId)
+  const remote = appSourceRemote(appDir, appId)
+  if ('selector' in prepared) refuseSecretsInRange(appDir, branch, tipOid, appId)
+  if ('selector' in prepared) await warnIfPhantomApp(deployUrl, token, appId, prepared.selector)
+  const wasUnclaimed = await requirePushableSource(token, appId, prepared.wranglerEnv, 'selector' in prepared)
   // The token goes in: every recovery this command hands back (`deepspace
   // pull`, then a merge) writes a commit, and a fresh clone with no global
   // git identity dies on `unable to auto-detect email address` where we
   // told the user to run it. `ensureSpaceRemote` is the identity seam.
-  ensureSpaceRemote(appDir, appId, undefined, token)
+  ensureSpaceRemote(appDir, appId, remote, token)
   const push: PushContext = {
+    remote,
     appDir,
     token,
     appId,
@@ -228,13 +234,14 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
     tipOid,
     pullRecoveryCwd: selectedBranchCheckout(appDir, branch) ?? appDir,
   }
+  let expectedTip: string | null | undefined
   if (force) {
     spinner.message(`Checking the cloud ${branch} tip before force-push…`)
-    guardForcePush(push)
+    expectedTip = guardForcePush(push)
   }
 
   spinner.message(`Pushing ${branch} to the cloud repo…`)
-  const result = pushToSpace(appDir, token, `${tipOid}:refs/heads/${branch}`, { force })
+  const result = pushToSpace(appDir, token, `${tipOid}:refs/heads/${branch}`, { expectedTip, remote })
   const ok = result.status === 'up_to_date' || result.status === 'committed'
   // One probe answers both questions a rejected fast-forward raises. The
   // probe FETCHES, so the spinner stays up across it and is stopped below:
@@ -242,9 +249,9 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
   // the last thing the user saw.
   const rejectedFastForward = !ok && result.status === 'non_fast_forward' && !force
   if (rejectedFastForward) spinner.message(`Checking the cloud ${branch} tip…`)
-  const remote = rejectedFastForward ? remotePosition(push) : NO_REMOTE_POSITION
+  const position = rejectedFastForward ? remotePosition(push) : NO_REMOTE_POSITION
   spinner.stop(PUSH_STOP_LINE[result.status]?.(branch, tipOid) ?? 'Push did not complete.')
-  if (!ok) throw pushRejection(push, result, remote)
+  if (!ok) throw pushRejection(push, result, position)
 
   // Completeness: `appId` is the one --json fact the spinner line doesn't
   // already carry (branch + oid are in it), so the human surface names it too.
@@ -265,7 +272,7 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
     }
     // Never claim an up-to-date tip as ours. It may be a peer's commit.
     try {
-      updateRef(appDir, spacePrivateRef(`pushed/${branch}`), tipOid)
+      updateRef(appDir, pushedRef(branch, appId), tipOid)
     } catch {
       warnings.push('Could not save the local push record. A later --force may be refused.')
     }
@@ -297,15 +304,9 @@ async function runPush(appDir: string, { branchArg, appArg, force, json }: PushO
   }
 }
 
-async function resolvePushTarget(appDir: string, appArg: string | undefined): Promise<{ token: string; appId: string }> {
-  const deployUrl = deployBaseUrl()
-  const { token, appId } = await commandTarget(appArg, { appDir, register: true, deployUrl })
-  await warnIfPhantomApp(deployUrl, token, appId, appArg)
-  return { token, appId }
-}
-
 /** A resolved push: the app, its token, and the branch tip being sent. */
 interface PushContext {
+  remote: string
   appDir: string
   token: string
   appId: string
@@ -315,7 +316,7 @@ interface PushContext {
   pullRecoveryCwd: string
 }
 
-function requireTipCommit(appDir: string, branch: string, appArg: string | undefined): string {
+function requireTipCommit(appDir: string, branch: string, target: AppTarget): string {
   const tipOid = resolveCommit(appDir, `refs/heads/${branch}`)
   if (tipOid) return tipOid
   // refs/heads/<branch> doesn't resolve. If the repo HAS commits (HEAD
@@ -338,18 +339,18 @@ function requireTipCommit(appDir: string, branch: string, appArg: string | undef
   // case names it (and ships it as the action): obeying "commit first"
   // literally would freeze the placeholder into the repo's first commit.
   // With a real id already in wrangler.toml, "commit first" is simply right.
-  const uninitialized = appArg === undefined && hasWranglerConfig(appDir) && readAppId(appDir) === null
-  if (!uninitialized) throw new Refusal(`Branch "${branch}" has no commits yet — commit first, then push.`, 'no_commits')
+  const env = target.wranglerEnv
+  if (!('registerIn' in target)) throw new Refusal(`Branch "${branch}" has no commits yet — commit first, then push.`, 'no_commits')
   // Same remedy as deploy's `app_not_initialized`, so it gets the same tier:
   // an executable `app init` is the action-required contract
   // (`actionRequired: true`, exit 2). "Commit first" ships no action and
   // stays an ordinary exit 1 — there is no one command to run.
   throw new Refusal(
     `Branch "${branch}" has no commits yet, and wrangler.toml still holds the \`__APP_ID__\` ` +
-      'placeholder — run `deepspace app init` first: it registers the app and makes the ' +
+      `placeholder — run \`${appInitCommand(env)}\` first to register the app and make the ` +
       'initial commit (committing first would put the unregistered placeholder in history).',
     'no_commits',
-    { action: { cwd: appDir, argv: ['deepspace', 'app', 'init'] }, actionRequired: true },
+    { action: { cwd: appDir, argv: ['deepspace', 'app', 'init', ...wranglerEnvArgs(env)] }, actionRequired: true },
   )
 }
 
@@ -397,11 +398,12 @@ function workspaceBranchRefusal(
  * tracking ref, else this checkout's own push record — and null (scan the
  * whole tip tree) when nothing here knows.
  */
-function refuseSecretsInRange(appDir: string, branch: string, tipOid: string): void {
-  const base =
-    resolveCommit(appDir, `refs/remotes/${SPACE_REMOTE}/${branch}`) ??
-    resolveCommit(appDir, spacePrivateRef(`pushed/${branch}`))
-  const secretFiles = secretFilesInPushRange(appDir, base, tipOid)
+function refuseSecretsInRange(appDir: string, branch: string, tipOid: string, appId: string | null): void {
+  const remote = appId === null ? null : appSourceRemote(appDir, appId)
+  const base = appId === null ? null :
+    resolveCommit(appDir, `refs/remotes/${remote}/${branch}`) ??
+    resolveCommit(appDir, pushedRef(branch, appId))
+  const secretFiles = secretFilesInPushRange(appDir, base, tipOid, remote)
   if (secretFiles.length === 0) return
   const checkoutPath = selectedBranchCheckout(appDir, branch)
   const checkoutNote = checkoutPath ? '' : ` Check out ${shQuote(branch)} in a clean worktree to do it.`
@@ -429,15 +431,16 @@ function refuseSecretsInRange(appDir: string, branch: string, tipOid: string): v
  * commits. A legacy app whose release ledger records GitHub latches github
  * at that same POST and the push is refused instead.
  */
-async function requirePushableSource(token: string, appId: string): Promise<boolean> {
+async function requirePushableSource(token: string, appId: string, env: string | undefined, explicit: boolean): Promise<boolean> {
   let sourceState
   try {
     sourceState = await getAppSource(deployBaseUrl(), token, appId)
   } catch (error) {
     if (error instanceof ApiError && error.code === 'forbidden') {
       throw new Refusal(
-        `${appId} is registered to another user. Run \`deepspace app init --new-id\` to ` +
-          'fork this repo as your own app (new data and secrets; the original is untouched).',
+        `${appId} is registered to another user. ` + (explicit
+          ? 'Check the selected app and account before pushing.'
+          : `To fork the selected app with separate data and secrets, run \`${appInitCommand(env, true)}\`.`),
         'not_app_owner',
       )
     }
@@ -445,9 +448,9 @@ async function requirePushableSource(token: string, appId: string): Promise<bool
   }
   if (!sourceState.registered) {
     throw new Refusal(
-      `${appId} is not registered. If this repo's id came from an older SDK's scaffold, ` +
-        'run `deepspace app init --new-id` to register it as a fresh app; a brand-new ' +
-        'app dir registers with `deepspace app init`.',
+      `${appId} is not registered. ` + (explicit
+        ? 'Check the selected app before pushing.'
+        : `For an old scaffold, use \`${appInitCommand(env, true)}\` to register a fresh app. A new scaffold uses \`${appInitCommand(env)}\`.`),
       'app_not_registered',
     )
   }
@@ -466,7 +469,7 @@ async function requirePushableSource(token: string, appId: string): Promise<bool
  * peer's commits that landed on the cloud branch since you last synced (a
  * plain `git push --force` is out of our reach — see header). Two
  * ingredients:
- *   1. lastPushed = an environment-private ref that only our own successful
+ *   1. lastPushed = an app- and platform-specific ref that only our own successful
  *      push writes. The remote-tracking ref is force-advanced by `deepspace
  *      pull`, deploy, workspace fetches, and a bare `git fetch space`, so
  *      using it would let the pull-then-retry flow the refusal itself
@@ -474,12 +477,12 @@ async function requirePushableSource(token: string, appId: string): Promise<bool
  *   2. the current remote tip, fetched into FETCH_HEAD with `--refmap=` so
  *      this guard's own fetch can't advance the tracking ref either.
  */
-function guardForcePush(push: PushContext): void {
-  const { appDir, appId, branch, tipOid } = push
-  const lastPushed = resolveCommit(appDir, spacePrivateRef(`pushed/${branch}`))
+function guardForcePush(push: PushContext): string | null {
+  const { appDir, appId, branch, tipOid, remote } = push
+  const lastPushed = resolveCommit(appDir, pushedRef(branch, appId))
   const remoteTip = verifiedRemoteTip(push)
   if (!remoteTip || !forcePushOrphansWork(lastPushed, remoteTip, tipOid, isAncestor(appDir, remoteTip, tipOid))) {
-    return
+    return remoteTip
   }
   // Strictly BEHIND is its own state, not a divergence: the cloud tip
   // CONTAINS this checkout's tip, so the force would publish nothing and only
@@ -502,7 +505,7 @@ function guardForcePush(push: PushContext): void {
   throw new Refusal(
     `The cloud repo's ${branch} is at ${remoteTip.slice(0, 10)}, and this checkout has no ` +
       `record of publishing it (\`deepspace push\` records its own pushes; a plain ` +
-      `\`git push ${SPACE_REMOTE}\` does not), so a peer's work on top can't be ruled out. ` +
+      `\`git push ${remote}\` does not), so a peer's work on top can't be ruled out. ` +
       `Force-pushing now would DROP that line. Run ` +
       `\`deepspace pull --app ${shQuote(appId)} --branch ${shQuote(branch)}\` and merge ` +
       `(or rebase onto it), then push.`,
@@ -518,12 +521,14 @@ function guardForcePush(push: PushContext): void {
  * can't be verified, so the force is refused — fail CLOSED, never a blind
  * force that could silently orphan a peer.
  */
-function verifiedRemoteTip({ appDir, token, appId, branch }: PushContext): string | null {
+function verifiedRemoteTip({ appDir, token, appId, branch, remote }: PushContext): string | null {
   try {
-    runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', SPACE_REMOTE, `refs/heads/${branch}`])
-    return resolveCommit(appDir, 'FETCH_HEAD')
+    runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', remote, `refs/heads/${branch}`])
+    const tip = resolveCommit(appDir, 'FETCH_HEAD')
+    if (!tip) throw new Error('Cannot verify the fetched tip')
+    return tip
   } catch {
-    const ls = runGitRemote(appDir, token, ['ls-remote', SPACE_REMOTE, `refs/heads/${branch}`], { allowFail: true })
+    const ls = runGitRemote(appDir, token, ['ls-remote', remote, `refs/heads/${branch}`], { allowFail: true })
     if (ls.status === 0 && ls.stdout.toString('utf-8').trim() === '') return null
     // No `Next:`: the fix is "retry when connected" (not a single command),
     // and `deepspace pull` needs the very connectivity that just failed — so
@@ -558,10 +563,10 @@ interface RemotePosition {
 
 const NO_REMOTE_POSITION: RemotePosition = { remoteTip: null, ownRewrite: false, strictlyBehind: false }
 
-function remotePosition({ appDir, token, branch, tipOid }: PushContext): RemotePosition {
-  const remoteTip = fetchRemoteTip(appDir, token, branch)
+function remotePosition({ appDir, appId, token, branch, tipOid, remote }: PushContext): RemotePosition {
+  const remoteTip = fetchRemoteTip(appDir, token, branch, remote)
   if (remoteTip === null) return NO_REMOTE_POSITION
-  const ownRewrite = remoteTip === resolveCommit(appDir, spacePrivateRef(`pushed/${branch}`))
+  const ownRewrite = remoteTip === resolveCommit(appDir, pushedRef(branch, appId))
   return { remoteTip, ownRewrite, strictlyBehind: !ownRewrite && isAncestor(appDir, tipOid, remoteTip) }
 }
 
@@ -616,7 +621,7 @@ function rejectionMessage(push: PushContext, result: PushResult, remote: RemoteP
       `The cloud repo's ${branch} is exactly the tip THIS checkout last pushed, and ` +
       `your local ${branch} no longer contains it — you rewrote your own published ` +
       `line (amend/rebase). Publish the rewrite with ` +
-      `\`deepspace push --force --branch ${shQuote(branch)}\`: the guard allows it ` +
+      `\`deepspace push --force --app ${shQuote(appId)} --branch ${shQuote(branch)}\`: the guard allows it ` +
       `because it discards only your own superseded tip. (Pulling instead would ` +
       `merge the commit you just amended away back in.)`
     )

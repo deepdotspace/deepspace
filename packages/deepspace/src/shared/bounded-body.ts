@@ -13,6 +13,7 @@ export class BodyTooLargeError extends Error {
 export async function readBoundedBodyText(
   source: { headers: Headers; body: ReadableStream<Uint8Array> | null },
   maxBytes: number,
+  decoding?: TextDecoderOptions,
 ): Promise<string> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new TypeError('maxBytes must be a positive safe integer')
@@ -26,7 +27,7 @@ export async function readBoundedBodyText(
   if (!source.body) return ''
 
   const reader = source.body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = new TextDecoder('utf-8', decoding)
   let bytes = 0
   let text = ''
   try {

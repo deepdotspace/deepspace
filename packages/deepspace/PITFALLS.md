@@ -130,12 +130,15 @@ should read. Any other thrown error answers `tool_execution_failed` with an
 error id; the cause is in the worker log (`deepspace logs`, or the
 `deepspace dev` terminal) under the same id.
 
-**Request size.** `--input-file` accepts JSON under the same limits as
-inline input. Count UTF-8 bytes after serializing the entire request,
-including `{"input":...}` and escapes. The default is 65,536 bytes. For
-larger content pass an app-authorized storage reference or implement
-verified, resumable chunks. Before retrying a write after a timeout or
-exception, check whether it landed or use an app-defined idempotency key.
+**Request size.** Check `deepspace agent tools <app> --json`. Native HTTP
+accepts 1 MiB of serialized UTF-8 including `{"input":...}` and escapes. When
+discovery includes `files`, use `--input-file input.json` or
+`--text-file source=page.tsx` for up to 4 MiB. Use `-` for stdin. The CLI
+automatically uploads larger requests in parts and verifies the digest before
+execution. Repeat identical input after an interrupted part. Check the saved
+state before retrying an uncertain execution. A new upload replaces the
+same user's pending input in that app. Unfinished parts expire after ten
+minutes of inactivity. The tool's own schema and storage limits still apply.
 
 **Large text inputs.** Owners and collaborators can use `deepspace app
 files put page.txt --private --key drafts/unique.txt --json`. Pass
@@ -206,8 +209,13 @@ back. Keep receipts free of secrets and row data. Authorize any later read
 separately. Notify subscribers only after commit. External side effects
 need their provider's idempotency support.
 
-**Result size.** Results over 30,000 bytes default to `tool_result_too_large`.
-Lists can be trimmed. A successful `records_create` or `records_update`
+**Result size.** Native HTTP returns up to 1 MiB including the envelope.
+Use `--output-file result.json` for up to 4 MiB including the envelope.
+Add `--output-field data.source` for the raw text of a returned string.
+Choose a new destination. The CLI verifies the response and prints the
+size and SHA-256. Oversized exports fail with `tool_result_too_large`.
+MCP, browser tools and in-app chat retain their default 30,000-byte result
+budget. Ordinary lists can be trimmed. A successful `records_create` or `records_update`
 with oversized readback returns `data.recordId` and `data.truncated: true`.
 Verify any other write before retrying.
 

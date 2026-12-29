@@ -152,6 +152,20 @@ describe('workspaceBranchPushRefusal', () => {
 })
 
 describe('unborn scaffold', () => {
+  it('rejects a blank slot and preserves the normalized name in the initialization action', async () => {
+    repo = mkdtempSync(join(tmpdir(), 'ds-push-unborn-'))
+    git(repo, ['init', '-q', '-b', 'main'])
+    writeFileSync(join(repo, 'wrangler.toml'),
+      '[vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n[env.preview.vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
+    const blank = await runPushJson({ env: '' }, repo)
+    expect(blank.output).toMatchObject({ code: 'invalid_env' })
+    expect(blank.output).not.toHaveProperty('action')
+    const named = await runPushJson({ env: ' preview ' }, repo)
+    expect(named.output).toMatchObject({
+      code: 'no_commits', action: { argv: ['deepspace', 'app', 'init', '--env', 'preview'] },
+    })
+  })
+
   it('sends `no_commits` to `app init` (with the action) while the placeholder is still in wrangler.toml', async () => {
     // The identity preflight is three server round-trips below this point, so
     // the refusal reads the local config: a scaffold whose wrangler.toml still
@@ -267,7 +281,7 @@ describe('the source latch announcement (source fixes at the first release/push)
     vi.mocked(vcRemoteModule.ensureSpaceRemote).mockRestore()
     const root = repo!
     const bare = join(root, 'source.git')
-    const remote = join(root, 'remote.git')
+    const remote = join(root, 'api', 'repo', appId)
     const checkout = join(root, 'checkout')
     const sibling = join(root, 'sibling')
     git(root, ['clone', '--quiet', '--bare', '.', bare])
@@ -283,8 +297,7 @@ describe('the source latch announcement (source fixes at the first release/push)
       git(bare, ['config', '--local', `includeIf.gitdir:${gitDir}.path`, include])
       expect(git(checkout, ['config', '--local', '--includes', '--get', 'core.bare']).trim()).toBe('false')
     }
-    const url = 'https://deploy.test'
-    git(bare, ['config', `url.${remote}.insteadOf`, `${url}/api/repo/${appId}`])
+    const url = new URL('file://' + root).href
     const oid = git(checkout, ['rev-parse', 'HEAD']).trim()
     const entry = process.argv[1]
     try {
@@ -351,6 +364,35 @@ describe('the source latch announcement (source fixes at the first release/push)
 })
 
 describe('push recovery target', () => {
+  it('checks all commits before registering a new named app', async () => {
+    repo = makeRepo('main')
+    writeFileSync(join(repo, '.dev.vars'), 'EXAMPLE=value')
+    git(repo, ['add', '-f', '.dev.vars'])
+    git(repo, ['commit', '-qm', 'fixture'])
+    git(repo, ['update-ref', `refs/remotes/${vcRemoteModule.SPACE_REMOTE}/main`, 'HEAD'])
+    git(repo, ['rm', '-q', '.dev.vars'])
+    git(repo, ['commit', '-qm', 'remove fixture'])
+    writeFileSync(join(repo, 'wrangler.toml'), '[env.preview.vars]\nDEEPSPACE_APP_ID = "__APP_ID__"\n')
+    const auth = vi.spyOn(authModule, 'ensureToken').mockRejectedValue(new Error('unexpected auth'))
+    const { output } = await runPushJson({ env: 'preview' }, repo)
+    expect(output).toMatchObject({ code: gitSafety.SECRET_IN_HISTORY_CODE, files: ['.dev.vars'] })
+    expect(auth).not.toHaveBeenCalled()
+  })
+
+  it('pins an unregistered named target in app initialization advice', async () => {
+    const appId = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
+    repo = makeRepo('main')
+    writeFileSync(join(repo, 'wrangler.toml'), `[env.preview.vars]\nDEEPSPACE_APP_ID = "${appId}"\n`)
+    vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
+    vi.spyOn(sourceApiModule, 'getAppSource').mockResolvedValue({
+      appId, source: null, revision: 0, registered: false,
+    })
+    const { output } = await runPushJson({ env: 'preview' }, repo)
+    expect(output).toMatchObject({ code: 'app_not_registered' })
+    expect(output.error).toContain('app init --new-id --env preview')
+    expect(output.error).not.toContain('app init`')
+  })
+
   it('preserves the resolved app id and selected branch in a divergence action', async () => {
     const branch = 'feature/selected'
     const appId = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
@@ -477,7 +519,7 @@ describe('push recovery target', () => {
 
 describe('the --force ownership ledger', () => {
   const appId = 'app_01ABCDEFGHJKMNPQRSTVWXYZ00'
-  const LEDGER = (branch: string) => `refs/deepspace/pushed/${branch}`
+  const LEDGER = (branch: string) => `refs/deepspace/apps/${appId}/pushed/${branch}`
 
   /** Everything the run needs to reach the push itself, with the network
    *  stubbed: the probe fetch is a no-op, so whatever FETCH_HEAD holds is what
@@ -555,8 +597,10 @@ describe('the --force ownership ledger', () => {
     // The whole point: no ownership was claimed.
     expect(hasRef(repo, LEDGER(branch))).toBe(false)
 
-    // Now force over the peer's tip. With no ledger the guard cannot call this
-    // our own line, so it refuses rather than dropping the peer's commit.
+    // A fork can share a tip with a different app previously named "space".
+    // Neither its record nor a legacy unqualified record proves ownership.
+    git(repo, ['update-ref', `refs/deepspace/pushed/${branch}`, peerOid])
+    git(repo, ['update-ref', `refs/deepspace/apps/app_01ABCDEFGHJKMNPQRSTVWXYZ01/pushed/${branch}`, peerOid])
     upToDate.mockRestore()
     seedFetchHead(repo, peerOid, branch)
     const { output, exits } = await runPushJson(
@@ -692,7 +736,7 @@ describe('own-line rewrite recovery', () => {
     // The private "last pushed by me" ledger the guard reads, plus a
     // FETCH_HEAD the (mocked, no-op) probe fetch leaves in place — together
     // they make the cloud tip read back as our own last push, no network.
-    git(repo, ['update-ref', `refs/deepspace/pushed/${branch}`, headOid])
+    git(repo, ['update-ref', `refs/deepspace/apps/${appId}/pushed/${branch}`, headOid])
     writeFileSync(join(repo, '.git', 'FETCH_HEAD'), `${headOid}\t\tbranch '${branch}' of space\n`)
     vi.spyOn(authModule, 'ensureToken').mockResolvedValue('token')
     vi.spyOn(appTargetModule, 'resolveAppTarget').mockResolvedValue(appId)

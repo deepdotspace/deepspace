@@ -68,7 +68,7 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
     }
     // The divergence refusal below hands back `git pull --no-rebase`, which
     // needs an identity to write the merge commit — hence the token.
-    ensureSpaceRemote(appDir, appId, undefined, token)
+    ensureSpaceRemote(appDir, appId, target.remote, token)
     pushWorkspaceRef(target, before.workspace.ref, headOid, before.tipOid)
 
     const { changedPaths, trunkOverlap, overlaps } = await syncOverlaps(target, id, {
@@ -82,7 +82,7 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
     const dirty = statusFiles(appDir)
     spinner.stop(syncStopLine(id, headOid, { upToDate, dirty, changedPaths }))
     printOverlaps(overlaps, args.json)
-    if (!args.json) reportSyncWarnings(trunkOverlap, dirty)
+    if (!args.json) reportSyncWarnings(trunkOverlap, dirty, appId)
     return {
       data: {
         status: upToDate ? 'up_to_date' : 'synced',
@@ -104,22 +104,22 @@ export const syncWorkspaceCommand = defineDeepspaceCommand({
  * is undefined when the base is not present locally.
  */
 async function syncOverlaps(
-  { appDir, token, api }: Target,
+  { appDir, token, api, remote }: Target,
   id: string,
   line: { baseOid: string; headOid: string; trunkHead: string | null; refs: Parameters<typeof localTrunkOid>[1] },
 ) {
   try {
-    fetchTrunk(appDir, token, line.trunkHead)
+    fetchTrunk(appDir, token, line.trunkHead, remote)
   } catch {
     // localTrunkOid can use the existing tracking ref.
   }
-  const trunkOid = localTrunkOid(appDir, line.refs)
+  const trunkOid = localTrunkOid(appDir, line.refs, remote)
   const changed = lineChangedPaths(appDir, line.baseOid, line.headOid, trunkOid)
   const changedPaths = changed?.paths
   const trunkOverlap = changed ? trunkOverlapPaths(appDir, changed.diffBase, trunkOid, changed.paths) : []
   const overlaps =
     changedPaths && changedPaths.length > 0
-      ? overlapsWith(changedPaths, await loadWorkspaceLines(appDir, token, api, trunkOid), id)
+      ? overlapsWith(changedPaths, await loadWorkspaceLines(appDir, token, api, trunkOid, remote), id)
       : []
   return { changedPaths, trunkOverlap, overlaps }
 }
@@ -139,12 +139,12 @@ function syncStopLine(
   return `Synced ${id} → ${headOid.slice(0, 10)} (${changedPaths.length} ${changedPaths.length === 1 ? 'file' : 'files'} vs base).`
 }
 
-function reportSyncWarnings(trunkOverlap: string[], dirty: string[]): void {
+function reportSyncWarnings(trunkOverlap: string[], dirty: string[], appId: string): void {
   if (trunkOverlap.length > 0) {
     p.log.warn(
       `Trunk already changed ${trunkOverlap.length} file(s) you also touch — landed work you haven't merged: ` +
         `${trunkOverlap.slice(0, 5).join(', ')}${trunkOverlap.length > 5 ? ` (+${trunkOverlap.length - 5} more)` : ''}. ` +
-        `Merge trunk before landing (\`deepspace workspace status\` shows the full picture).`,
+        `Merge trunk before landing (\`deepspace workspace status --app ${appId}\` shows the full picture).`,
     )
   }
   if (dirty.length > 0) {

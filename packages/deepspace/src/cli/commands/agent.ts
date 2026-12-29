@@ -7,7 +7,9 @@
  * a typo or hostile URL can never receive a bearer token.
  */
 
-import { createReadStream } from 'node:fs'
+import {
+  resolveAgentInput, serializeAgentInput, stageAgentInput, withAgentOutput, sha256,
+} from '../lib/agent-files'
 import { defineCommand } from 'citty'
 import { mintAgentToken, loginAction } from '../auth'
 import {
@@ -22,13 +24,13 @@ import { normalizeAgentTargetOrigin } from '../../server/agent-target'
 import { BodyTooLargeError, readBoundedBodyText } from '../../shared/bounded-body'
 import {
   type AgentToolDiscovery,
-  AGENT_TOOL_REQUEST_BODY_CAP,
+  AGENT_HTTP_LIMITS, AGENT_FILE_LIMITS, AGENT_FILE_RESPONSE_BYTES,
   AGENT_TOOL_RESPONSE_BODY_CAP,
 } from '../../shared/agent-tool-protocol'
 
 const DEFAULT_TIMEOUT_MS = 120_000
 const MAX_TIMEOUT_MS = 600_000
-const MAX_INPUT_BYTES = AGENT_TOOL_REQUEST_BODY_CAP
+const MAX_INPUT_BYTES = AGENT_HTTP_LIMITS.requestBytes
 const MAX_RESPONSE_BYTES = AGENT_TOOL_RESPONSE_BODY_CAP
 
 export interface AgentApp {
@@ -118,76 +120,6 @@ export function parseAgentTimeout(raw: unknown): number {
   return value
 }
 
-function assertInputSize(value: string): void {
-  if (Buffer.byteLength(value) > MAX_INPUT_BYTES) {
-    throw new Refusal(`Input exceeds the ${MAX_INPUT_BYTES}-byte limit.`, 'input_too_large')
-  }
-}
-
-function serializeAgentInput(input: unknown): string {
-  const body = JSON.stringify({ input })
-  if (Buffer.byteLength(body) > AGENT_TOOL_REQUEST_BODY_CAP) {
-    throw new Refusal(
-      `Serialized tool request is ${Buffer.byteLength(body)} bytes. The ${AGENT_TOOL_REQUEST_BODY_CAP}-byte limit includes JSON escapes and the input envelope.`,
-      'input_too_large',
-    )
-  }
-  return body
-}
-
-/**
- * Accumulate stdin or a file stream under the input cap. Streaming (rather
- * than trusting stat() then allocating) keeps a changed or hostile file from
- * being fully read past the limit.
- */
-async function readBoundedLocalInput(source: AsyncIterable<string | Buffer>): Promise<string> {
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of source) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    size += buffer.length
-    if (size > MAX_INPUT_BYTES) {
-      throw new Refusal(`Input exceeds the ${MAX_INPUT_BYTES}-byte limit.`, 'input_too_large')
-    }
-    chunks.push(buffer)
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
-/** Parse the one JSON input argument, before authentication or networking. */
-export async function resolveAgentInput(opts: {
-  input?: string
-  inputFile?: string
-}): Promise<unknown> {
-  if (opts.input != null && opts.inputFile != null) {
-    throw new Refusal(
-      'Pass the input inline (--input or --body) or from a file (--input-file or --body-file), not both.',
-      'conflicting_input_args',
-    )
-  }
-  let raw = '{}'
-  if (opts.input != null) {
-    raw = opts.input
-    assertInputSize(raw)
-  } else if (opts.inputFile != null) {
-    if (opts.inputFile === '-') {
-      raw = await readBoundedLocalInput(process.stdin)
-    } else {
-      try {
-        raw = await readBoundedLocalInput(createReadStream(opts.inputFile))
-      } catch (error) {
-        if (error instanceof Refusal) throw error
-        throw new Refusal(`Could not read input file '${opts.inputFile}'.`, 'input_file_unreadable')
-      }
-    }
-  }
-  try {
-    return JSON.parse(raw)
-  } catch {
-    throw new Refusal('Input is not valid JSON.', 'invalid_input_json')
-  }
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -220,11 +152,18 @@ function parseToolsResponse(value: unknown): ToolsResponse {
   // Legacy Workers have no discovery metadata. Only project known fields
   // from a remote app, and never invent a capability it did not report.
   const response: ToolsResponse = { ok: true, app: value.app, tools: value.tools }
-  const { limits, transports } = value
+  const { limits, transports, files } = value
   const validBytes = (n: unknown): n is number =>
     typeof n === 'number' && Number.isSafeInteger(n) && n > 0
   if (isRecord(limits) && validBytes(limits.requestBytes) && validBytes(limits.resultBytes)) {
     response.limits = { requestBytes: limits.requestBytes, resultBytes: limits.resultBytes }
+  }
+  if (isRecord(files) && validBytes(files.requestBytes) && validBytes(files.resultBytes) &&
+      validBytes(files.chunkBytes) && validBytes(files.retentionSeconds)) {
+    response.files = {
+      requestBytes: files.requestBytes, resultBytes: files.resultBytes,
+      chunkBytes: files.chunkBytes, retentionSeconds: files.retentionSeconds,
+    }
   }
   if (isRecord(transports) && transports.http === true && transports.mcp === true) {
     response.transports = {
@@ -260,24 +199,26 @@ function redact(value: string, tokens: string[]): string {
 }
 
 /** An app controls its response, so do not let a diagnostic echo our JWT. */
-function redactValue(value: unknown, tokens: string[]): unknown {
+function redactValue(value: unknown, tokens: string[], depth = 0): unknown {
+  if (depth > 128)
+    throw new Refusal('The app returned an excessively nested response.', 'invalid_agent_response')
   if (typeof value === 'string') return redact(value, tokens)
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, tokens))
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, tokens, depth + 1))
   if (isRecord(value)) {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [redact(key, tokens), redactValue(item, tokens)]),
+      Object.entries(value).map(([key, item]) => [redact(key, tokens), redactValue(item, tokens, depth + 1)]),
     )
   }
   return value
 }
 
-async function readResponseText(response: Response): Promise<string> {
+async function readResponseText(response: Response, maxBytes: number, strict: boolean): Promise<string> {
   try {
-    return await readBoundedBodyText(response, MAX_RESPONSE_BYTES)
+    return await readBoundedBodyText(response, maxBytes, strict ? { fatal: true, ignoreBOM: true } : undefined)
   } catch (error) {
     if (error instanceof BodyTooLargeError) {
       throw new Refusal(
-        `App response exceeds the ${MAX_RESPONSE_BYTES}-byte limit.`,
+        `App response exceeds the ${maxBytes}-byte limit.`,
         'response_too_large',
       )
     }
@@ -290,6 +231,7 @@ async function requestJson(
   init: RequestInit,
   token: string,
   timeout: number,
+  fileOutput = false,
 ): Promise<{ status: number; body: unknown; text: string }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeout)
@@ -317,7 +259,10 @@ async function requestJson(
     }
     let text: string
     try {
-      text = await readResponseText(response)
+      const verify = fileOutput && response.ok
+      text = await readResponseText(response, verify ? AGENT_FILE_RESPONSE_BYTES : MAX_RESPONSE_BYTES, verify)
+      if (fileOutput && response.ok && response.headers.get('x-deepspace-sha256') !== sha256(text))
+        throw new Refusal('The response failed integrity verification.', 'agent_output_mismatch')
     } catch (error) {
       if (error instanceof Refusal) throw error
       if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
@@ -413,39 +358,100 @@ function httpRefusal(response: { status: number; body: unknown }, tokens: string
   )
 }
 
+function uncertainExecution(error: unknown): never {
+  const refusal = error instanceof Refusal
+    ? error : new Refusal('Invalid tool response.', 'invalid_agent_response')
+  throw new Refusal(
+    refusal.message + ' The tool may have run. Verify saved state before retrying.',
+    refusal.code, { extra: { ...refusal.extra, execution: 'unknown' } },
+  )
+}
+
 async function callAgent(
   target: AgentTarget,
   path: string,
   init: RequestInit,
   timeout: number,
+  fileOutput = false,
 ): Promise<unknown> {
   let token = await mintAgentToken(target.url)
   const tokens = [token]
-  let retried = false
-  for (;;) {
-    const response = await requestJson(`${target.url}${path}`, init, token, timeout)
-    if (response.status !== 401) {
-      if (response.status < 200 || response.status >= 300) throw httpRefusal(response, tokens)
-      return redactValue(response.body, tokens)
+  const deadline = Date.now() + timeout
+  const send = async (endpoint: string, request: RequestInit, file = false): Promise<unknown> => {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0)
+      throw new Refusal('Request timed out before invocation. No tool ran.', 'agent_timeout')
+    const response = await requestJson(target.url + endpoint, request, token, remaining, file)
+      .catch((error) => {
+        if (request.method !== 'POST' || !(error instanceof Refusal)) throw error
+        uncertainExecution(error)
+      })
+    // Only discovery can remint and retry a 401. Keep the same identity
+    // through upload and execution even if the CLI session changes.
+    if (request.method === 'GET' && response.status === 401) {
+      if (init.method !== 'GET')
+        throw new Refusal('File discovery was rejected. Verify the signed-in account before retrying. No tool ran.', 'not_authenticated', { extra: { toolRan: false } })
+      if (tokens.length === 1) {
+        token = await mintAgentToken(target.url)
+        tokens.push(token)
+        return send(endpoint, request)
+      }
+      throw new Refusal(
+        'Authentication was rejected. Run `deepspace auth login` and try again.',
+        'not_authenticated', { action: loginAction() },
+      )
     }
-    // A tool can return 401 from a downstream provider after it writes.
-    // Only discovery is safe to replay.
-    if (init.method !== 'GET') throw httpRefusal(response, tokens)
-    // A server 401 can mean the short-lived token expired between minting and
-    // verification. Remint and retry once; never fall back to the ordinary
-    // platform bearer.
-    if (!retried) {
-      retried = true
-      token = await mintAgentToken(target.url)
-      tokens.push(token)
-      continue
+    if (response.status < 200 || response.status >= 300) {
+      let refusal: Refusal
+      try {
+        refusal = httpRefusal(response, tokens)
+      } catch (error) {
+        if (request.method === 'POST') uncertainExecution(error)
+        throw error
+      }
+      if (request.method === 'POST' && refusal.code === 'tool_result_too_large') {
+        throw new Refusal(refusal.message, refusal.code, { extra: { ...refusal.extra, toolRan: true } })
+      }
+      if (request.method === 'POST' && response.status >= 500 &&
+          !['upload_unavailable', 'access_check_unavailable', 'tool_configuration_error'].includes(refusal.code))
+        uncertainExecution(refusal)
+      throw refusal
     }
-    throw new Refusal(
-      'Authentication was rejected. Run `deepspace auth login` and try again.',
-      'not_authenticated',
-      { action: loginAction() },
-    )
+    return response.body
   }
+
+  const discover = () => send('/_deepspace/agent/tools', { method: 'GET' })
+  if (init.method === 'GET') return redactValue(await discover(), tokens)
+  const body = typeof init.body === 'string' ? init.body : ''
+  const staged = Buffer.byteLength(body) > MAX_INPUT_BYTES
+  if (staged || fileOutput) {
+    const { files } = parseToolsResponse(await discover())
+    if (!files || (staged && (files.chunkBytes !== AGENT_FILE_LIMITS.chunkBytes ||
+        files.requestBytes < Buffer.byteLength(body)))) {
+      throw new Refusal('This Worker does not advertise compatible file transfers. Upgrade and redeploy the app or use private app files. No tool ran.', 'agent_files_unavailable')
+    }
+    const headers = init.headers
+    if (staged) {
+      const complete = await stageAgentInput(body, (part) => send(path, part)).catch((error) => {
+        if (!(error instanceof Refusal)) throw error
+        throw new Refusal(
+          error.message + ' No tool ran. Repeat the same command and input to resume after fixing the cause.',
+          error.code, { extra: { ...error.extra, toolRan: false } },
+        )
+      })
+      init = { method: 'POST', headers: { ...headers, ...complete } }
+    }
+  }
+  const result = await send(fileOutput ? path + '/file' : path, init, fileOutput)
+  let safe: InvokeResponse
+  try {
+    safe = parseInvokeResponse(redactValue(result, tokens))
+  } catch (error) {
+    uncertainExecution(error)
+  }
+  if (fileOutput && JSON.stringify(safe.result) !== JSON.stringify((result as InvokeResponse).result))
+    throw new Refusal('The tool ran but the result contained a credential and was not saved. Verify the write before retrying.', 'agent_output_failed', { actionRequired: true, extra: { toolRan: true } })
+  return safe
 }
 
 export async function runAgentTools(args: { app: string; json?: boolean }): Promise<CommandResult> {
@@ -456,6 +462,9 @@ export async function runAgentTools(args: { app: string; json?: boolean }): Prom
   if (!args.json) {
     console.log(`App: ${body.app.name} (${body.app.id}, ${target.url})`)
     console.log(`CLI limits: ${MAX_INPUT_BYTES} bytes per request, ${MAX_RESPONSE_BYTES} bytes per HTTP response.`)
+    if (body.files) {
+      console.log(`Worker files: ${body.files.requestBytes} bytes per request, ${body.files.resultBytes} per result, ${body.files.chunkBytes}-byte parts, ${body.files.retentionSeconds}s idle expiry.`)
+    }
     if (body.transports) {
       console.log(
         'Transports: ' +
@@ -488,6 +497,7 @@ export async function runAgentTools(args: { app: string; json?: boolean }): Prom
       tools: body.tools,
       cliLimits: { requestBytes: MAX_INPUT_BYTES, responseBytes: MAX_RESPONSE_BYTES },
       ...(body.limits && { limits: body.limits }),
+      ...(body.files && { files: body.files }),
       ...(body.transports && { transports: body.transports }),
     },
   }
@@ -498,27 +508,42 @@ export async function runAgentInvoke(args: {
   tool: string
   input?: string
   inputFile?: string
+  textFile?: string
+  outputFile?: string
+  outputField?: string
   timeout?: unknown
   json?: boolean
 }): Promise<CommandResult> {
   const target = resolveAgentTarget(args.app)
-  const input = await resolveAgentInput({ input: args.input, inputFile: args.inputFile })
   const tool = args.tool
-  if (typeof tool !== 'string' || !tool)
-    throw new Refusal('Tool name is required.', 'invalid_agent_tool')
-  const requestBody = serializeAgentInput(input)
-  const body = parseInvokeResponse(
-    await callAgent(
-      target,
-      `/_deepspace/agent/tools/${encodeURIComponent(tool)}`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: requestBody,
-      },
-      parseAgentTimeout(args.timeout),
-    ),
-  )
+  // URL normalisation would collapse a dot segment and could turn a file
+  // export into an ordinary invocation of a different tool.
+  if (typeof tool !== 'string' || !tool || tool === '.' || tool === '..')
+    throw new Refusal('A valid tool name is required.', 'invalid_agent_tool')
+  const input = await resolveAgentInput(args)
+  if (args.outputField !== undefined && args.outputFile === undefined)
+    throw new Refusal('--output-field requires --output-file.', 'invalid_output_file')
+  const requestBody = serializeAgentInput(input, args.inputFile != null || args.textFile != null)
+  const timeout = parseAgentTimeout(args.timeout)
+  const invoke = async () => parseInvokeResponse(await callAgent(
+    target,
+    `/_deepspace/agent/tools/${encodeURIComponent(tool)}`,
+    { method: 'POST', headers: { 'content-type': 'application/json' }, body: requestBody },
+    timeout,
+    args.outputFile !== undefined,
+  ))
+  if (args.outputFile !== undefined) {
+    return withAgentOutput(args.outputFile, args.outputField, async (save) => {
+      const saved = await save((await invoke()).result)
+      if (!args.json) {
+        console.log(`App: ${args.app} (${target.url})`)
+        console.log(`Tool: ${tool}`)
+        console.log(`Saved ${saved.bytes} bytes to ${saved.outputFile} (SHA-256 ${saved.sha256}).`)
+      }
+      return { data: { app: args.app, url: target.url, tool, ...saved } }
+    })
+  }
+  const body = await invoke()
   if (!args.json) {
     console.log(`App: ${args.app} (${target.url})`)
     console.log(`Tool: ${tool}`)
@@ -545,6 +570,9 @@ const invoke = defineDeepspaceCommand({
     tool: { type: 'positional', description: 'Tool name', required: true },
     input: { type: 'string', alias: 'd', description: 'Inline JSON tool input' },
     'input-file': { type: 'string', alias: 'f', description: 'JSON input file (use - for stdin)' },
+    'text-file': { type: 'string', description: 'Read UTF-8 into one tool input field (FIELD=PATH, use - for stdin)' },
+    'output-file': { type: 'string', description: 'Save the verified JSON result to a new file without printing it' },
+    'output-field': { type: 'string', description: 'With --output-file, save a dotted string field as raw UTF-8' },
     // `integrations invoke` spells these --body and --body-file; accept them too.
     body: { type: 'string', description: 'Same as --input' },
     'body-file': { type: 'string', description: 'Same as --input-file' },
@@ -559,6 +587,9 @@ const invoke = defineDeepspaceCommand({
       tool: args.tool as string,
       input: oneSpelling(args, 'input', 'body'),
       inputFile: oneSpelling(args, 'input-file', 'body-file'),
+      textFile: args['text-file'] as string | undefined,
+      outputFile: args['output-file'] as string | undefined,
+      outputField: args['output-field'] as string | undefined,
       timeout: args.timeout,
       json: args.json,
     })

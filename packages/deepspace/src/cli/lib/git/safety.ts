@@ -95,15 +95,16 @@ export function trackedSecretFiles(cwd: string, ref: string): string[] {
  * among several merge-bases. Falling back to the whole history instead made a
  * secret in accepted trunk history refuse every new branch cut from trunk.
  */
-function pushRange(root: string, base: string | null, tip: string): string[] {
+function pushRange(root: string, base: string | null, tip: string, remote: string | null): string[] {
   // `--root` in every branch: a root commit inside the range must show its
   // adds even when the user has `log.showRoot=false`, or a secret added in a
   // new root (an orphan branch, a reset past the first commit) passes the
   // local scan and is only refused server-side.
   if (base) return ['--root', `${base}..${tip}`]
+  if (!remote) return ['--root', tip]
   const listed = runGit(
     root,
-    ['for-each-ref', '--format=%(refname)', `refs/remotes/${SPACE_REMOTE}/`],
+    ['for-each-ref', '--format=%(refname)', `refs/remotes/${remote}/`],
     { allowFail: true },
   )
   const spaceRefs =
@@ -139,7 +140,7 @@ function pushRange(root: string, base: string | null, tip: string): string[] {
  * space refs at all — the repo's genuine first push — does it walk to the
  * root, and there every commit really is being sent.
  */
-export function secretFilesInPushRange(cwd: string, base: string | null, tip: string): string[] {
+export function secretFilesInPushRange(cwd: string, base: string | null, tip: string, remote: string | null = SPACE_REMOTE): string[] {
   const root = repoToplevel(cwd)
   const found = new Set(trackedSecretFiles(root, tip))
   // Files ADDED anywhere in what is being sent — the add-then-delete case the
@@ -158,7 +159,7 @@ export function secretFilesInPushRange(cwd: string, base: string | null, tip: st
       '--name-only',
       '--pretty=format:',
       '-z',
-      ...pushRange(root, base, tip),
+      ...pushRange(root, base, tip, remote),
     ],
     { allowFail: true },
   )
@@ -199,7 +200,7 @@ export function secretRecoverySentence(files: string[], then: string): string {
 export function committedSecretRefusal(
   cwd: string,
   commitOid: string | null,
-  options: { action: string; then: string; base?: string | null },
+  options: { action: string; then: string; base?: string | null; remote?: string },
 ): { files: string[]; message: string; code: string } | null {
   if (!commitOid) return null
   // Range form when the caller knows a base; tip-only when `base` is absent
@@ -207,7 +208,7 @@ export function committedSecretRefusal(
   const files =
     options.base === undefined
       ? trackedSecretFiles(cwd, commitOid)
-      : secretFilesInPushRange(cwd, options.base, commitOid)
+      : secretFilesInPushRange(cwd, options.base, commitOid, options.remote)
   if (files.length === 0) return null
   return {
     files,

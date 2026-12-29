@@ -1,8 +1,9 @@
 import * as p from '@clack/prompts'
+import { humanCommand } from '../../lib/cli-format'
 import { defineDeepspaceCommand } from '../../lib/command'
 import { isAncestor, listWorktrees, resolveCommit, revListCount } from '../../lib/git/repository'
 import { statusFiles } from '../../lib/git/safety'
-import { ensureSpaceRemote, runGitRemote, SPACE_REMOTE } from '../../lib/vc-remote'
+import { ensureSpaceRemote, runGitRemote } from '../../lib/vc-remote'
 import { createSpinner } from '../../lib/spinner'
 import { resolveWorkspaceWorktree } from '../../lib/workspace-id'
 import {
@@ -15,7 +16,7 @@ import {
   trunkOverlapPaths,
   workspaceSyncRelation,
 } from './analysis'
-import { APP_ARG, assertExplicitWorkspaceId, inferWorkspaceId, resolveTarget } from './runtime'
+import { APP_ARG, assertExplicitWorkspaceId, inferWorkspaceId, resolveTarget, workspacePullArgv } from './runtime'
 import type { RemoteWorkspaceView } from '../../lib/repo-api'
 
 export const workspaceStatusCommand = defineDeepspaceCommand({
@@ -34,25 +35,25 @@ export const workspaceStatusCommand = defineDeepspaceCommand({
     assertExplicitWorkspaceId(workspaceArg)
     const spinner = createSpinner({ quiet: Boolean(args.json) })
     spinner.start('Preparing workspace status…')
-    const { appDir, appId, token, api } = await resolveTarget(
+    const { appDir, appId, token, api, remote } = await resolveTarget(
       typeof args.app === 'string' ? args.app : undefined,
     )
     const id = inferWorkspaceId(appDir, workspaceArg)
     spinner.message(`Checking ${id}…`)
-    ensureSpaceRemote(appDir, appId)
+    ensureSpaceRemote(appDir, appId, remote)
     const [{ view }, refs] = await Promise.all([api.getWorkspace(id), api.getRefs()])
-    const trunk = fetchTrunk(appDir, token, refs?.head ?? null)
+    const trunk = fetchTrunk(appDir, token, refs?.head ?? null, remote)
     const trunkOid = trunk?.oid ?? null
-    const checkout = readCheckout(appDir, token, id, view, trunkOid)
+    const checkout = readCheckout(appDir, token, id, view, trunkOid, remote)
 
-    const lines = await loadWorkspaceLines(appDir, token, api, trunkOid)
-    const myTip = checkout.headOid ?? resolveCommit(appDir, peerWorkspaceRef(id)) ?? view.tipOid
+    const lines = await loadWorkspaceLines(appDir, token, api, trunkOid, remote)
+    const myTip = checkout.headOid ?? resolveCommit(appDir, peerWorkspaceRef(id, remote)) ?? view.tipOid
     const line = myTip ? lineChangedPaths(appDir, view.workspace.baseOid, myTip, trunkOid) : null
     const trunkOverlap = line ? trunkOverlapPaths(appDir, line.diffBase, trunkOid, line.paths) : []
     const overlaps = overlapsWith(line?.paths ?? [], lines, id)
 
     spinner.stop(`Workspace ${id} (${view.workspace.status}).`)
-    if (!args.json) reportWorkspaceStatus(id, view, checkout, trunkOverlap, overlaps)
+    if (!args.json) reportWorkspaceStatus(id, view, checkout, trunkOverlap, overlaps, appId)
     return { data: workspaceStatusData(id, view, checkout, { trunkOverlap, overlaps }) }
   },
 })
@@ -83,6 +84,7 @@ function readCheckout(
   id: string,
   view: RemoteWorkspaceView,
   trunkOid: string | null,
+  remote: string,
 ): CheckoutState {
   const { workspace } = view
   const workspaceDir = resolveWorkspaceWorktree(listWorktrees(appDir), id)
@@ -100,7 +102,7 @@ function readCheckout(
   // (a peer that never fetched what the author synced). `--refmap=` leaves
   // the tracking refs untouched.
   if (publishedTip !== null && resolveCommit(appDir, publishedTip) === null) {
-    runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', SPACE_REMOTE, workspace.ref], {
+    runGitRemote(appDir, token, ['fetch', '--quiet', '--refmap=', remote, workspace.ref], {
       allowFail: true,
     })
   }
@@ -173,6 +175,7 @@ function reportWorkspaceStatus(
   checkout: CheckoutState,
   trunkOverlap: string[],
   overlaps: ReturnType<typeof overlapsWith>,
+  appId: string,
 ): void {
   const { workspace } = view
   p.log.info(`Task: ${workspace.task}`)
@@ -184,11 +187,11 @@ function reportWorkspaceStatus(
     // advising it there would prescribe a command that cannot succeed.
     p.log.info(
       workspace.status === 'active'
-        ? `Not checked out in this clone — showing the published state (local HEAD/uncommitted unavailable). Attach it with \`deepspace workspace attach ${id} <dir>\`.`
+        ? `Not checked out in this clone — showing the published state (local HEAD/uncommitted unavailable). Attach it with \`deepspace workspace attach ${id} <dir> --app ${appId}\`.`
         : `Not checked out in this clone — showing the recorded state (the workspace is ${workspace.status}).`,
     )
   }
-  const hint = syncHint(id, view, checkout)
+  const hint = syncHint(id, view, checkout, appId)
   if (hint) p.log[hint.level](hint.message)
   if (checkout.dirty.length > 0) p.log.warn(`${checkout.dirty.length} uncommitted file(s) in the worktree.`)
   if (trunkOverlap.length > 0) {
@@ -210,21 +213,26 @@ function syncHint(
   id: string,
   { workspace, tipOid }: RemoteWorkspaceView,
   { workspaceDir, headOid, relation, unsynced }: CheckoutState,
+  appId: string,
 ): { level: 'info' | 'warn'; message: string } | null {
-  const attached = workspaceDir !== null
-  const pull = `\`git pull --no-rebase ${SPACE_REMOTE} ${workspace.ref}\``
-  if (attached && workspace.status === 'landed') {
+  if (workspaceDir === null) return null
+  const pull = () => {
+    const [git, ...args] = workspacePullArgv(appId, workspace.ref)
+    return humanCommand([git, '-C', workspaceDir, ...args])
+  }
+  const sync = `deepspace workspace sync --app ${appId} --workspace ${id}`
+  if (workspace.status === 'landed') {
     return {
       level: 'info',
       message:
-        `Already landed${workspace.landedOid ? ` at ${workspace.landedOid.slice(0, 10)}` : ''} — this checkout is a leftover; \`deepspace workspace drop ${id}\` cleans it up.` +
+        `Already landed${workspace.landedOid ? ` at ${workspace.landedOid.slice(0, 10)}` : ''} — this checkout is a leftover; \`deepspace workspace drop ${id} --app ${appId}\` cleans it up.` +
         (unsynced ? ' It has commits beyond the landed tip — nothing can publish them now.' : ''),
     }
   }
-  if (attached && workspace.status === 'dropped') {
+  if (workspace.status === 'dropped') {
     return {
       level: 'info',
-      message: `Already dropped — this checkout is a leftover; \`deepspace workspace drop ${id}\` cleans it up.`,
+      message: `Already dropped — this checkout is a leftover; \`deepspace workspace drop ${id} --app ${appId}\` cleans it up.`,
     }
   }
   // Behind is NOT unsynced — nothing of yours is unpublished — but it is
@@ -233,18 +241,18 @@ function syncHint(
   if (relation === 'behind') {
     return {
       level: 'warn',
-      message: `Local HEAD ${headOid!.slice(0, 10)} is BEHIND the published tip ${tipOid!.slice(0, 10)} (another checkout synced ahead) — fast-forward first (${pull}).`,
+      message: `Local HEAD ${headOid!.slice(0, 10)} is BEHIND the published tip ${tipOid!.slice(0, 10)} (another checkout synced ahead) — fast-forward first (\`${pull()}\`).`,
     }
   }
   if (relation === 'diverged') {
     return {
       level: 'warn',
-      message: `Local HEAD ${headOid!.slice(0, 10)} has DIVERGED from the published tip ${tipOid!.slice(0, 10)} — integrate it first (${pull}), then \`deepspace workspace sync\`.`,
+      message: `Local HEAD ${headOid!.slice(0, 10)} has DIVERGED from the published tip ${tipOid!.slice(0, 10)} — integrate it first (\`${pull()}\`), then \`${sync}\`.`,
     }
   }
   if (!unsynced) return null
   return {
     level: 'warn',
-    message: `Local HEAD ${headOid?.slice(0, 10)} is not synced (server has ${tipOid?.slice(0, 10) ?? 'nothing'}) — run \`deepspace workspace sync\`.`,
+    message: `Local HEAD ${headOid?.slice(0, 10)} is not synced (server has ${tipOid?.slice(0, 10) ?? 'nothing'}) — run \`${sync}\`.`,
   }
 }

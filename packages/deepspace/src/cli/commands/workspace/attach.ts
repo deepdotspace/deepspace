@@ -9,8 +9,9 @@ import { isWorkspaceId, resolveWorkspaceWorktree, workspaceBranchName } from '..
 import {
   ensureSpaceRemote,
   runGitRemote,
-  SPACE_REMOTE,
-  spacePrivateRef,
+  appSourceRemote,
+  repoUrl,
+  sourcePrivateRef,
 } from '../../lib/vc-remote'
 import type { RemoteWorkspaceView, RepoApi } from '../../lib/repo-api'
 import { createSpinner, type Spinner } from '../../lib/spinner'
@@ -142,8 +143,8 @@ async function activeWorkspace(api: RepoApi, { id, spinner }: AttachRequest): Pr
 }
 
 /** Fetch the workspace's hidden ref into `repoDir` and return the tip to check out (null when it didn't arrive). */
-function fetchWorkspaceTip(repoDir: string, token: string, id: string, view: RemoteWorkspaceView): string | null {
-  runGitRemote(repoDir, token, ['fetch', '--quiet', SPACE_REMOTE, `+${view.workspace.ref}:${spacePrivateRef(`workspaces/${id}`)}`])
+function fetchWorkspaceTip(repoDir: string, token: string, id: string, view: RemoteWorkspaceView, remote: string): string | null {
+  runGitRemote(repoDir, token, ['fetch', '--quiet', remote, `+${view.workspace.ref}:${sourcePrivateRef(`workspaces/${id}`, remote)}`])
   const tip = view.tipOid ?? view.workspace.baseOid
   return resolveCommit(repoDir, tip) ? tip : null
 }
@@ -160,13 +161,13 @@ function reportAttached(attach: AttachRequest, task: string, lines: string[], wa
 
 async function attachInCheckout(attach: AttachRequest, appArg: string | undefined) {
   const { id, branch, spinner } = attach
-  const { appDir, appId, api, token } = await resolveTarget(appArg)
+  const { appDir, appId, api, token, remote } = await resolveTarget(appArg)
   spinner.message(`Attaching ${id}…`)
   const view = await activeWorkspace(api, attach)
   // The checkout (and every worktree sharing its .git) is about to commit on
   // this line, so the token goes in: ensureSpaceRemote gives it an identity.
-  ensureSpaceRemote(appDir, appId, undefined, token)
-  const tip = fetchWorkspaceTip(appDir, token, id, view)
+  ensureSpaceRemote(appDir, appId, remote, token)
+  const tip = fetchWorkspaceTip(appDir, token, id, view, remote)
   if (!tip) {
     spinner.stop('Fetch failed.')
     throw new Refusal(fetchFailedMessage(view), 'fetch_failed')
@@ -318,7 +319,7 @@ function syncRecovery(
     }
   }
   return {
-    advice: 'run `deepspace workspace sync` from it',
+    advice: `run \`deepspace workspace sync --app ${appId} --workspace ${id}\` from it`,
     action: (cwd) => ({ cwd, argv: ['deepspace', 'workspace', 'sync', '--app', appId, '--workspace', id] }),
   }
 }
@@ -354,7 +355,7 @@ async function attachFreshClone(attach: AttachRequest, appSelector: string | und
 
 /** A new repo at `dir` on the workspace branch; a failure removes what it created and names any leftovers. */
 function cloneWorkspace(
-  { id, branch, spinner }: AttachRequest,
+  { branch, spinner }: AttachRequest,
   { dir, appId, token, view }: { dir: string; appId: string; token: string; view: RemoteWorkspaceView },
 ): string {
   const fail = (message: string, code?: string): never => {
@@ -367,15 +368,16 @@ function cloneWorkspace(
   }
   try {
     runGit(process.cwd(), ['init', '--quiet', dir])
-    // A brand-new repo the agent is about to commit in, so the token goes in:
-    // ensureSpaceRemote gives it an identity too.
-    ensureSpaceRemote(dir, appId, undefined, token)
-    const tip = fetchWorkspaceTip(dir, token, id, view)
+    // Only the materialized config can tell us whether this is a named
+    // app. Fetch directly so we never register it as the root by accident.
+    runGitRemote(dir, token, ['fetch', '--quiet', repoUrl(appId), view.workspace.ref])
+    const tip = resolveCommit(dir, view.tipOid ?? view.workspace.baseOid)
     if (!tip) {
       spinner.stop('Fetch failed.')
       return fail(fetchFailedMessage(view), 'fetch_failed')
     }
     switchToNewBranch(dir, branch, tip)
+    ensureSpaceRemote(dir, appId, appSourceRemote(dir, appId), token)
     return tip
   } catch (error) {
     if (error instanceof Refusal) throw error

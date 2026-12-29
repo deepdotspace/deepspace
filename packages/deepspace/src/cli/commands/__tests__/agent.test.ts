@@ -4,14 +4,16 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import agent, {
   parseAgentTimeout,
-  resolveAgentInput,
   resolveAgentTarget,
   runAgentInvoke,
   runAgentTools,
 } from '../agent'
+import { resolveAgentInput } from '../../lib/agent-files'
 import * as auth from '../../auth'
 import { failureEnvelope } from '../../lib/cli-errors'
-import { AGENT_TOOL_REQUEST_BODY_CAP } from '../../../shared/agent-tool-protocol'
+import { AGENT_HTTP_LIMITS, AGENT_FILE_LIMITS } from '../../../shared/agent-tool-protocol'
+
+const AGENT_TOOL_REQUEST_BODY_CAP = AGENT_HTTP_LIMITS.requestBytes
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -137,7 +139,7 @@ describe('agent input and timeout validation', () => {
         })
       await expect(resolveAgentInput({ inputFile: '-' })).resolves.toEqual({ from: 'stdin' })
       iterator.mockRestore()
-      writeFileSync(file, 'x'.repeat(AGENT_TOOL_REQUEST_BODY_CAP + 1))
+      writeFileSync(file, 'x'.repeat(AGENT_FILE_LIMITS.requestBytes + 1))
       await expect(resolveAgentInput({ inputFile: file })).rejects.toMatchObject({
         code: 'input_too_large',
       })
@@ -171,7 +173,7 @@ describe('agent requests and output', () => {
     const human = await runAgentTools({ app: 'example', json: false })
     const machine = await runAgentTools({ app: 'example', json: true })
     expect(human.data).toEqual(machine.data)
-    expect(machine.data).toMatchObject({ cliLimits: { requestBytes: 65536, responseBytes: 1048576 } })
+    expect(machine.data).toMatchObject({ cliLimits: { requestBytes: AGENT_HTTP_LIMITS.requestBytes, responseBytes: 1048576 } })
     expect(machine.data).not.toHaveProperty('transports')
     expect(machine.data).not.toHaveProperty('limits')
     expect(lines.join('\n')).toContain('Example (app_01, https://example.app.space)')
