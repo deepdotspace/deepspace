@@ -1,3 +1,4 @@
+import { canonicalJson } from '../../shared/canonical-json'
 /**
  * Collection Schema Definitions & Validation
  *
@@ -91,19 +92,6 @@ function storedForm(value: unknown, col: ResolvedColumn): unknown {
   } catch {
     return stored
   }
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  if (value && typeof value === 'object') {
-    const entries = Object.keys(value)
-      .sort()
-      .map(
-        (key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`,
-      )
-    return `{${entries.join(',')}}`
-  }
-  return JSON.stringify(value) ?? 'null'
 }
 
 export function dataToColumnValues(

@@ -1524,3 +1524,86 @@ describe('BUILT_IN_TOOLS returns', () => {
     db.close()
   })
 })
+
+describe('operation receipts at the record owner', () => {
+  let db: Database.Database
+  let ctx: ToolsApiContext
+  beforeEach(() => {
+    db = new Database(':memory:')
+    const sql = makeSql(db)
+    ensureCollectionTable(sql, companies)
+    ensureCollectionTable(sql, BASE_USERS_SCHEMA)
+    ctx = makeToolsContext(sql, [companies], {
+      getWebSockets: vi.fn(() => []),
+      storage: { sql, transactionSync: (run: () => unknown) => db.transaction(run)() },
+    } as unknown as DurableObjectState)
+  })
+
+  async function run(tool: string, params: Record<string, unknown>, user = 'user1', keyed = true) {
+    const request = new Request('https://internal/api/tools/execute', {
+      method: 'POST',
+      headers: { 'x-user-id': user, 'x-app-action': 'true' },
+      body: JSON.stringify({ tool: 'records.' + tool + (keyed ? 'Once' : ''), params: { collection: 'companies', ...params } }),
+    })
+    return (await handleToolsRequest(ctx, request, 'tools/execute')).json() as Promise<{
+      success: boolean; code?: string; data: { recordId: string; updatedAt: string; deleted?: number }
+    }>
+  }
+
+  it('replays one concurrent create and the exact update revision and delete after a lost response', async () => {
+    const create = { operationId: 'new', data: { name: 'First', blob: 'sensitive' } }
+    const [one, two] = await Promise.all([
+      run('create', create), run('create', { ...create, data: { blob: 'sensitive', name: 'First' } }),
+    ])
+    expect(one).toEqual(two)
+    expect(one.data).toEqual({ operationId: 'new', recordId: expect.any(String), updatedAt: expect.any(String) })
+    expect(ctx.state.getWebSockets).toHaveBeenCalledTimes(1)
+    const { recordId, updatedAt } = one.data
+    const change = { operationId: 'edit', recordId, data: { name: 'Second' }, ifUpdatedAt: updatedAt }
+    const saved = await run('update', change)
+    expect(saved.data.updatedAt).not.toBe(updatedAt)
+    const remove = { operationId: 'remove', recordId }
+    expect((await run('delete', remove)).data).toEqual({ operationId: 'remove', recordId, deleted: true })
+    expect(await run('update', change)).toEqual(saved)
+    expect(await run('create', create)).toEqual(one)
+    expect((await run('delete', remove)).success).toBe(true)
+    expect(ctx.state.getWebSockets).toHaveBeenCalledTimes(3)
+    expect(db.prepare('SELECT * FROM c_companies').all()).toEqual([])
+    expect(JSON.stringify(db.prepare('SELECT * FROM _write_receipts').all())).not.toContain('sensitive')
+  })
+
+  it('rejects mismatched input and tool, isolates callers, and never silently drops a malformed key', async () => {
+    const first = { operationId: 't1', data: { name: 'task' } }
+    const saved = await run('create', first)
+    expect((await run('create', { ...first, data: { name: 'other' } })).code).toBe('conflict')
+    expect((await run('delete', { operationId: 't1', recordId: saved.data.recordId })).code).toBe('conflict')
+    expect((await run('create', first, 'user2')).data.recordId).not.toBe(saved.data.recordId)
+    expect((await run('create', first, '')).code).toBe('invalid')
+    for (const operationId of ['', null, 'x'.repeat(129), 4])
+      expect((await run('create', { ...first, operationId })).code).toBe('invalid')
+    expect(db.prepare('SELECT * FROM c_companies').all()).toHaveLength(2)
+  })
+
+  it('refuses missing or misrouted keys and advances a full delete page only with a new ID', async () => {
+    const data = { name: 'task' }
+    expect((await run('create', { data })).code).toBe('invalid')
+    expect((await run('create', { operationId: 'a', data }, 'user1', false)).code).toBe('invalid')
+    expect(db.prepare('SELECT * FROM c_companies').all()).toHaveLength(0)
+    for (const operationId of ['first', 'second'])
+      expect((await run('create', { data, operationId })).success).toBe(true)
+    const page = { where: data, limit: 1, operationId: 'page1' }
+    expect((await run('deleteWhere', page)).data.deleted).toBe(1)
+    expect((await run('deleteWhere', page)).data.deleted).toBe(1)
+    expect(db.prepare('SELECT * FROM c_companies').all()).toHaveLength(1)
+    expect((await run('deleteWhere', { ...page, operationId: 'page2' })).data.deleted).toBe(1)
+    expect(db.prepare('SELECT * FROM c_companies').all()).toHaveLength(0)
+  })
+
+  it('rolls back when the receipt cannot be stored and never publishes a phantom change', async () => {
+    const input = { operationId: 't2', recordId: 'x'.repeat(4200), data: { name: 'test' } }
+    expect((await run('create', input)).code).toBe('invalid')
+    expect(ctx.state.getWebSockets).not.toHaveBeenCalled()
+    expect(db.prepare('SELECT * FROM c_companies').all()).toHaveLength(0)
+    expect((await run('create', { ...input, recordId: 'ok' })).success).toBe(true)
+  })
+})

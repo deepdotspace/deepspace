@@ -268,13 +268,16 @@ describe('waitForBinding', () => {
     server = createServer((req, res) => {
       if (!req.url?.startsWith('/_deepspace/readiness/TASKS?')) return void res.writeHead(404).end()
       requests++
+      res.setHeader('CF-Ray', requests === 2 ? 'private-SEA' : 'private-IAD')
       if (requests === 2) return void res.writeHead(503).end()
       res.end(JSON.stringify(health))
     })
     await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve))
     const { port } = server!.address() as { port: number }
     expect(await waitForBinding(`http://127.0.0.1:${port}`, 'app_x', 'TASKS', 'live', 10_000)).toEqual({
-      binding: 'TASKS', status: 'confirmed',
+      binding: 'TASKS', status: 'confirmed', operation: 'live', attempts: requests,
+      locations: ['IAD', 'SEA'], elapsedMs: expect.any(Number),
+      firstFailure: { attempt: expect.any(Number), httpStatus: 503, location: 'SEA' },
     })
     expect(requests).toBeGreaterThanOrEqual(15)
   })
@@ -295,8 +298,10 @@ describe('waitForBinding', () => {
     const edge = await startStatusEdge([httpStatus], 'private login body')
     const denied = httpStatus === 401 || httpStatus === 403
     const result = await waitForBinding(edge.url, 'app_x', 'TASKS', 'live', denied ? 5000 : 400)
-    expect(result).toEqual({
-      binding: 'TASKS', httpStatus,
+    expect(JSON.stringify(result)).not.toContain('private')
+    expect(result).toMatchObject({
+      binding: 'TASKS', httpStatus, operation: 'live',
+      firstFailure: { httpStatus },
       status: denied ? 'unverifiable' : 'unconfirmed',
       reason: denied ? 'access_denied' : httpStatus === 404 ? 'route_not_found' : 'unavailable',
     })

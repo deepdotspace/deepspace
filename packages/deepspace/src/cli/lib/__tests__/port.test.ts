@@ -41,10 +41,17 @@ describe('ensurePortFree (DEV-5)', () => {
     })
     try {
       const started = Date.now()
-      await expect(ensurePortFree(port, '0.0.0.0')).rejects.toMatchObject({
+      const refusal = await ensurePortFree(port, '0.0.0.0').catch((error) => error)
+      expect(refusal).toMatchObject({
         code: 'port_in_use',
         action: undefined,
+        extra: { port, suggestedPort: expect.any(Number) },
       })
+      const next = refusal.extra.suggestedPort
+      expect(refusal.message).toContain(`--port ${next}`)
+      expect(next).not.toBe(port)
+      expect(await isPortListening(next, '0.0.0.0')).toBe(false)
+      expect(await isPortListening(port, '0.0.0.0')).toBe(true)
       // A live server never frees itself — the refusal must not burn the
       // shutting-down grace window first.
       expect(Date.now() - started).toBeLessThan(5_000)

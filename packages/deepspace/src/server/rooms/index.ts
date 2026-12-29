@@ -1,4 +1,5 @@
-export { registerBindingReadiness, bindingReadinessResponse } from './binding-readiness'
+export { commitOnce, WriteReceiptError } from './write-receipts'
+export { registerBindingReadiness, bindingReadinessResponse, observeBinding } from './binding-readiness'
 export { BaseRoom, type UserAttachment } from './base-room'
 export { RecordRoom, type RecordRoomConfig } from './record-room'
 export { YjsRoom, yjsDocumentDeletedResponse } from './yjs-room'

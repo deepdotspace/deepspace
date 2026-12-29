@@ -198,6 +198,11 @@ function saveTestAccountStore(store: TestAccountCredentialStore): void {
  * Throws with a helpful message if not enough accounts exist.
  */
 export function pickTestAccounts(count: number, options?: { label?: string }): TestAccount[] {
+  return matchingAccounts(count, options).slice(0, count)
+}
+
+export function matchingAccounts(count: number, options?: { label?: string }): TestAccount[] {
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Expected a nonnegative test account count')
   const all = loadAllTestAccounts()
   const filtered = options?.label ? all.filter((a) => a.label === options.label) : all
   const sorted = filtered.slice().sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
@@ -218,7 +223,7 @@ export function pickTestAccounts(count: number, options?: { label?: string }): T
     )
   }
 
-  return sorted.slice(0, count)
+  return sorted
 }
 
 /**

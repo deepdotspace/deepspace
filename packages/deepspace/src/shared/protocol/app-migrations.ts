@@ -91,6 +91,9 @@ export const CHAT_STREAM_RECOVERY_MIGRATION_ID = '2026-12-chat-stream-recovery'
 /** Static asset rules and viewport sizing live in each generated app. */
 export const PREVIEW_VIEWPORT_MIGRATION_ID = '2026-12-preview-viewport'
 
+/* Apps choose which record operations to expose to an agent. */
+export const AGENT_RECEIPTS_MIGRATION_ID = '2026-12-agent-receipts'
+
 export type AppMigrationIdsValidation =
   | { valid: true; ids: string[] }
   | { valid: false; reason: string }

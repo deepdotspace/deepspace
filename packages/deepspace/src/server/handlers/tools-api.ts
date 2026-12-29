@@ -18,6 +18,8 @@
  */
 
 import * as Y from 'yjs'
+import { commitOnce, WriteReceiptError } from '../rooms/write-receipts'
+import { isAnonymousUserId } from '../../shared/protocol/constants'
 import type { ToolResult } from '../utils/tools'
 import { BUILT_IN_TOOLS } from '../utils/tools'
 import type { YjsDocKey } from '../../shared/types'
@@ -114,16 +116,24 @@ async function handleToolExecute(ctx: ToolsApiContext, request: Request): Promis
   } catch {
     return toolResponse({ success: false, code: 'invalid', error: 'Invalid JSON body' })
   }
-  const { tool, params = {} } = body
+  const { tool, params = {} } = body ?? {}
   if (!tool)
     return toolResponse({
       success: false,
       code: 'invalid',
       error: 'Missing "tool" in request body',
     })
+  if (!params || typeof params !== 'object' || Array.isArray(params))
+    return toolResponse({ success: false, code: 'invalid', error: 'Expected object params' })
+  const keyed = typeof tool === 'string' && tool.endsWith('Once') ? tool.slice(0, -4) : ''
+  if (Object.hasOwn(RECORD_WRITES, keyed)) {
+    return toolResponse(await keyedWrite(ctx, request, keyed, params))
+  }
   const handler = typeof tool === 'string' ? lookupOwn(TOOLS, tool) : undefined
   if (!handler)
     return toolResponse({ success: false, code: 'invalid', error: `Unknown tool: ${tool}` })
+  if (Object.hasOwn(params, 'operationId'))
+    return toolResponse({ success: false, code: 'invalid', error: 'This tool does not support operationId. Discover the corresponding Once tool.' })
   return toolResponse(await handler(ctx, toolCaller(ctx, request), params))
 }
 
@@ -171,15 +181,9 @@ function missing(params: ToolParams, ...names: string[]): ToolResult | null {
 
 const text = (params: ToolParams, name: string) => params[name] as string
 
-/** Every built-in tool (BUILT_IN_TOOLS describes them), looked up by own key. */
-const TOOLS: Record<string, ToolHandler> = {
-  'records.query': (ctx, caller, params) =>
-    missing(params, 'collection') ?? queryRecords(ctx, caller, params),
-
-  'records.get': (ctx, caller, params) =>
-    missing(params, 'collection', 'recordId') ??
-    readRecord(ctx, caller, text(params, 'collection'), text(params, 'recordId')),
-
+const RECORD_WRITES: Record<string, (
+  ctx: ToolsApiContext, caller: RecordCaller, params: ToolParams,
+) => ToolResult> = {
   'records.create': (ctx, caller, params) =>
     missing(params, 'collection', 'data') ??
     (params.ifAbsent !== undefined && typeof params.ifAbsent !== 'boolean'
@@ -224,6 +228,64 @@ const TOOLS: Record<string, ToolHandler> = {
       where: params.where,
       limit: params.limit,
     }),
+}
+
+class RefusedWrite extends Error {
+  constructor(readonly result: ToolResult) { super('Record write refused') }
+}
+
+/** Keep record bodies and permission-dependent readbacks out of durable receipts. */
+async function keyedWrite(
+  ctx: ToolsApiContext, request: Request, tool: string, params: ToolParams,
+): Promise<ToolResult> {
+  const userId = request.headers.get('x-user-id') ?? ''
+  const { operationId } = params
+  if (!userId || isAnonymousUserId(userId) || typeof operationId !== 'string')
+    return { success: false, code: 'invalid', error: 'A signed-in caller and string operationId are required' }
+  if (params.recordId !== undefined && typeof params.recordId !== 'string')
+    return { success: false, code: 'invalid', error: 'Expected a string recordId' }
+  const notifications: Array<() => void> = []
+  const deferred = { ...ctx, afterCommit: (notify: () => void) => notifications.push(notify) }
+  const action = request.headers.get('x-app-action')?.toLowerCase() === 'true'
+  let data
+  try {
+    data = await commitOnce(ctx.state.storage, {
+      userId, operationId, operation: tool, input: { action, params },
+    }, ({ params }) => {
+      const result = RECORD_WRITES[tool]!(deferred, toolCaller(ctx, request), params)
+      if (!result.success) throw new RefusedWrite(result)
+      const saved = result.data as {
+        recordId?: string; record?: { updatedAt: string }; deleted?: true | number
+      }
+      const receipt: Record<string, string | number | boolean> = { operationId }
+      if (saved.recordId) receipt.recordId = saved.recordId
+      if (saved.record) receipt.updatedAt = saved.record.updatedAt
+      if (saved.deleted !== undefined) {
+        receipt.deleted = saved.deleted
+        if (tool === 'records.delete') receipt.recordId = params.recordId as string
+      }
+      return receipt
+    })
+  } catch (error) {
+    if (error instanceof RefusedWrite) return error.result
+    if (error instanceof WriteReceiptError)
+      return { success: false, code: error.code, error: error.message }
+    throw error
+  }
+  for (const notify of notifications) notify()
+  return { success: true, data }
+}
+
+/** Every built-in tool (BUILT_IN_TOOLS describes them), looked up by own key. */
+const TOOLS: Record<string, ToolHandler> = {
+  'records.query': (ctx, caller, params) =>
+    missing(params, 'collection') ?? queryRecords(ctx, caller, params),
+
+  'records.get': (ctx, caller, params) =>
+    missing(params, 'collection', 'recordId') ??
+    readRecord(ctx, caller, text(params, 'collection'), text(params, 'recordId')),
+
+  ...RECORD_WRITES,
 
   // Bootstrap or refresh a `users` row through registerUser's privileged path
   // (system-managed columns included), for server callers with no socket.

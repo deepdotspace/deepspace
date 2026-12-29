@@ -77,6 +77,7 @@ export {
   type AppFilesEnv,
   type AppFilesOptions,
 } from './app-files'
+export { appFileReferences } from './file-references'
 export type { AppFileScope } from '../../shared/app-files'
 export {
   prepareMessagesWithCompaction,

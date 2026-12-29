@@ -6,6 +6,7 @@
  * tools as that verified user.
  */
 
+import { observeBinding } from './rooms/binding-readiness'
 import { asSchema, type ToolSet } from 'ai'
 import type { Hono } from 'hono'
 import { z } from 'zod/v4'
@@ -347,6 +348,7 @@ function toolMetadata(tools: ToolSet) {
 }
 
 export interface UserToolExecutorEnv {
+  DEEPSPACE_RELEASE_OPERATION_ID?: string
   DEEPSPACE_APP_ID: string
   RECORD_ROOMS: DurableObjectNamespace
 }
@@ -367,14 +369,16 @@ export function createUserToolExecutor(
   env: UserToolExecutorEnv,
   userId: string,
   signal: AbortSignal,
-  options: { room?: string } = {},
+  options: { room?: string; request?: Request } = {},
 ): UserToolExecutor {
-  const room = env.RECORD_ROOMS.get(
-    env.RECORD_ROOMS.idFromName(options.room ?? `app:${env.DEEPSPACE_APP_ID}`),
-  )
   return async (toolName: string, params: Record<string, unknown>): Promise<unknown> => {
-    const response = await room.fetch(
-      new Request('https://internal/api/tools/execute', {
+    const response = await observeBinding(env, {
+      binding: 'RECORD_ROOMS', action: 'tool', request: options.request,
+    }, async () => {
+      const room = env.RECORD_ROOMS.get(
+        env.RECORD_ROOMS.idFromName(options.room ?? `app:${env.DEEPSPACE_APP_ID}`),
+      )
+      return room.fetch(new Request('https://internal/api/tools/execute', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -382,8 +386,8 @@ export function createUserToolExecutor(
         },
         body: JSON.stringify({ tool: toolName, params }),
         signal,
-      }),
-    )
+      }))
+    })
     return response.json()
   }
 }
@@ -425,7 +429,7 @@ async function resolveCallerTools<Env extends AgentToolRouteEnv>(
   try {
     const { userId } = access.auth
     return options.buildTools(
-      createUserToolExecutor(env, userId, request.signal, { room: access.room }),
+      createUserToolExecutor(env, userId, request.signal, { room: access.room, request }),
       { env, userId, request },
     )
   } catch {

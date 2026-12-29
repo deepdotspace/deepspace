@@ -1,5 +1,17 @@
 # deepspace
 
+## 0.54.0
+
+### Minor Changes
+
+- New `records_createOnce`, `records_updateOnce` and `records_deleteOnce` agent tools require an `operationId` for matching retries within 24 hours. Keyed writes return compact receipts. Use `commitOnce` in custom SQLite Durable Objects. Existing apps can adopt the optional `2026-12-agent-receipts` migration. Check discovery before using these tools.
+
+  Use `appFileReferences` to give a verified reader temporary access to one revision of a private file. Use `observeBinding` to correlate failed object calls with the deployment's `releaseOperationId` and binding diagnostics.
+
+  The package includes a custom socket room example with public observers and an authenticated HTTPS handoff. See `PITFALLS.md` for setup and keyboard focus guidance.
+
+  A busy dev or test port now suggests a free alternative. Playwright `users()` leases accounts per worker. Provide enough accounts for concurrent workers, run serially, or pass `shared: true` for tests that intentionally share an identity.
+
 ## 0.53.0
 
 ### Minor Changes

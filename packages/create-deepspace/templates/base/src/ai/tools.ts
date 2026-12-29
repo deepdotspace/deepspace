@@ -21,8 +21,11 @@ const ALLOWED_TOOL_NAMES = [
   'records.query',
   'records.get',
   'records.create',
+  'records.createOnce',
   'records.update',
+  'records.updateOnce',
   'records.delete',
+  'records.deleteOnce',
   'user.current',
 ]
 
@@ -62,6 +65,7 @@ export function buildSystemPrompt(appName: string, schemas: CollectionSchema[]):
     'Be careful with mutations:',
     '- Confirm intent before destructive actions (delete, bulk update).',
     '- Operate only on collections the user explicitly mentioned.',
+    '- For a retryable write use the Once tool with a fresh operationId. Retry only that same tool, input and ID within 24 hours. Never switch to an unkeyed write after a failed attempt.',
     '- After a successful write, briefly confirm what changed.',
     '- If a write is denied (RBAC), tell the user plainly — do not retry blindly.',
     '',
@@ -135,7 +139,9 @@ function buildInputSchema(def: ToolSchema) {
     shape[name] = s
   }
 
-  const validator = z.object(shape)
+  // Unknown top-level fields must fail in chat too. Stripping a misplaced
+  // operationId would silently turn a retry into an unkeyed write.
+  const validator = z.strictObject(shape)
   return jsonSchema<Record<string, unknown>>(
     z.toJSONSchema(validator) as Parameters<typeof jsonSchema>[0],
     {

@@ -43,6 +43,8 @@ import {
 } from './subscriptions'
 
 export interface RecordContext extends SubscriptionContext {
+  /** A keyed tool defers socket changes until its receipt commits. */
+  afterCommit?: (notify: () => void) => void
   state: DurableObjectState
 }
 
@@ -767,13 +769,12 @@ function commitRow(
 
   // Read back for computed columns and canonical values.
   const record = toRecordResult(recordId, getRecord(ctx.sql, collection, recordId, schema)!)
-  broadcastChange(ctx, {
+  publishChange(ctx, {
     collection,
     record,
     changeType: existing ? 'update' : 'create',
     previous: existing ? { recordId, ...existing } : undefined,
   })
-  notifyTeamMembershipChange(ctx, collection, record)
   // The saved record goes back only to a caller who may read it.
   const readable =
     !access.permCtx || canRead(schema, caller.role, record, caller.userId, access.permCtx)
@@ -916,8 +917,16 @@ function removeRow(ctx: RecordContext, collection: string, record: RecordResult)
     `DELETE FROM "${collectionTableName(collection)}" WHERE _row_id = ?`,
     record.recordId,
   )
-  broadcastChange(ctx, { collection, record, changeType: 'delete' })
-  notifyTeamMembershipChange(ctx, collection, record)
+  publishChange(ctx, { collection, record, changeType: 'delete' })
+}
+
+function publishChange(ctx: RecordContext, change: Parameters<typeof broadcastChange>[1]) {
+  const notify = () => {
+    broadcastChange(ctx, change)
+    notifyTeamMembershipChange(ctx, change.collection, change.record)
+  }
+  if (ctx.afterCommit) ctx.afterCommit(notify)
+  else notify()
 }
 
 /**

@@ -23,6 +23,11 @@ export interface ToolSchema {
 }
 
 const RECORD_SHAPE = '{ recordId, data: { ...columns }, createdBy, createdAt, updatedAt }'
+const OPERATION_ID = {
+  type: 'string',
+  description: 'Fresh UUID for each intended write. Reuse only for an identical retry within 24 hours.',
+  required: true,
+} as const
 const WRITE_RESULT = `{ recordId, record?: ${RECORD_SHAPE}, truncated?: true } (truncated: true means the write succeeded but the readback was too large)`
 
 /**
@@ -108,6 +113,17 @@ export function toolDescriptionForModel(def: Pick<ToolSchema, 'description' | 'r
   return def.returns ? `${def.description} Result data: ${def.returns}` : def.description
 }
 
+// Same operation, distinct wire name. An older app or room must reject
+// keyed writes before mutation instead of stripping an unfamiliar field.
+function withReceipt(tool: ToolSchema, returns: string): ToolSchema[] {
+  return [tool, {
+    name: tool.name + 'Once',
+    description: tool.description + ' Returns a compact receipt. Retry the same operation ID only with identical input within 24 hours. Never fall back to an unkeyed write.',
+    params: { ...tool.params, operationId: OPERATION_ID },
+    returns,
+  }]
+}
+
 /**
  * Built-in tool definitions for record, schema, user, and Yjs operations.
  */
@@ -140,7 +156,7 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
     },
     returns: `{ record: ${RECORD_SHAPE} }`,
   },
-  {
+  ...withReceipt({
     name: 'records.create',
     description:
       'Create a new record in a collection. With a `recordId` and no `ifAbsent`, the given fields are merged into an existing record with that id (upsert).',
@@ -151,8 +167,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       ifAbsent: { type: 'boolean', description: 'Only create: refuse with code "conflict" when a record with this recordId already exists', required: false },
     },
     returns: WRITE_RESULT,
-  },
-  {
+  }, '{ operationId, recordId, updatedAt? }'),
+  ...withReceipt({
     name: 'records.update',
     description: 'Update an existing record in a collection',
     params: {
@@ -163,8 +179,8 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       ifUpdatedAt: { type: 'string', description: 'Only update if the record\'s updatedAt still equals this value (from a previous read); otherwise refuse with code "conflict"', required: false },
     },
     returns: WRITE_RESULT,
-  },
-  {
+  }, '{ operationId, recordId, updatedAt? }'),
+  ...withReceipt({
     name: 'records.delete',
     description: 'Delete a record from a collection',
     params: {
@@ -172,13 +188,13 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       recordId: { type: 'string', description: 'Record ID to delete', required: true },
     },
     returns: '{ deleted: true }',
-  },
-  {
+  }, '{ operationId, recordId, deleted: true }'),
+  ...withReceipt({
     name: 'records.deleteWhere',
     description:
       'Delete every record matching a filter, in one bounded batch. ' +
       `Deletes at most \`limit\` records (default ${DEFAULT_DELETE_WHERE_LIMIT}, max ${MAX_DELETE_WHERE_LIMIT}) and returns ` +
-      '`{ deleted }`; repeat the same call until `deleted` is less than the limit to drain a larger set. ' +
+      '`{ deleted }`; take another batch until `deleted` is less than the limit. Use a new operation ID per intentional batch when keyed. ' +
       'A non-empty `where` whose every key names a real field (`recordId`, `createdBy`, or a schema column) is required — ' +
       'an unknown key is refused rather than ignored, so this tool never deletes a whole collection. ' +
       'Every matched record goes through the same delete permission check as `records.delete`; ' +
@@ -189,7 +205,7 @@ export const BUILT_IN_TOOLS: ToolSchema[] = [
       limit: { type: 'number', description: `Maximum number of records to delete in this call (default: ${DEFAULT_DELETE_WHERE_LIMIT}, max: ${MAX_DELETE_WHERE_LIMIT})`, required: false },
     },
     returns: '{ deleted: number }',
-  },
+  }, '{ operationId, deleted: number }'),
   // Schema tools
   {
     name: 'schema.list',

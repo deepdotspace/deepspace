@@ -6,6 +6,7 @@ import {
   ACTION_ROUTES_BEARER_GUARD_MIGRATION_ID,
   ACTION_TOOLS_DELETE_WHERE_MIGRATION_ID,
   AGENT_DISCOVERY_MIGRATION_ID,
+  AGENT_RECEIPTS_MIGRATION_ID,
   AGENT_TOOL_CONTEXT_MIGRATION_ID,
   AI_SDK_7_MIGRATION_ID,
   BUILD_INJECTED_APP_ID_MIGRATION_ID,
@@ -168,6 +169,13 @@ export const APP_MIGRATION_GUIDANCE: readonly AppMigrationGuidance[] = [
     files: ['src/ai/agent.ts', 'worker.ts', 'vite.config.ts'],
     guidance:
       "Keep a single registerAgent call. In src/ai/agent.ts pass inApp: options.inApp !== false to registerAgentToolRoutes. On a missing membership row return membershipRequired: true alongside status: 403. Use false for a policy denial. If you use custom Durable Objects, see PITFALLS.md for opt-in readiness. For browser workers add './src/**/*.worker.ts' and '!./src/server/**/*.worker.ts' to optimizeDeps.entries, adjusting the paths to your client code.",
+  },
+  {
+    id: AGENT_RECEIPTS_MIGRATION_ID,
+    description: 'Optional: enable retryable record tools with 24-hour receipts',
+    files: ['src/ai/tools.ts', 'src/ai/chat-routes.ts'],
+    guidance:
+      "Add records.createOnce, records.updateOnce and records.deleteOnce to ALLOWED_TOOL_NAMES only for operations you already authorize. Keep the original entries for existing clients. Use z.strictObject(shape) for the top-level tool validator so an operationId supplied to the wrong tool is refused. Keep nested records open. Update the prompt to use one new operationId per intended write and never retry through another tool. Pass request: c.req.raw to createUserToolExecutor options for location diagnostics. Redeploy, then check tool discovery for the Once tools before using them.",
   },
   {
     id: PREVIEW_VIEWPORT_MIGRATION_ID,

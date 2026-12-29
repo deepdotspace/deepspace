@@ -413,6 +413,29 @@ describe('generated chat streaming and replay', () => {
 })
 
 describe('generated worker route owners', () => {
+  it('routes keyed tools under distinct names that pre-receipt rooms cannot execute', async () => {
+    const legacyMutation = vi.fn()
+    const executor = vi.fn(async (name: string) => {
+      if (['records.create', 'records.update', 'records.delete'].includes(name)) legacyMutation()
+      return { success: false, code: 'invalid', error: 'Unknown tool' }
+    })
+    const tools = buildGeneratedTools(executor)
+    for (const verb of ['create', 'update', 'delete']) {
+      const write = tools['records_' + verb + 'Once']
+      const input = asSchema(write.inputSchema)
+      const params = { collection: 'notes', recordId: 'n', data: {} }
+      const fields = verb === 'delete' ? { collection: 'notes', recordId: 'n' } : params
+      const keyed = { ...fields, operationId: 'key' }
+      const ordinary = asSchema(tools['records_' + verb].inputSchema)
+      expect(await ordinary.validate?.(keyed)).toMatchObject({ success: false })
+      expect(await input.validate?.(fields)).toMatchObject({ success: false })
+      expect(await input.validate?.(keyed)).toMatchObject({ success: true, value: keyed })
+      await write.execute?.(keyed, { toolCallId: 'call', messages: [], context: undefined })
+      expect(executor.mock.calls.at(-1)?.[0]).toBe('records.' + verb + 'Once')
+    }
+    expect(legacyMutation).not.toHaveBeenCalled()
+  })
+
   it('advertises free-form record objects without weakening input validation', async () => {
     const tools = buildGeneratedTools(async () => ({ success: true }))
     for (const write of [tools.records_create, tools.records_update]) {

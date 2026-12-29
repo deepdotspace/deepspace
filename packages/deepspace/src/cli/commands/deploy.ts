@@ -441,7 +441,12 @@ async function reportRelease(release: {
     if (body.url) progress.info(`URL: ${body.url}`)
   }
   for (const check of readiness.bindingReadiness) {
-    const message = `${label} · ${check.binding}: ${check.status}`
+    const evidence = 'attempts' in check
+      ? ` · ${check.operation} · ${check.attempts} checks in ${check.elapsedMs}ms` +
+        (check.locations.length ? ` · ${check.locations.join(', ')}` : '') +
+        (check.firstFailure ? ` · failure on check ${check.firstFailure.attempt}` : '')
+      : ''
+    const message = `${label} · ${check.binding}: ${check.status}${evidence}`
     if (check.status === 'confirmed') progress.info(message)
     else {
       const reason = 'reason' in check && check.reason ? ` (${check.reason})` : ''
@@ -470,6 +475,7 @@ async function reportRelease(release: {
     // can serve a release before its Durable Object bindings do.
     ...readiness,
     releaseId: body.releaseId ?? null,
+    releaseOperationId: body.releaseOperationId ?? null,
     bundleRetained: body.bundleRetained ?? null,
     recoverable: repository.recoverable,
     // What tree shipped. Under GitHub source this is the only record of it

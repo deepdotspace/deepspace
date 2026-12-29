@@ -1374,6 +1374,7 @@ function downloadHeaders(object: R2Object, key: string, scope: AppFileScope): He
   headers.set('Content-Type', mustDownload ? 'application/octet-stream' : storedType)
   headers.set('X-Content-Type-Options', 'nosniff')
   headers.set('ETag', object.httpEtag)
+  if (scope === 'self' && object.version) headers.set('X-DeepSpace-File-Version', object.version)
   headers.set(
     'Cache-Control',
     scope === 'self' ? 'private, no-store' : 'public, max-age=0, must-revalidate',

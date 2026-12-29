@@ -185,13 +185,18 @@ export async function waitForBinding(
 ) {
   if (!operation) return { binding, status: 'unverifiable' as const, reason: 'missing_operation' }
   let lastFailure: number | undefined
+  const started = Date.now()
+  const locations = new Set<string>()
+  let attempts = 0
+  let firstFailure: { attempt: number; httpStatus?: number; location?: string } | undefined
   const probe = async (attempt: number, remaining: number) => {
+    attempts++
     const response = await getOnFreshConnection(
       bustedUrl(`${BINDING_READINESS_PATH}/${encodeURIComponent(binding)}`, url, attempt),
       Math.min(5_000, remaining),
     )
     const status = response?.statusCode
-    if (status === 401 || status === 403) return status
+    if (response?.location && locations.size < 10) locations.add(response.location)
     if (response && status === 200) {
       try {
         const health = JSON.parse(response.body)
@@ -205,17 +210,24 @@ export async function waitForBinding(
         // A stale Worker can serve HTML here during rollout.
       }
     }
+    if (!firstFailure || attempt < firstFailure.attempt)
+      firstFailure = { attempt, httpStatus: status, location: response?.location }
+    if (status === 401 || status === 403) return status
     if (status !== undefined) lastFailure = status
     return false
   }
   const result = await agreeingProbes(timeoutMs, probe, PROBE_CONCURRENCY)
+  const evidence = {
+    binding, operation, attempts, elapsedMs: Date.now() - started,
+    locations: [...locations].sort(), ...(firstFailure ? { firstFailure } : {}),
+  }
   if (typeof result === 'number')
-    return { binding, status: 'unverifiable' as const, reason: 'access_denied', httpStatus: result }
-  if (result === 'confirmed') return { binding, status: result }
+    return { ...evidence, status: 'unverifiable' as const, reason: 'access_denied', httpStatus: result }
+  if (result === 'confirmed') return { ...evidence, status: result }
   const reason = lastFailure === 404 ? 'route_not_found'
     : lastFailure === 200 ? 'unexpected_response'
     : lastFailure ? 'unavailable' : 'no_agreement'
-  return { binding, status: result, reason, httpStatus: lastFailure }
+  return { ...evidence, status: result, reason, httpStatus: lastFailure }
 }
 
 /** A slow object check can outlive the release it was meant to verify. */
@@ -301,7 +313,7 @@ async function getOnFreshConnection(
   url: URL,
   timeoutMs = 5_000,
   byteLimit = 4096,
-): Promise<{ statusCode: number; body: string; size: number; hash: string } | null> {
+): Promise<{ statusCode: number; body: string; size: number; hash: string; location?: string } | null> {
   try {
     const response = await fetch(url, {
       headers: {
@@ -313,6 +325,7 @@ async function getOnFreshConnection(
       // Covers both response headers and a body that keeps trickling bytes.
       signal: AbortSignal.timeout(timeoutMs),
     })
+    const location = /-([A-Z]{3})$/.exec(response.headers.get('cf-ray') ?? '')?.[1]
     let body = ''
     let size = 0
     const hash = createHash('sha256')
@@ -327,7 +340,7 @@ async function getOnFreshConnection(
             await reader.cancel()
             // Keep the HTTP status so a large SPA fallback can be identified
             // as an unsupported probe. Never expose truncated bytes as valid.
-            return { statusCode: response.status, body: '', size, hash: '' }
+            return { statusCode: response.status, location, body: '', size, hash: '' }
           }
           hash.update(value)
           if (body.length < 4096)
@@ -337,7 +350,7 @@ async function getOnFreshConnection(
         reader.releaseLock()
       }
     }
-    return { statusCode: response.status, body, size, hash: hash.digest('hex') }
+    return { statusCode: response.status, location, body, size, hash: hash.digest('hex') }
   } catch {
     return null
   }

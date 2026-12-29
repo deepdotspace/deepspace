@@ -260,7 +260,7 @@ export function registerAiChatRoutes(
     // context, and streamDeepSpaceAgent caps each tool result for the model,
     // keeping both surfaces' tool behavior identical.
     const tools = buildTools(
-      createUserToolExecutor(c.env, auth.userId, c.req.raw.signal, { room: access.room }),
+      createUserToolExecutor(c.env, auth.userId, c.req.raw.signal, { room: access.room, request: c.req.raw }),
       { env: c.env, userId: auth.userId, request: c.req.raw },
     )
 

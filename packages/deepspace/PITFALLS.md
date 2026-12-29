@@ -105,6 +105,13 @@ custom focus style on a click control, use the `focus-ring:` variant:
 Switch, too small for the band, draw the ring 2px outside: give them that
 much room inside an overflow-hidden parent.
 
+For a custom keyboard indicator, scope the replacement to the control.
+For example, pair `focus-ring-none` on a text field with
+`focus-within:inset-ring-2 focus-within:inset-ring-ring` on its wrapper.
+Keep a contrasting indicator in high-contrast mode too. A native dialog
+opened with `showModal()` enters the browser's top layer. Mount and open
+it only after the screen is ready, close it on cleanup and restore focus.
+
 **WebGPU.** TypeScript's DOM types don't include WebGPU. Add `@webgpu/types`
 to `devDependencies` and to `types` in `tsconfig.json`, check `navigator.gpu`
 at runtime, and keep a non-GPU fallback.
@@ -138,12 +145,66 @@ Use `readBoundedBodyText` with an app-specific limit and verify a digest
 before applying a change. Read back with `app files get` and the relative
 key in the same private scope. Remove temporary objects after use.
 
-**Write receipts.** Give `records_create` a stable `recordId` and
-`ifAbsent: true`. On `tool_failed` with `detail.toolCode: "conflict"`, read
-and compare the authorized record. Guard updates with `ifUpdatedAt`.
-For a custom tool, atomically store the operation ID, verified user,
-input digest and receipt with the mutation. Reuse that ID after a lost
-response. External side effects need provider support.
+**Scoped private files.** A trusted app tool can issue a reference for a
+private stored key. Authenticate and authorize each request before using
+`appFileReferences` from `deepspace/worker`. Choose the purpose in app code.
+Use the verified uploader at issue time and the verified reader at read time.
+Keep credentials, private paths and the reference in the trusted parent.
+Pass only approved bytes into an isolated view.
+
+```ts
+const purpose = 'draft-preview'
+const files = appFileReferences(env, { userId: uploaderId, purpose })
+const reference = await files.issue(storedKey, { readerId, ttlSeconds: 300 })
+// In the authorized reader's handler
+const reader = appFileReferences(env, { userId: verifiedReaderId, purpose })
+const bytes = await reader.read(reference)
+```
+
+The default reader is the issuer. The default lifetime is five minutes and
+the maximum is one hour. Reads verify the app, purpose, reader, expiry,
+R2 version, size and SHA-256 before returning up to 1 MiB. Deleting or
+overwriting the source revokes all its references. Check current access
+in the app for earlier per-reader revocation. A deployed app identity is
+required. Treat returned bytes as untrusted input.
+
+**Write receipts.** Check the deployed tool's input schema for `operationId`.
+Choose a fresh UUID per intended mutation. Save it and the input before
+calling `records_createOnce`, `records_updateOnce`, `records_deleteOnce`, or an
+explicitly enabled `records_deleteWhereOnce`. Older apps can enable these tools
+with the optional `2026-12-agent-receipts` migration. Never fall back to an
+unkeyed write after an uncertain result. Within 24 hours, resend identical input under the same
+account, in the same room and with the same operation ID after losing a reply.
+Use a new ID for each intentional batch. A keyed write returns a compact
+receipt with the ID and record ID or deletion count. A readable write includes
+its original `updatedAt`. Fetch current data separately. Different input or
+a different tool under the same key returns `conflict`. A refusal saves no
+receipt. After 24 hours reconcile with the store before attempting a write.
+
+For older deployments give `records_create` a stable `recordId` and
+`ifAbsent: true`. On conflict check the authorized record. In either case
+guard updates with `ifUpdatedAt`.
+
+For a custom SQLite Durable Object, import `commitOnce` from `deepspace/worker`.
+Authorize the caller first, including retries. Bind every write parameter in
+`input`. Only use synchronous SQL on this object's storage in the callback.
+
+```ts
+const receipt = await commitOnce(this.ctx.storage, {
+  userId: verifiedUserId, operation: 'rename', operationId, input: { id, name },
+}, ({ id, name }) => {
+  const row = this.ctx.storage.sql.exec(
+    'UPDATE items SET name = ?, revision = revision + 1 WHERE id = ? RETURNING revision',
+    name, id,
+  ).one()
+  return { id, revision: Number(row.revision) }
+})
+```
+
+Use plain JSON input up to 1 MiB and receipts up to 4 KiB. Throw to roll
+back. Keep receipts free of secrets and row data. Authorize any later read
+separately. Notify subscribers only after commit. External side effects
+need their provider's idempotency support.
 
 **Result size.** Results over 30,000 bytes default to `tool_result_too_large`.
 Lists can be trimmed. A successful `records_create` or `records_update`
@@ -209,6 +270,67 @@ restores files but not owner-billed calls. Anyone who ran `deepspace dev`
 holds the identity token, which reads and writes every user's files: rotate
 after removing such a collaborator. A transfer rotates on its own.
 
+## Custom room sockets with public observers
+
+Copy `node_modules/deepspace/examples/custom-room.ts` into `src/server/`.
+In `worker.ts`, append `{ binding: 'LIVE', className: 'CustomRoom', sqlite: true }`
+to `__DO_MANIFEST__` for production and the typed environment. In
+`wrangler.toml`, append `{ name = "LIVE", class_name = "CustomRoom" }` to
+the existing `[durable_objects]` bindings for local development. Add a fresh
+`[[migrations]]` block with a unique tag and
+`new_sqlite_classes = ["CustomRoom"]`. Keep previous migrations intact.
+
+Use the starter's existing `resolveAuth` import. Register this route before
+`registerPlatformProxyRoutes(app)`. The example requires HTTPS. Choose
+which rooms expose public state and check membership in your app.
+
+```ts
+import { roomRoute } from './src/server/custom-room.js'
+export { CustomRoom } from './src/server/custom-room.js'
+
+app.all('/api/live/:room/:action', (c) =>
+  roomRoute(c.req.raw, c.env.LIVE, async (request, roomId) => {
+    const auth = await resolveAuth(request, c.env)
+    if (!auth || !(await canJoin(auth.userId, roomId))) return null
+    const expiresAt = (auth.claims.exp ?? 0) * 1000
+    return { userId: auth.userId, expiresAt }
+  }),
+)
+```
+
+Implement `canJoin` with your own authorization policy. In a browser, open
+`/api/live/demo/watch` for an observer. To join, confirm the challenge sent
+to that exact socket via a same-origin HTTPS POST. A browser cannot add
+an Authorization header to its WebSocket upgrade.
+
+```ts
+import { getAuthToken } from 'deepspace'
+
+const socket = new WebSocket('/api/live/demo/join')
+socket.addEventListener('message', async ({ data }) => {
+  try {
+    const token = await getAuthToken()
+    if (!token || typeof data !== 'string') throw new Error('Sign in required')
+    const response = await fetch('/api/live/demo/confirm', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'X-Room-Challenge': data },
+      redirect: 'error',
+    })
+    if (!response.ok) socket.close()
+  } catch {
+    socket.close()
+  }
+}, { once: true })
+```
+
+Wait for the server's `member` message before enabling member actions.
+A challenge expires in 30 seconds and works once, on its pending socket
+in its own room. Only confirm a challenge received directly from your
+own socket. Keep it and the account token out of URLs and logs. Start
+again on reconnect, close on sign-out, and recheck current permissions
+for protected actions and broadcasts. The example exposes a single
+public status and a private acknowledgment. It grants no business writes.
+
 ## Custom Durable Objects after deploy
 
 `deploy --json` reports a committed release separately from its readiness.
@@ -234,6 +356,23 @@ writing. The public route probes only a fixed synthetic object named
 handler safe to repeat without business writes. Confirmation samples the
 current Worker and object version from this client. Other regions and
 objects may still be rolling out.
+
+Match `releaseOperationId` in deploy JSON to `operation` and `binding` in
+`[binding-readiness]` and `[binding-operation]` warnings in `deepspace logs`.
+Keep the first failure even if a later probe confirms readiness. Compare
+elapsed time and available edge locations. A matching location alone cannot
+prove the requests reached the same machine. Wrap custom calls explicitly
+with `observeBinding` from `deepspace/worker`, using fixed labels.
+
+```ts
+return observeBinding(env, { binding: 'TASKS', action: 'write', request }, async () => {
+  const stub = env.TASKS.get(env.TASKS.idFromName(taskId))
+  return stub.fetch(internalRequest)
+})
+```
+
+The helper logs thrown failures and HTTP 5xx responses and preserves the
+original outcome. A failed response leaves a write's outcome unknown.
 
 ## Testing and local development
 
@@ -273,6 +412,17 @@ the current starter's dependency scan, or add their entries to
 list the actual dependency names in `optimizeDeps.include`. Check with a
 cold dev cache and a filled form.
 
+**Busy port.** If `port_in_use` reports a `suggestedPort`, retry the same
+command with that port. Availability can change. Stop only a dev server you own with
+`deepspace dev stop` in its checkout.
+
+**Parallel tests.** `users(n)` leases identities to Playwright workers that
+share the local state directory, auth scope and app origin. Different ports
+or aliases can reach the same data. Choose disjoint labels or named accounts
+across those runs. Provide enough test accounts or set `workers: 1` in the
+Playwright config. For intentional sharing, `{ shared: true }` bypasses leases.
+Test data persists across runs. Reset only your own fixtures.
+
 **Driving a running dev server from a script.** The `users()` fixture only
 works inside `deepspace test`. For exploratory scripts against
 `deepspace dev` or a deployed URL:
@@ -285,10 +435,9 @@ const browser = await chromium.launch(chromiumLaunchOptions())
 const context = await newSignedInContext(browser, pickTestAccounts(1)[0], 'http://localhost:5173')
 ```
 
-**Response headers.** `public/_headers` applies only after deploy, and only
-to static assets (pages and files from `public/`); worker responses never get
-it. `deepspace dev` does not apply it at all, so check framing and CSP rules
-on a deployed URL. Never host executable uploads in the app origin. To frame a trusted,
+**Response headers.** `public/_headers` applies to static assets in production
+and in current starter previews. Set headers for Worker responses in the
+Worker. Verify framing and CSP on a deployed URL. Never host executable uploads in the app origin. To frame a trusted,
 app-authored static file, add a rule for that path with
 `! X-Frame-Options`, `! Content-Security-Policy`, and a CSP with
 `frame-ancestors 'self'`; a client route can't be framed that way. A strict

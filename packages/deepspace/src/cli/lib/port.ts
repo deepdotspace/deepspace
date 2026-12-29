@@ -7,7 +7,7 @@ import { Refusal } from './command'
  * so a typo doesn't quietly bind the wrong port.
  */
 
-import { Socket } from 'node:net'
+import { createServer, Socket } from 'node:net'
 
 export const DEFAULT_PORT = 5173
 
@@ -34,17 +34,33 @@ export async function ensurePortFree(port: number, host: string, waitMs = 15_000
   }
   // An open port alone cannot establish ownership. Never offer an
   // executable kill action for what may be another project or process.
+  const suggestedPort = await freePort(host, port)
+  const hint = suggestedPort ? `Try --port ${suggestedPort}.` : 'Choose another --port.'
   throw new Refusal(
-    `Port ${port} is already in use. Check its owner before stopping it, or choose another --port.`,
+    `Port ${port} is already in use. ${hint} Check the listener's owner before stopping it.`,
     'port_in_use',
-    { extra: { port } },
+    { extra: suggestedPort ? { port, suggestedPort } : { port } },
   )
+}
+
+/** Ask the OS for a candidate and double-check loopback after releasing it.
+ * This is a suggestion only. The next invocation still checks for a race. */
+async function freePort(host: string, busy: number): Promise<number | undefined> {
+  const port = await new Promise<number | undefined>((resolve) => {
+    const probe = createServer((socket) => socket.destroy())
+    probe.once('error', () => resolve(undefined))
+    probe.listen({ port: 0, host, exclusive: true }, () => {
+      const address = probe.address()
+      probe.close(() => resolve(address && typeof address === 'object' ? address.port : undefined))
+    })
+  })
+  if (port && port !== busy && !(await isPortListening(port, host))) return port
 }
 
 /** Whether an HTTP server on the loopback port answers at all (any status). */
 async function isHttpResponding(port: number, timeoutMs = 2000): Promise<boolean> {
   try {
-    await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(timeoutMs) })
+    await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(timeoutMs), redirect: 'manual' })
     return true
   } catch {
     return false
