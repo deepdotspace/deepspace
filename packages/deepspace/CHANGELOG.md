@@ -1,5 +1,11 @@
 # deepspace
 
+## 0.57.1
+
+### Patch Changes
+
+- DeepSpace now checks app access before issuing an app token. Callers without permission get `app_token_forbidden` immediately, unknown apps return `app_not_found`, and temporary access check failures return a retryable `app_access_unavailable`.
+
 ## 0.57.0
 
 ### Minor Changes
