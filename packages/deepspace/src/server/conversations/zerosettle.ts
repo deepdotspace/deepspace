@@ -2,6 +2,7 @@ import { z } from 'zod'
 import {
   activeGroups,
   chatId,
+  emailHandle,
   onLine,
   parseCreated,
   roster,
@@ -67,8 +68,76 @@ type ZeroSettleLine = {
   | { pollingOnly: true; webhookSecret?: never; webhookUrl?: never }
 )
 
-export type ZeroSettleOptions = ZeroSettleLine & { recipient: string }
+export type ZeroSettleOptions = ZeroSettleLine & {
+  recipient: string
+  /** Allow canonical, lowercase Apple Account handles for direct iMessages. */
+  allowEmail?: boolean
+}
 export type ZeroSettleGroupOptions = ZeroSettleLine & { members: readonly ZeroSettleMember[] }
+
+const replyText = z
+  .string()
+  .min(1)
+  .max(4000)
+  .refine((text) => !!text.trim())
+const replySchema = z.strictObject({
+  text: replyText,
+  replyTo: id.optional(),
+  formatting: z
+    .array(
+      z.strictObject({
+        start: z.int().nonnegative(),
+        length: id,
+        styles: z
+          .array(z.enum(['bold', 'italic', 'underline', 'strikethrough']))
+          .min(1)
+          .max(4),
+      }),
+    )
+    .min(1)
+    .max(100)
+    .optional(),
+  plainText: replyText.optional(),
+})
+export type ZeroSettleReply = z.infer<typeof replySchema>
+export interface ZeroSettleChannel extends ConversationChannel {
+  /** Check the current audience, then reserve locally before consuming the one-use dispatch. */
+  prepareReply(reply: ZeroSettleReply): Promise<'stopped' | (() => Promise<SendResult>)>
+}
+
+function validateReply(value: ZeroSettleReply, isGroup: boolean) {
+  const reply = replySchema.parse(value)
+  if ((isGroup && reply.formatting) || (reply.plainText && !reply.formatting))
+    throw Error('Unexpected reply formatting')
+  let previous = 0
+  for (const { start, length, styles } of reply.formatting ?? []) {
+    const end = start + length
+    const splitsPair = (i: number) =>
+      /[\uD800-\uDBFF]/.test(reply.text.charAt(i - 1)) &&
+      /[\uDC00-\uDFFF]/.test(reply.text.charAt(i))
+    if (
+      start < previous ||
+      end > reply.text.length ||
+      splitsPair(start) ||
+      splitsPair(end) ||
+      new Set(styles).size !== styles.length
+    )
+      throw Error('Invalid reply formatting')
+    previous = end
+  }
+  return reply
+}
+
+// Only a definite refusal can authorize another request. Unknown or
+// contradictory success fields leave the reservation unconfirmed.
+const noSend = z.strictObject({
+  detail: z.string().optional(),
+  error: z.object({ code: z.string() }),
+  ok: z.literal(false).optional(),
+  delivered: z.literal(false).optional(),
+  status: z.enum(['failed', 'error']).optional(),
+})
+class FormattingUnsupported extends Error {}
 
 /** Positive proof that group creation was refused without a dispatch. */
 export class ZeroSettleGroupRefusal extends Error {
@@ -125,6 +194,20 @@ async function call(
       throw new ZeroSettleGroupRefusal(parsed.data.error.code)
     if (parsed.success && path === '/send') {
       const { error, record } = parsed.data
+      if (
+        !record &&
+        response.status === 409 &&
+        error.code === 'text_formatting_unsupported' &&
+        noSend.safeParse(data).success
+      )
+        throw new FormattingUnsupported()
+      if (
+        noSend.safeParse(data).success &&
+        ((response.status === 409 && error.code === 'reply_unsupported') ||
+          (response.status === 404 && error.code === 'reply_target_not_found') ||
+          (response.status === 422 && error.code === 'invalid_reply_to'))
+      )
+        return { status: 'refused', awaitingReply: false }
       if (error.code === 'recipient_opted_out') return { status: 'stopped' }
       if (
         !record &&
@@ -221,7 +304,7 @@ async function signedEnvelope(request: Request, webhookSecret: string) {
  * rechecks the original bytes, line, assignment, peer and event semantics. */
 export async function routeZeroSettleWebhook(
   request: Request,
-  options: { webhookSecret: string; line: string; lineId?: string },
+  options: { webhookSecret: string; line: string; lineId?: string; allowEmail?: boolean },
   route: (recipient: string, request: Request) => Promise<Response | null>,
   routeGroup?: (chatId: string, request: Request) => Promise<Response | null>,
   /** Also route a signed account opt-out to all enrolled groups containing this member. */
@@ -251,16 +334,14 @@ export async function routeZeroSettleWebhook(
     const isGroup = peer.chat_id != null
     if (isGroup && (stop || !routeGroup || !chatId.safeParse(peer.chat_id).success))
       return ignored()
+    const direct =
+      phone.safeParse(peer.handle).success ||
+      (options.allowEmail === true && emailHandle.safeParse(peer.handle).success)
     if (
       !isGroup &&
       (event.event === 'group.event' ||
-        (!phone.safeParse(peer.handle).success &&
-          !(
-            stop &&
-            routeMemberStop &&
-            z.string().max(128).email().safeParse(peer.handle).success
-          )) ||
-        peer.handle === line)
+        peer.handle === line ||
+        (!direct && !(stop && routeMemberStop && emailHandle.safeParse(peer.handle).success)))
     )
       return ignored()
     if (peer.test || peer.kind === 'reaction' || peer.kind === 'tapback') return ignored()
@@ -282,7 +363,7 @@ export async function routeZeroSettleWebhook(
     const [response, memberStop] = await Promise.all([
       isGroup
         ? routeGroup!(chatId.parse(peer.chat_id), forward())
-        : phone.safeParse(peer.handle).success
+        : direct
           ? route(peer.handle, forward())
           : null,
       stop && routeMemberStop ? routeMemberStop(peer.handle, forward()) : null,
@@ -506,15 +587,18 @@ export async function findZeroSettleGroup(
   return { chatId: room, opening: { id: m.id, at: m.ts_ms, text } }
 }
 
-export function createZeroSettleChannel(options: ZeroSettleOptions): ConversationChannel {
-  const recipient = phone.parse(options.recipient)
+export function createZeroSettleChannel(options: ZeroSettleOptions): ZeroSettleChannel {
+  const recipient =
+    options.allowEmail === true
+      ? z.union([phone, emailHandle]).parse(options.recipient)
+      : phone.parse(options.recipient)
   if (recipient === options.line) throw Error('Invalid ZeroSettle configuration')
   return channel(options, recipient)
 }
 
 export function createZeroSettleGroupChannel(
   options: ZeroSettleGroupOptions & ZeroSettleGroupOpening,
-): ConversationChannel {
+): ZeroSettleChannel {
   const opening = z.object({ id, at: id, text: z.string().min(1).max(4000) }).parse(options.opening)
   return channel(
     options,
@@ -529,7 +613,7 @@ function channel(
   recipient: string,
   members?: Map<string, string>,
   opening?: ZeroSettleGroupOpening['opening'],
-): ConversationChannel {
+): ZeroSettleChannel {
   const { line, lineId: assigned, pollingOnly, webhookSecret } = options
   const session = connection(options, members ?? new Map([[recipient, recipient]]), !!members)
   const { api, account, optOuts } = session
@@ -585,17 +669,33 @@ function channel(
     if (members && !(await session.groups()).includes(recipient)) return 'stopped'
     return 'ready'
   }
-  async function prepareSend(text: string) {
+  async function prepareReply(value: ZeroSettleReply) {
+    const { text, replyTo, formatting, plainText } = validateReply(value, !!members)
     if ((await ready()) === 'stopped') return 'stopped' as const
     let used = false
     return async () => {
       if (used) throw Error('Dispatch already consumed')
       used = true
-      return dispatch(text)
+      try {
+        return await dispatch(formatting ? text : text.trim(), replyTo, formatting)
+      } catch (error) {
+        // A definite unsupported-format refusal created no row. Never retry an ambiguous send.
+        if (!(error instanceof FormattingUnsupported) || !formatting || !plainText) throw error
+        return dispatch(plainText.trim(), replyTo)
+      }
     }
   }
-  async function dispatch(text: string): Promise<SendResult> {
-    const result = await api('/send', { ...target, text })
+  async function dispatch(
+    text: string,
+    replyTo?: number,
+    formatting?: ZeroSettleReply['formatting'],
+  ): Promise<SendResult> {
+    const result = await api('/send', {
+      ...target,
+      text,
+      reply_to: replyTo,
+      text_formatting: formatting,
+    })
     const refused = z
       .union([
         z.object({ status: z.literal('stopped') }),
@@ -609,7 +709,17 @@ function channel(
         ok: z.literal(true),
         status: z.literal('message_sent'),
         id,
-        record: scope.extend({ id, text: z.string(), direction: z.literal('out') }).optional(),
+        test: z.literal(false).nullish(),
+        record: scope
+          .extend({
+            id,
+            text: z.string(),
+            direction: z.literal('out'),
+            status: z.literal('sent').optional(),
+            test: z.literal(false).nullish(),
+            reply_to: z.object({ id: id.nullish() }).nullish(),
+          })
+          .optional(),
       })
       .parse(result)
     if (
@@ -619,6 +729,7 @@ function channel(
         .safeParse(result).success
     )
       throw Error('Invalid group send receipt')
+    if (replyTo !== ok.record?.reply_to?.id) throw Error('Unverified reply target')
     if (
       ok.record &&
       (!matches(ok.record, true) || ok.record.text !== text || ok.record.id !== ok.id)
@@ -640,7 +751,8 @@ function channel(
     ...(members ? { speakers: Object.freeze([...members.values()]), opening } : {}),
     recipient,
     ready,
-    ...(members ? { prepareSend } : {}),
+    prepareReply,
+    ...(members ? { prepareSend: (text: string) => prepareReply({ text }) } : {}),
     async verify(request) {
       if (pollingOnly) throw new ConversationWebhookError(405)
       const verified = await signedEnvelope(request, webhookSecret)

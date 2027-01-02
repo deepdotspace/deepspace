@@ -115,7 +115,7 @@ export function isConversationStop(text: string) {
     /^(?:please[,\s]+)?(?:stop(?:\s*all)?|unsubscribe|cancel|end|quit|revoke|opt[- ]?out|remove me|leave me alone)(?:,? please)?(?:[.!?,\n]|$)/i.test(
       text.trim(),
     ) ||
-    /\b(?:wrong number|stop (?:texting|messaging|contacting|sending)|(?:do not|don['’]?t|never) (?:text|contact|message)|take me off|no more (?:texts|messages)|unsubscribe me)\b/i.test(
+    /\b(?:wrong number(?!\s+of\b)|stop (?:texting|messaging|contacting|sending)|(?:do not|don['’]?t|never) (?:text|contact|message)|take me off|no more (?:texts|messages)|unsubscribe me)\b/i.test(
       text,
     )
   )

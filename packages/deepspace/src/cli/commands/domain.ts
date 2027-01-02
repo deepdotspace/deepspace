@@ -450,7 +450,7 @@ const attach = defineDeepspaceCommand({
       }
     }
 
-    const result = await api<{ success: boolean; appId: string }>(
+    const result = await api<{ success: boolean; appId: string; status: string }>(
       token,
       `/api/domains/${found.id}/reattach`,
       {
@@ -458,9 +458,20 @@ const attach = defineDeepspaceCommand({
         body: JSON.stringify({ appId: targetAppId }),
       },
     )
-    if (!args.json) console.log(`✓ ${domain} now points at ${targetAppId}`)
+    const active = result.status === 'active'
+    if (!args.json) {
+      console.log(
+        active
+          ? `✓ ${domain} now points at ${targetAppId}`
+          : `${domain} is attached to ${targetAppId} but still being set up (${result.status}). ` +
+              `Check it with \`deepspace app domain status ${domain}\`.`,
+      )
+    }
     // `success` is dropped: the envelope's `ok` already carries it.
-    return { data: { domain, appId: result.appId } }
+    return {
+      data: { domain, appId: result.appId, status: result.status },
+      action: active ? undefined : cliAction('deepspace', 'app', 'domain', 'status', domain),
+    }
   },
 })
 

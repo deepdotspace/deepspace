@@ -79,9 +79,38 @@ describe('external domain commands', () => {
           { id: 'purchase-id', domain: 'example.net', appId: APP, registrar: 'cloudflare' },
         ],
       })
-      .mockResolvedValueOnce({ success: true, appId: APP })
-    expect(await run('attach', { app: APP })).toMatchObject({ ok: true, domain: 'example.net', appId: APP })
+      .mockResolvedValueOnce({ success: true, appId: APP, status: 'active' })
+    const output = await run('attach', { app: APP })
+    expect(output).toMatchObject({ ok: true, domain: 'example.net', appId: APP, status: 'active' })
+    expect(output.action).toBeUndefined()
     expect(spy.mock.calls[1][2]).toBe('/api/domains/purchase-id/reattach')
+  })
+  it('does not call a reattach done while the domain is still being set up', async () => {
+    const reply = () =>
+      vi
+        .spyOn(api, 'apiFetch')
+        .mockResolvedValueOnce({
+          domains: [
+            { id: 'purchase-id', domain: 'example.net', appId: APP, registrar: 'cloudflare' },
+          ],
+        })
+        .mockResolvedValueOnce({ success: true, appId: APP, status: 'kv_written' })
+    reply()
+    expect(await run('attach', { app: APP })).toMatchObject({
+      ok: true,
+      status: 'kv_written',
+      action: { argv: ['deepspace', 'app', 'domain', 'status', 'example.net'] },
+    })
+    reply()
+    stdout = []
+    await (
+      domain.subCommands as unknown as Record<
+        string,
+        { run: (ctx: { args: Record<string, unknown> }) => Promise<unknown> }
+      >
+    ).attach.run({ args: { domain: 'example.net', app: APP } })
+    expect(stdout.join('\n')).toContain('still being set up')
+    expect(stdout.join('\n')).not.toContain('now points at')
   })
   it('never offers to change renewal for an external registrar', async () => {
     const spy = vi

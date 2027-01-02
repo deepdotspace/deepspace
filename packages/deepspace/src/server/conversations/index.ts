@@ -14,6 +14,8 @@ export {
   reconcileZeroSettlePurchase,
   configureZeroSettleSender,
   type ZeroSettleOptions,
+  type ZeroSettleChannel,
+  type ZeroSettleReply,
   type ZeroSettleQuote,
 } from './zerosettle'
 export { isConversationStop } from './state'

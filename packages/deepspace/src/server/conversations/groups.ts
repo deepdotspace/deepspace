@@ -10,19 +10,17 @@ export const chatId = z
   .string()
   .max(128)
   .regex(/^iMessage;\+;[^;\s]+$/)
+export const emailHandle = z
+  .string()
+  .max(128)
+  .email()
+  .refine((s) => s === s.toLowerCase())
 const member = z.object({
   id: z
     .string()
     .regex(/^[a-zA-Z0-9_-]{1,80}$/)
     .refine((v) => !Object.hasOwn(Object.prototype, v)),
-  address: z.union([
-    z.string().regex(/^\+[1-9]\d{7,14}$/),
-    z
-      .string()
-      .max(128)
-      .email()
-      .refine((s) => s === s.toLowerCase()),
-  ]),
+  address: z.union([z.string().regex(/^\+[1-9]\d{7,14}$/), emailHandle]),
 })
 const groupInfo = z.object({
   chat_id: chatId,

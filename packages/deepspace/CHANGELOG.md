@@ -1,5 +1,16 @@
 # deepspace
 
+## 0.57.0
+
+### Minor Changes
+
+- Prepare one-use ZeroSettle replies with inline reply IDs, direct iMessage text styling and an optional plain-text fallback for a confirmed unsupported-format refusal. Direct and group replies check the sender, automation settings, opt-outs and applicable group membership before reservation. Direct channels and the signed webhook router can opt in to lowercase Apple Account email handles.
+
+### Patch Changes
+
+- Requests to apps' files are now charged with the daily Durable Objects and Workers Logs usage: $4.95 per million writes and $0.396 per million reads. A file up to 20 MiB uploads as one write; a larger one uploads in 20 MiB parts, each a write. Dashboard Billing shows the total as File requests
+- `deepspace app domain attach` now says when a domain is still being set up instead of always reporting that it points at the app, and returns the domain's `status`.
+
 ## 0.56.0
 
 ### Minor Changes

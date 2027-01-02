@@ -696,3 +696,196 @@ it('rejects a mixed reconciliation page', async () => {
     }),
   ).toBeNull()
 })
+
+it('prepares a single threaded group reply without a second preflight after reservation', async () => {
+  const calls = mock(
+    ...ready,
+    { groups: [group] },
+    { ...send, record: { ...send.record, reply_to: { id: notice.id } } },
+  )
+  const dispatch = await room().prepareReply({ text: 'Welcome', replyTo: notice.id })
+  if (dispatch === 'stopped') throw Error()
+  expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+  expect(await dispatch()).toEqual({ status: 'accepted', id: 13 })
+  await expect(dispatch()).rejects.toThrow('consumed')
+  expect(calls).toHaveBeenCalledTimes(5)
+  expect(JSON.parse(String(calls.mock.calls[4][1].body))).toEqual({
+    chat_id: chat,
+    reply_to: notice.id,
+    text: 'Welcome',
+  })
+})
+
+const styled = {
+  text: '🍏 lunch',
+  replyTo: 12,
+  plainText: 'Lunch',
+  formatting: [{ start: 3, length: 5, styles: ['bold' as const] }],
+}
+it('pins the target and formatting and falls back only on an explicit refusal', async () => {
+  const calls = mock(
+    account,
+    manual,
+    { opt_outs: [] },
+    Response.json(
+      { error: { code: 'text_formatting_unsupported', message: 'Refused' }, detail: 'Refused' },
+      { status: 409 },
+    ),
+    {
+      ok: true,
+      status: 'message_sent',
+      id: 17,
+      record: {
+        ...message,
+        id: 17,
+        text: 'Lunch',
+        direction: 'out',
+        status: 'sent',
+        reply_to: { id: 12 },
+      },
+    },
+  )
+  const input = structuredClone(styled)
+  const dispatch = await channel.prepareReply(input)
+  if (dispatch === 'stopped') throw Error()
+  input.formatting[0].start = 0
+  expect(await dispatch()).toEqual({ status: 'accepted', id: 17 })
+  const target = { line, line_id: lineId, to: recipient, reply_to: 12 }
+  expect(calls.mock.calls.slice(3).map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+    { ...target, text: styled.text, text_formatting: styled.formatting },
+    { ...target, text: styled.plainText },
+  ])
+})
+it.each([
+  { error: { code: 'send_unconfirmed' } },
+  { error: { code: 'text_formatting_unsupported' }, record: { id: 1, status: 'failed' } },
+  { error: { code: 'text_formatting_unsupported' }, id: 1 },
+  { error: { code: 'text_formatting_unsupported' }, status: 'message_sent', delivered: true },
+  { error: { code: 'text_formatting_unsupported' }, delivered: true },
+])('does not replay a styled send after ambiguous response %j', async (body) => {
+  const calls = mock(account, manual, { opt_outs: [] }, Response.json(body, { status: 409 }))
+  const dispatch = await channel.prepareReply(styled)
+  if (dispatch === 'stopped') throw Error()
+  await expect(dispatch()).rejects.toThrow()
+  await expect(dispatch()).rejects.toThrow('consumed')
+  expect(calls).toHaveBeenCalledTimes(4)
+})
+it('rejects unsafe ranges, group styles and invalid targets before any request', async () => {
+  const calls = mock()
+  const range = styled.formatting[0]
+  for (const formatting of [
+    [{ ...range, start: 1 }],
+    [{ ...range, length: 6 }],
+    [range, range],
+    [{ ...range, styles: [...range.styles, ...range.styles] }],
+  ])
+    await expect(channel.prepareReply({ ...styled, formatting })).rejects.toThrow()
+  await expect(room().prepareReply(styled)).rejects.toThrow()
+  await expect(channel.prepareReply({ ...styled, replyTo: 0 })).rejects.toThrow()
+  expect(calls).not.toHaveBeenCalled()
+})
+it('blocks a prepared direct reply when the recipient opted out', async () => {
+  const calls = mock(account, manual, { opt_outs: [{ handle: recipient }] })
+  expect(await channel.prepareReply(styled)).toBe('stopped')
+  expect(calls.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
+})
+
+it('opts in to a separate canonical email peer for signed direct messages and opt-outs', async () => {
+  const handle = 'reader+support@example.org'
+  const config = { ...options, allowEmail: true, recipient: handle }
+  const mail = createZeroSettleChannel(config)
+  expect(() => createZeroSettleChannel({ ...options, recipient: handle })).toThrow()
+  expect(() => createZeroSettleChannel({ ...config, recipient: handle.toUpperCase() })).toThrow()
+  const delivery = { event: 'message.received', message: { ...message, handle } }
+  const lookup = vi.fn(async (peer: string, request: Request) => {
+    expect(peer).toBe(handle)
+    const event = await mail.verify(request)
+    return new Response(null, {
+      status: event?.type === 'message' ? 202 : event?.type === 'stop' ? 204 : 400,
+    })
+  })
+  await routeZeroSettleWebhook(signed(delivery), options, lookup)
+  expect(lookup).not.toHaveBeenCalled()
+  expect((await routeZeroSettleWebhook(signed(delivery), config, lookup)).status).toBe(202)
+  const stop = { event: 'contact.opted_out', contact: { handle } }
+  expect((await routeZeroSettleWebhook(signed(stop), config, lookup)).status).toBe(204)
+  expect(lookup).toHaveBeenCalledTimes(2)
+  const calls = mock(
+    account,
+    manual,
+    { opt_outs: [{ handle }] },
+    account,
+    manual,
+    { opt_outs: [] },
+    { ok: true, status: 'message_sent', id: 18 },
+  )
+  expect(await mail.ready()).toBe('stopped')
+  const dispatch = await mail.prepareReply({ text: 'Hi' })
+  if (dispatch === 'stopped') throw Error()
+  expect(await dispatch()).toEqual({ status: 'accepted', id: 18 })
+  expect(JSON.parse(String(calls.mock.calls.at(-1)?.[1].body))).toEqual({
+    line,
+    line_id: lineId,
+    to: handle,
+    text: 'Hi',
+  })
+})
+
+it('keeps a report of a wrong number of items distinct from a wrong contact', async () => {
+  const verify = (text: string) =>
+    room().verify(signed({ event: 'message.received', message: { ...notice, text } }))
+  expect((await verify('The wrong number of lines appears'))?.type).toBe('message')
+  expect((await verify('Sorry, wrong number!'))?.type).toBe('stop')
+})
+
+const sentReply = {
+  ...message,
+  direction: 'out',
+  id: 21,
+  status: 'sent',
+  text: 'Hello',
+  reply_to: { id: 12 },
+}
+it.each([{ test: true }, { status: 'failed' }, { reply_to: { id: 11 } }, { reply_to: null }])(
+  'holds contradictory reply receipts %j',
+  async (delta) => {
+    const calls = mock(
+      account,
+      manual,
+      { opt_outs: [] },
+      { ok: true, status: 'message_sent', id: 21, record: { ...sentReply, ...delta } },
+    )
+    const post = await channel.prepareReply({ text: 'Hello', replyTo: 12 })
+    if (post === 'stopped') throw Error()
+    await expect(post()).rejects.toThrow()
+    expect(calls).toHaveBeenCalledTimes(4)
+  },
+)
+it('trims plain replies before sending and checking their echo', async () => {
+  const calls = mock(
+    account,
+    manual,
+    { opt_outs: [] },
+    { ok: true, status: 'message_sent', id: 21, record: sentReply },
+  )
+  const post = await channel.prepareReply({ text: ' Hello\n', replyTo: 12 })
+  if (post === 'stopped') throw Error()
+  expect(await post()).toEqual({ status: 'accepted', id: 21 })
+  expect(JSON.parse(String(calls.mock.calls[3][1].body)).text).toBe('Hello')
+})
+it.each([
+  [409, 'reply_unsupported'],
+  [404, 'reply_target_not_found'],
+  [422, 'invalid_reply_to'],
+] as const)('records %s %s without an unthreaded retry', async (status, code) => {
+  const calls = mock(
+    account,
+    manual,
+    { opt_outs: [] },
+    Response.json({ error: { code, message: 'Refused' }, detail: 'Refused' }, { status }),
+  )
+  const post = await channel.prepareReply(styled)
+  if (post === 'stopped') throw Error()
+  expect(await post()).toEqual({ status: 'refused', awaitingReply: false })
+  expect(calls).toHaveBeenCalledTimes(4)
+})
